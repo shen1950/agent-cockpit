@@ -294,6 +294,10 @@ pub async fn usage_dashboard(force: Option<bool>) -> Result<Value, String> {
         .await.map_err(|_| "本地用量采集未完成，请重新刷新".to_string())
 }
 
+/// Lightweight in-memory telemetry; never rescans usage histories or sends network requests.
+#[tauri::command]
+pub fn usage_request_monitor() -> Value { crate::gateway_monitor::snapshot() }
+
 /* ---------------- 一键刷新全部额度 ----------------
    首页那颗按钮要"把所有 Agent 所有账号的额度读一遍"。十几个账号挨个读，官网那条还要
    建隐藏窗口调三次接口，整轮是分钟级的——绝不能挂在一次 invoke 上。所以：

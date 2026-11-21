@@ -640,33 +640,33 @@ impl Proxy {
             self.idx.fetch_add(1, Ordering::Relaxed) % ups.len()
         };
         if crate::wbproxy::is_wb_base(&ups[i].base_url) {
-            self.serve_wb(req, &method, &path, &body, &fwd, &ups, i, &route, model.clone());
+            self.serve_wb(req.unverified(), &method, &path, &body, &fwd, &ups, i, &route, model.clone());
             return;
         }
         let up = ups[i].clone();
         crate::gateway_routes::attempt(model.as_deref().unwrap_or("未指定模型"),&up,"按上游组选择账号");
         if crate::zcproxy::is_base(&up.base_url) {
-            self.serve_zcode(req, &method, &path, &body, &up, &via, &route.dist_id, model.clone());
+            self.serve_zcode(req.unverified(), &method, &path, &body, &up, &via, &route.dist_id, model.clone());
             return;
         }
         if crate::traeproxy::is_trae_base(&up.base_url) {
-            self.serve_trae(req, &method, &path, &body, &up, &via, &route.dist_id, model.clone());
+            self.serve_trae(req.unverified(), &method, &path, &body, &up, &via, &route.dist_id, model.clone());
             return;
         }
         // MiniMax Code：上游是 Anthropic 协议（/messages + Anthropic SSE），
         // 进 OpenAI 出 OpenAI，翻译层在 mmproxy.rs
         if crate::mmproxy::is_mm_base(&up.base_url) {
-            self.serve_mm(req, &method, &path, &body, &up, &via, &route.dist_id, model.clone());
+            self.serve_mm(req.unverified(), &method, &path, &body, &up, &via, &route.dist_id, model.clone());
             return;
         }
         // 妙手：进程内云端直连（nocode.cn + ai.catpaw.meituan.com），翻译层在 pawbridge.rs
         if crate::pawbridge::is_paw_base(&up.base_url) {
-            self.serve_paw(req, &method, &path, &body, &up, &via, &route.dist_id, model.clone());
+            self.serve_paw(req.unverified(), &method, &path, &body, &up, &via, &route.dist_id, model.clone());
             return;
         }
         // 豆包：进程内云端直连（www.doubao.com/samantha/chat/completion），翻译层在 doubao.rs
         if crate::doubao::is_doubao_base(&up.base_url) {
-            self.serve_doubao(req, &method, &path, &body, &up, &via, &route.dist_id, model.clone());
+            self.serve_doubao(req.unverified(), &method, &path, &body, &up, &via, &route.dist_id, model.clone());
             return;
         }
         let t0 = std::time::Instant::now();
@@ -679,6 +679,7 @@ impl Proxy {
         let is_qw = [crate::qwbridge::PORT, crate::qwbridge::ALT_PORT]
             .iter()
             .any(|port| base == format!("http://127.0.0.1:{port}/v1"));
+        let req = if is_qw { req.unverified() } else { req };
         if is_qw && !crate::qwbridge::running_verified() && crate::qwbridge::cred_exists() {
             let _ = crate::qwbridge::start();
         }

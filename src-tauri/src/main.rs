@@ -25,6 +25,7 @@ mod expiry;
 mod gateway;
 mod gateway_cleanup;
 mod gateway_cost;
+mod gateway_monitor;
 mod gateway_dispatch;
 mod gateway_routes;
 mod gateway_vision;
@@ -244,6 +245,7 @@ fn main() {
             brand::set_brand_icon,
             commands::get_state,
             commands::usage_dashboard,
+            commands::usage_request_monitor,
             commands::action,
             antigravity_l10n::antigravity_l10n,
             client_connect::client_gateway,

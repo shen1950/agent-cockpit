@@ -1,0 +1,63 @@
+'use strict';
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const monitor = require('../ui/usage-request-monitor.js');
+
+test('generation speed and end-to-end throughput use different weighted denominators', () => {
+  const result = monitor.summarize([
+    { outcome: 'completed', duration_ms: 3000, first_content_ms: 1000, output_tokens: 100 },
+    { outcome: 'completed', duration_ms: 1000, first_content_ms: 500, output_tokens: 50 },
+    { outcome: 'failed', duration_ms: 1, first_content_ms: 0, output_tokens: 99999 },
+    { outcome: 'cancelled', duration_ms: 1, output_tokens: 99999 },
+    { outcome: 'unverified', duration_ms: 1, first_content_ms: 0, output_tokens: 99999 },
+  ]);
+  assert.equal(result.generationTps, 60);
+  assert.equal(result.endToEndTps, 37.5);
+  assert.equal(result.firstMs, 750);
+  assert.equal(result.totalMs, 2000);
+  assert.equal(result.generationSamples, 2);
+  assert.equal(result.failed, 1);
+  assert.equal(result.cancelled, 1);
+});
+
+test('missing output and impossible generation windows never become synthetic speeds', () => {
+  const result = monitor.summarize([
+    { outcome: 'completed', duration_ms: 3000, first_content_ms: 1000, output_tokens: null },
+    { outcome: 'completed', duration_ms: 0, first_content_ms: 0, output_tokens: 100 },
+    { outcome: 'completed', duration_ms: 20, first_content_ms: 20, output_tokens: 100 },
+    { outcome: 'completed', duration_ms: 20, first_content_ms: 30, output_tokens: 100 },
+  ]);
+  assert.equal(result.generationTps, null);
+  assert.equal(result.timedSamples, 2);
+  assert.equal(monitor.summarize([]).firstMs, null);
+  assert.equal(monitor.summarize([]).endToEndTps, null);
+  assert.equal(monitor.seconds(null), '未记录');
+  assert.equal(monitor.seconds(0), '0.00 秒');
+});
+
+test('a genuine recorded zero output remains zero while non-streaming TTFT remains unknown', () => {
+  const result = monitor.summarize([{ outcome: 'completed', duration_ms: 1000, first_content_ms: null, output_tokens: 0 }]);
+  assert.equal(result.endToEndTps, 0);
+  assert.equal(result.generationTps, null);
+  assert.equal(result.firstMs, null);
+});
+
+test('time window excludes old and future completions but retains long active calls', () => {
+  const snapshot = { available: true, generated_at: 10000,
+    active: [{ id: 'long', started_at: 1, outcome: 'in_progress', app_id: 'a', model: 'one' }],
+    recent: [{ id: 'old', started_at: 9000 }, { id: 'inside', started_at: 9999 }, { id: 'future', started_at: 10001 }] };
+  const rows = monitor.selectRows(snapshot, { window: 900 });
+  assert.deepEqual(rows.recent.map(row => row.id), ['inside']);
+  assert.equal(rows.active.length, 1);
+});
+
+test('Agent, model and status filters apply immediately without assigning calls to local profiles', () => {
+  const snapshot = { available: true, generated_at: 100,
+    active: [{ app_id: 'a', model: 'One', outcome: 'in_progress' }],
+    recent: [{ id: 1, started_at: 99, app_id: 'a', model: 'One', outcome: 'failed' },
+      { id: 2, started_at: 99, app_id: 'b', model: 'One', outcome: 'completed' }] };
+  assert.deepEqual(monitor.selectRows(snapshot, { app: 'a', model: 'one', status: 'failed' }).recent.map(row => row.id), [1]);
+  assert.equal(monitor.selectRows(snapshot, { status: 'failed' }).active.length, 0);
+  assert.deepEqual(monitor.selectRows(snapshot, { sourceId: 'a|local-profile' }), { active: [], recent: [] });
+  assert.deepEqual(monitor.selectRows({ available: false }), { active: [], recent: [] });
+});

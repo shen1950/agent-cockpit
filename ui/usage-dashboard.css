@@ -105,3 +105,25 @@
 .ud-picked { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 10px; font-size: 13px; }
 .ud-picked small { flex-basis: 100%; opacity: .75; }
 .ud-heat-cell.ud-selected { outline: 2px solid var(--accent, #6a93e8); outline-offset: 1px; }
+/* Request monitoring stays in page flow; it never covers the window chrome. */
+.urm > summary { cursor: pointer; font: 650 15px var(--font-sans); color: var(--text); }
+.urm-controls { flex-wrap: wrap; align-items: end; margin-bottom: 16px; }
+.urm-status { margin: 12px 0; font-size: 13px; color: var(--text); line-height: 1.8; }
+.urm-active { margin-top: 10px; padding: 9px 12px; border-radius: 7px; background: var(--accent-soft); color: var(--accent-hi); overflow-wrap: anywhere; font-size: 12px; line-height: 1.7; }
+.urm-table-scroll { margin-top: 18px; max-height: 390px; overflow: auto; }
+.urm-table { min-width: 1060px; }
+.urm-table th { position: sticky; top: 0; z-index: 1; }
+.urm-table td { white-space: nowrap; }
+.urm-table td:nth-child(2) { min-width: 180px; max-width: 280px; white-space: normal; overflow-wrap: anywhere; }
+.urm-table td:last-child { min-width: 120px; }
+.urm-completed { color: var(--ok); }
+.urm-failed { color: var(--danger); }
+.urm-cancelled, .urm-interrupted { color: var(--text-muted); }
+.urm #ud-request-content { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; max-width: 100%; }
+.urm .ud-monitor-grid { width: 100%; min-width: 0; }
+.urm .urm-table-scroll { min-width: 0; max-width: 100%; }
+@media (max-width: 1100px) {
+  .urm .ud-monitor-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 14px; }
+  .urm .ud-monitor-grid .ud-metric { padding: 8px 12px; }
+  .urm .ud-monitor-grid .ud-metric:nth-child(2n) { border-right: 0; }
+}

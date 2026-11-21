@@ -302,7 +302,7 @@
     check.addEventListener('change', () => { state.includeEstimated = check.checked; persist(); paint(true); });
     const checkLabel = dom('label', 'ud-check'); checkLabel.append(check, '计入估算'); tools.append(checkLabel);
     const live = dom('div', 'ud-live-controls');
-    live.append(labelled('自动刷新', select('ud-interval', [['15', '15 秒'], ['30', '30 秒'], ['60', '60 秒'], ['0', '暂停']], String(state.interval), value => { state.interval = Number(value); persist(); schedule(); updateStatus(); })), action('刷新数据', () => refresh(true)));
+    live.append(labelled('自动刷新', select('ud-interval', [['15', '15 秒'], ['30', '30 秒'], ['60', '60 秒'], ['0', '暂停']], String(state.interval), value => { state.interval = Number(value); persist(); schedule(); root.UsageRequestMonitor?.setPaused(!state.interval); updateStatus(); })), action('刷新数据', () => refresh(true)));
     const exportButton = action('导出 CSV', () => {
       const data = current(); const blob = new Blob(['\uFEFF' + csvRows(data)], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob), link = dom('a'); link.href = url; link.download = `AgentCockpit-usage-${dateKey(new Date())}.csv`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -624,7 +624,8 @@
       metric('单日峰值', format(data.peak), `${data.activeDays} 个活跃日`),
       metric('数据覆盖', `${data.sources.filter(s => s.days.length).length} / ${data.sources.length}`, '有历史记录的来源 / 已检查来源'));
     const chartGrid = dom('div', 'ud-chart-grid'); chartGrid.append(barChart(data), donut(data));
-    rootNode.replaceChildren(metrics, chartGrid, lineChart(data), heatmap(), monitoring(), coverage(data), dailyTable(data));
+    const requestMonitor = root.UsageRequestMonitor?.render({ app: state.app, sourceId: state.sourceId, model: state.model, paused: !state.interval });
+    rootNode.replaceChildren(metrics, ...(requestMonitor ? [requestMonitor] : []), chartGrid, lineChart(data), heatmap(), monitoring(), coverage(data), dailyTable(data));
     for (const id of expanded) if (byId(id)) byId(id).open = true;
     if (state.range === 'custom' && state.from > state.to) rootNode.prepend(dom('p', 'ud-error', '开始日期需要早于或等于结束日期。'));
     if (!state.data) rootNode.prepend(dom('p', 'ud-note', '正在读取各 Agent 的本机用量记录，首次读取可能需要一些时间。'));
@@ -634,6 +635,7 @@
   }
   api.setVisible = function (active, bridge) {
     state.bridge = bridge || state.bridge;
+    root.UsageRequestMonitor?.setVisible(active, state.bridge, !state.interval);
     const changed = state.active !== !!active; state.active = !!active;
     if (!active) { clearTimeout(state.timer); state.timer = null; return; }
     mount();
