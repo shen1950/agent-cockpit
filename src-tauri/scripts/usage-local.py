@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 
-CACHE_VERSION = 9
+CACHE_VERSION = 11
 METRICS = ("tokens", "exact_tokens", "estimated_tokens", "input_tokens", "output_tokens",
            "cached_tokens", "requests", "failures", "timed_output_tokens", "duration_ms",
            "timing_samples", "ttft_ms", "ttft_samples")
@@ -116,7 +116,7 @@ def usage_tokens(usage, style="standard"):
     total = first_number(usage, "total_tokens", "totalTokens", "total")
     if total <= 0:
         # Anthropic/Claude and OpenCode split cache out; OpenAI and Codex include it in input.
-        exclusive = style in ("claude", "opencode", "minimax")
+        exclusive = style in ("claude", "opencode", "minimax", "dsh")
         total = i + o + (read + write if exclusive else 0)
         # OpenCode's reasoning is a separate counter from output. The new
         # session_message table no longer stores the old table's total field.
@@ -125,24 +125,85 @@ def usage_tokens(usage, style="standard"):
     return (i, o, read + write, total)
 
 
+def recorded_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        n = float(value)
+        return n if math.isfinite(n) and n >= 0 else None
+    except (ValueError, TypeError):
+        return None
+
+
+def recorded_field(obj, *keys):
+    if not isinstance(obj, dict):
+        return None
+    for key in keys:
+        if key in obj and (n := recorded_number(obj[key])) is not None:
+            return n
+    return None
+
+
+def safe_label(value, fallback):
+    # A model/provider object can contain credentials; never stringify the object.
+    if isinstance(value, dict):
+        value = next((value[k] for k in ("id", "name", "model", "provider")
+                      if isinstance(value.get(k), str)), None)
+    if not isinstance(value, str):
+        return fallback
+    return "".join(ch for ch in value if ch >= " " and ch != "\x7f")[:256] or fallback
+
+
+def outcome(value, failure=False):
+    key = str(value or "").lower().replace("_", "-")
+    if key in ("aborted", "cancelled", "canceled", "cancel"):
+        return "cancelled"
+    if key in ("interrupted", "incomplete"):
+        return "interrupted"
+    if failure or key in ("error", "failed", "failure"):
+        return "failed"
+    if key in ("completed", "complete", "success", "succeeded", "ok", "stop", "end-turn",
+               "endturn", "tool-use", "tooluse", "tool-calls", "length", "max-tokens"):
+        return "completed"
+    if key in ("running", "in-progress", "pending", "streaming"):
+        return "in_progress"
+    return "recorded"
+
+
 def event(identity, session, timestamp, model="", provider="", usage=None, style="standard",
           estimated=0, input_estimate=0, output_estimate=0, requests=1, failure=False,
-          duration=0, ttft=0):
+          duration=None, ttft=None, status=None, status_code=None, started_at=None,
+          record_basis="usage_record", dedup_key=None):
     i, o, cache, total = usage_tokens(usage, style)
     exact = total
     if total <= 0 and estimated:
         total, i, o = estimated, input_estimate, output_estimate
+    output = recorded_field(usage, "output_tokens", "completion_tokens", "outputTokens", "output")
+    wall, first = recorded_number(duration), recorded_number(ttft)
+    code = recorded_number(status_code)
+    code = int(code) if code is not None and code.is_integer() and 100 <= code <= 599 else None
+    resolved = outcome(status, failure)
     row = dict.fromkeys(METRICS, 0.0)
-    row.update(id=hashlib.sha256(str(identity).encode()).hexdigest(), session=str(session), date=local_day(timestamp),
-               timestamp=precise_timestamp(timestamp),
-               model=str(model or "未记录模型"), provider=str(provider or "未记录供应商"),
+    row.update(id=hashlib.sha256(str(identity).encode()).hexdigest(),
+               session=str(session) if isinstance(session, (str, int)) else "unknown-session",
+               date=local_day(timestamp), timestamp=precise_timestamp(timestamp),
+               model=safe_label(model, "未记录模型"), provider=safe_label(provider, "未记录供应商"),
                tokens=total, exact_tokens=exact, estimated_tokens=total if not exact else 0,
                input_tokens=i, output_tokens=o, cached_tokens=cache,
-               requests=requests, failures=int(failure))
-    if exact > 0 and o > 0 and number(duration) > 0:
-        row.update(timed_output_tokens=o, duration_ms=number(duration), timing_samples=1)
-    if number(ttft) > 0:
-        row.update(ttft_ms=number(ttft), ttft_samples=1)
+               requests=requests, failures=int(resolved == "failed"), outcome=resolved,
+               request_duration_ms=wall, first_content_ms=first, observed_output_tokens=output,
+               request_started_at=precise_timestamp(started_at), status_code=code,
+               record_basis=record_basis, phase_timing_compatible=style != "dsh",
+               usage_recorded=isinstance(usage, dict) and any(recorded_number(v) is not None
+                   for k, v in usage.items() if k in ("input_tokens", "prompt_tokens", "inputTokens",
+                       "output_tokens", "completion_tokens", "outputTokens", "total_tokens", "totalTokens",
+                       "input", "output", "total", "cache_read_input_tokens", "cacheReadTokens", "cached_input_tokens")))
+    if dedup_key:
+        row["dedup_key"] = hashlib.sha256(str(dedup_key).encode()).hexdigest()
+    if output is not None and wall is not None and wall > 0:
+        row.update(timed_output_tokens=output, duration_ms=wall, timing_samples=1)
+    if first is not None:
+        row.update(ttft_ms=first, ttft_samples=1)
     return row
 
 
@@ -164,40 +225,48 @@ def json_lines(path):
 
 def codex_file(path):
     records = []
-    session = path.stem
-    previous = None
-    model = ""
+    session, previous, previous_output_known = path.stem, None, False
+    model, provider = "", ""
     for index, item in enumerate(json_lines(path)):
         payload = item.get("payload") or {}
         if not isinstance(payload, dict):
             continue
         if item.get("type") == "session_meta":
             session = payload.get("id") or session
+            provider = payload.get("model_provider") or payload.get("provider_id") or provider
         if item.get("type") == "turn_context":
             model = payload.get("model") or model
+            provider = payload.get("model_provider") or payload.get("provider_id") or provider
         if payload.get("type") != "token_count":
             continue
         info = payload.get("info") or {}
-        current = info.get("total_token_usage")
-        last = info.get("last_token_usage")
+        current, last = info.get("total_token_usage"), info.get("last_token_usage")
         current_tokens = usage_tokens(current, "codex") if isinstance(current, dict) else None
+        current_output_known = recorded_field(current, "output_tokens", "completion_tokens", "outputTokens", "output") is not None
         if current_tokens is not None and current_tokens == previous:
-            # Quota/rate-limit refreshes repeat the last usage without another model call.
+            previous_output_known = previous_output_known or current_output_known
             continue
         if current_tokens is not None and previous is not None and current_tokens[3] >= previous[3]:
             values = [max(0, a - b) for a, b in zip(current_tokens, previous)]
             increment = dict(zip(("input_tokens", "output_tokens", "cached_input_tokens", "total_tokens"), values))
+            output_known = current_output_known and previous_output_known
         elif isinstance(last, dict) and usage_tokens(last)[3] > 0:
-            increment = last
+            increment = dict(last)
+            output_known = recorded_field(last, "output_tokens", "completion_tokens", "outputTokens", "output") is not None
         elif current_tokens is not None:
-            increment = current
+            increment = dict(current)
+            output_known = current_output_known
         else:
             continue
-        previous = current_tokens if current_tokens is not None else previous
+        if not output_known:
+            for key in ("output_tokens", "completion_tokens", "outputTokens", "output"):
+                increment.pop(key, None)
+        if current_tokens is not None:
+            previous, previous_output_known = current_tokens, current_output_known
         if usage_tokens(increment)[3] <= 0:
             continue
         identity = "%s:%s:%s" % (session, item.get("timestamp", index), json.dumps(current or increment, sort_keys=True))
-        records.append(event(identity, session, item.get("timestamp"), model, usage=increment))
+        records.append(event(identity, session, item.get("timestamp"), model, provider, usage=increment, record_basis="usage_event"))
     return records
 
 
@@ -232,7 +301,7 @@ def message_file(path, app):
         group = groups.setdefault(key, {"input_estimate": pending_input, "fragments": {}, "usage": {},
                                        "timestamp": item.get("timestamp") or message.get("timestamp"),
                                        "model": message.get("model") or provider.get("model") or provider.get("requestModelId") or model,
-                                       "provider": message.get("provider") or ""})
+                                       "provider": message.get("provider") or provider.get("provider") or provider.get("providerId") or item.get("provider") or ""})
         pending_input = 0
         text = visible_text(message.get("content") or item.get("content"))
         fragment_key = item.get("uuid") or item.get("id") or hashlib.sha256(text.encode()).hexdigest()
@@ -241,13 +310,24 @@ def message_file(path, app):
         if usage_tokens(raw_usage, style)[3] >= usage_tokens(group["usage"], style)[3]:
             group["usage"] = raw_usage
         group["style"] = style
+        for target, fields in (("duration", ("duration_ms", "durationMs")),
+                               ("ttft", ("time_to_first_token_ms", "first_token_ms", "ttft_ms"))):
+            for obj in (message, provider, item):
+                value = recorded_field(obj, *fields)
+                if value is not None:
+                    group[target] = max(group.get(target, value), value)
+        group["status"] = message.get("stop_reason") or message.get("status") or provider.get("stopReason") or item.get("status") or group.get("status")
+        group["failure"] = bool(message.get("error") or provider.get("error") or item.get("error") or group.get("failure"))
     records = []
     for key, group in groups.items():
         out = sum(group["fragments"].values())
         inp = group["input_estimate"]
         records.append(event(key, key.rsplit(":", 1)[0], group["timestamp"], group["model"], group["provider"],
                              group["usage"], group["style"], estimated=inp + out,
-                             input_estimate=inp, output_estimate=out))
+                             input_estimate=inp, output_estimate=out,
+                             duration=group.get("duration"), ttft=group.get("ttft"),
+                             status=group.get("status"), failure=group.get("failure", False),
+                             record_basis="assistant_message"))
     return records
 
 
@@ -281,7 +361,9 @@ def zcode_db(path):
             records.append(event(row.get("id"), row.get("session_id"), row.get("started_at"),
                                  row.get("model_id"), row.get("provider_id"), u,
                                  failure=row.get("status") in ("error", "failed"),
-                                 duration=row.get("duration_ms"), ttft=row.get("time_to_first_token_ms")))
+                                 duration=row.get("duration_ms"), ttft=row.get("time_to_first_token_ms"),
+                                  status=row.get("status"), status_code=row.get("status_code"),
+                                  started_at=row.get("started_at"), record_basis="request_database"))
     return records
 
 
@@ -308,8 +390,10 @@ def opencode_db(path):
                 records[str(row.get("id"))] = event(row.get("id"), row.get("session_id"), row.get("time_created"),
                     model.get("id") or data.get("modelID"), model.get("providerID") or data.get("providerID"),
                     data.get("tokens"), "opencode", failure=bool(data.get("error")),
-                    duration=end - start if end > start > 0 else 0,
-                    ttft=first - start if first > start > 0 else 0)
+                    duration=end - start if end > start > 0 else None,
+                    ttft=first - start if first >= start > 0 else None,
+                    status="failed" if data.get("error") else "completed" if end > start > 0 else "in_progress",
+                    started_at=start if start > 0 else None, record_basis="request_database")
     return list(records.values())
 
 
@@ -361,42 +445,141 @@ def astudio_db(path):
                 identity = "%s:%s:%s" % (row.get("billing_turn_id"), index, model)
                 records.append(event(identity, session or row.get("billing_account_id"),
                                      stamp, model, usage.get("provider") or "",
-                                     usage=usage, failure=failed))
+                                     usage=usage, failure=failed, status=report.get("turn_status"),
+                                      duration=usage.get("duration_ms"), ttft=usage.get("time_to_first_token_ms"),
+                                      started_at=stamp, record_basis="turn_billing"))
     return records
 
 
-def dsh_file(path):
-    raw = path.read_bytes()
-    try:
-        from compression import zstd
-        raw = zstd.decompress(raw)
-    except ImportError:
+def dsh_bytes(path):
+    limit = 128 * 1024 * 1024
+    with path.open("rb") as handle:
+        magic = handle.read(4)
+    if magic != b"\x28\xb5\x2f\xfd":
+        with path.open("rb") as handle:
+            raw = handle.read(limit + 1)
+    else:
         try:
-            import zstandard
-            raw = zstandard.ZstdDecompressor().decompress(raw, max_output_size=128 * 1024 * 1024)
+            from compression import zstd
+            with zstd.open(path, "rb") as handle:
+                raw = handle.read(limit + 1)
         except ImportError:
-            executable = shutil.which("zstd")
-            if not executable:
-                raise ValueError("zstd unavailable")
-            flags = {"creationflags": 0x08000000} if os.name == "nt" else {}
-            result = subprocess.run([executable, "-dc"], input=raw, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, timeout=20, **flags)
-            if result.returncode:
-                raise ValueError("zstd failed")
-            raw = result.stdout
-    records = []
-    for index, line in enumerate(raw.decode("utf-8", "replace").splitlines()):
+            try:
+                import zstandard
+                with path.open("rb") as source, zstandard.ZstdDecompressor().stream_reader(source) as reader:
+                    raw = reader.read(limit + 1)
+            except ImportError:
+                executable = shutil.which("zstd")
+                if not executable or path.stat().st_size > limit:
+                    raise ValueError("zstd unavailable or log exceeds bound")
+                flags = {"creationflags": 0x08000000} if os.name == "nt" else {}
+                result = subprocess.run([executable, "-dc", str(path)], stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, timeout=20, **flags)
+                if result.returncode:
+                    raise ValueError("zstd failed")
+                raw = result.stdout
+        except Exception as exc:
+            raise ValueError("compressed usage log unavailable") from exc
+    if len(raw) > limit:
+        raise ValueError("usage log exceeds read bound")
+    return raw
+
+
+def stream_first_time(stream):
+    times = []
+    for part in stream if isinstance(stream, list) else []:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        text = part.get("texts") or []
+        chunk = part.get("chunk") or {}
+        content = kind in ("text-chunks", "reasoning-chunks") and any(isinstance(s, str) and s.strip() for s in text)
+        if kind == "tool-call-chunks":
+            content = any(isinstance(part.get(k), str) and part[k].strip() for k in ("name", "arguments", "text"))
+        if isinstance(chunk, dict) and chunk.get("type") in ("text-delta", "reasoning-delta", "tool-call-delta"):
+            content = content or bool(chunk.get("text") or chunk.get("delta") or chunk.get("arguments"))
+        if content and (stamp := precise_timestamp(part.get("time0", part.get("time")))) is not None:
+            times.append(stamp * 1000)
+    return min(times) if times else None
+
+
+def dsh_file(path):
+    records, pending = [], {}
+    session, model, provider = path.parent.name, "", ""
+    for index, line in enumerate(dsh_bytes(path).decode("utf-8", "replace").splitlines()):
         try:
             item = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(item, dict) or item.get("type") != "assistant/message":
+        if not isinstance(item, dict):
             continue
-        data = item.get("data") or {}
-        if not isinstance(data, dict) or not isinstance(data.get("usage"), dict):
+        kind, data = item.get("type"), item.get("data") or {}
+        if kind == "session":
+            session = item.get("id") or session
+        if not isinstance(data, dict):
             continue
-        records.append(event(data.get("id") or item.get("id") or index, path.parent.name,
-                             item.get("time"), data.get("model"), usage=data["usage"]))
+        at = millis(item.get("time"))
+        key = (str(data.get("turn")), str(data.get("step")))
+        if kind == "request/context":
+            model, provider = data.get("model") or model, data.get("provider") or provider
+        elif kind == "step/start":
+            pending[key] = {"start": at, "first": None, "end": None}
+        elif kind == "assistant/attempt":
+            if key in pending:
+                pending[key].update(first=stream_first_time(data.get("stream")), end=at)
+        elif kind == "llm/retry":
+            attempt = pending.get(key, {})
+            failure = data.get("failure") if isinstance(data.get("failure"), dict) else {}
+            start, first = attempt.get("start"), attempt.get("first")
+            end = attempt.get("end") or at
+            identity = "dsh-retry:" + str(data.get("retryId") or (str(session) + ":" + str(item.get("seq", index))))
+            records.append(event(identity, session, item.get("time"), model, data.get("provider") or provider,
+                failure=True, status="failed", status_code=failure.get("status") or failure.get("statusCode"),
+                duration=end - start if end is not None and start is not None and end >= start else None,
+                ttft=first - start if first is not None and start is not None and first >= start else None,
+                started_at=start, record_basis="model_attempt", dedup_key=identity))
+            if key in pending:
+                pending[key].update(start=None, first=None, end=None)
+        elif kind == "llm/retry-started":
+            pending[key] = {"start": at, "first": None, "end": None}
+        elif kind == "assistant/message":
+            message = data.get("message") if isinstance(data.get("message"), dict) else {}
+            source = message.get("source") if isinstance(message.get("source"), dict) else {}
+            if source.get("kind") != "model" and not isinstance(data.get("usage"), dict):
+                continue
+            model, provider = source.get("model") or data.get("model") or model, source.get("provider") or data.get("provider") or provider
+            replay = source.get("replayState") or {}
+            response = replay.get("response") if isinstance(replay, dict) else {}
+            response = response if isinstance(response, dict) else {}
+            identity = "dsh-call:" + str(provider) + ":" + str(response.get("responseId") or message.get("id") or (str(session) + ":" + str(item.get("seq", index))))
+            attempt = pending.pop(key, {})
+            start, first = attempt.get("start"), stream_first_time(data.get("stream"))
+            records.append(event(identity, session, item.get("time"), model, provider, data.get("usage"), "dsh",
+                status=response.get("stopReason"),
+                duration=at - start if at is not None and start is not None and at >= start else None,
+                ttft=first - start if first is not None and start is not None and first >= start else None,
+                started_at=start, record_basis="model_call", dedup_key=identity))
+        elif kind == "turn/end":
+            reason = data.get("reason") or {}
+            reason = reason if isinstance(reason, dict) else {"kind": reason}
+            candidates = [(k, v) for k, v in pending.items() if k[0] == key[0] and v.get("start") is not None]
+            if candidates and outcome(reason.get("kind")) in ("failed", "cancelled", "interrupted"):
+                _, attempt = max(candidates, key=lambda pair: pair[1]["start"])
+                start, first, end = attempt["start"], attempt.get("first"), attempt.get("end") or at
+                error = reason.get("error") if isinstance(reason.get("error"), dict) else {}
+                identity = "dsh-end:" + str(session) + ":" + str(item.get("seq", index))
+                records.append(event(identity, session, item.get("time"), model, provider,
+                    status=reason.get("kind"), failure=reason.get("kind") == "error", status_code=error.get("status"),
+                    duration=end - start if end is not None and end >= start else None,
+                    ttft=first - start if first is not None and first >= start else None,
+                    started_at=start, record_basis="model_attempt", dedup_key=identity))
+            pending = {k: v for k, v in pending.items() if k[0] != key[0]}
+    for key, attempt in pending.items():
+        if attempt.get("start") is None:
+            continue  # Backoff is not another model request.
+        identity = "dsh-pending:" + str(session) + ":" + ":".join(key)
+        records.append(event(identity, session, attempt["start"], model, provider, status="in_progress",
+                             started_at=attempt["start"], record_basis="log_pending", dedup_key=identity))
     return records
 
 
@@ -424,7 +607,7 @@ def paths_for(app, root):
     if app in ("codex", "chatgpt"):
         return [(p, "codex") for folder in ("sessions", "archived_sessions") for p in (root / folder).glob("**/*.jsonl")]
     if app in ("claude", "claude-code", "qoder", "qoder-cn", "qoderwork", "qwenwork", "qwenworkcn",
-               "workbuddy", "workbuddy-intl", "codebuddy", "codebuddy-cn"):
+               "workbuddy", "workbuddy-intl", "codebuddy", "codebuddy-cn", "traework-cn", "trae-cn"):
         return [(p, "messages") for p in (root / "projects").glob("**/*.jsonl")]
     if app == "minimax":
         return [(p, "messages") for p in (root / "v2" / "sessions").glob("**/messages.jsonl")]
@@ -438,9 +621,30 @@ def paths_for(app, root):
     if app == "astudio":
         return [(root / "state.sqlite", "astudio")]
     if app == "dsh":
-        return [(p, "dsh") for p in (root / "sessions").glob("**/session.v4.jsonl.zstd")]
+        stores = [root / "sessions", *root.glob("profiles/*/sessions")]
+        files = {p for store in stores for pattern in ("session*.jsonl", "session*.jsonl.zstd", "session*.jsonl.zst") for p in store.glob("**/" + pattern)}
+        return [(p, "dsh") for p in sorted(files)]
     if app in ("gemini", "gemini-cli"):
         return [(p, "gemini") for p in (root / "tmp").glob("**/chats/session-*.json")]
+    # Discovered clients can use an existing public log/database shape without a hard-coded app id.
+    files = [(p, "messages") for p in (root / "projects").glob("**/*.jsonl")]
+    files += [(p, "codex") for p in (root / "sessions").glob("**/*.jsonl")]
+    files += [(p, "gemini") for p in (root / "tmp").glob("**/chats/session-*.json")]
+    files += [(p, "auto_db") for p in (root / "opencode.db", root / "data/opencode.db", root / "cli/db/db.sqlite", root / "database/data.db", root / "state.sqlite") if p.is_file()]
+    return files
+
+
+def auto_db(path):
+    with closing(connect(path)) as con:
+        tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "model_usage" in tables:
+        return zcode_db(path)
+    if "turn_billing_outbox" in tables:
+        return astudio_db(path)
+    if "session_message" in tables or "message" in tables:
+        return opencode_db(path)
+    if "llm_token_usage" in tables:
+        return marvis_db(path)
     return []
 
 
@@ -466,9 +670,9 @@ def aggregate(records, source, source_key, files, errors=0):
     summary = blank_bucket()
     unique = {}
     for row in records:
-        identity = str(row["session"]) + "|" + str(row["id"])
+        identity = row.get("dedup_key") or str(row["session"]) + "|" + str(row["id"])
         old = unique.get(identity)
-        if old is None or (row["exact_tokens"], row["tokens"]) >= (old["exact_tokens"], old["tokens"]):
+        if old is None or (row["exact_tokens"], row["tokens"], row.get("request_duration_ms") is not None, row.get("first_content_ms") is not None) >= (old["exact_tokens"], old["tokens"], old.get("request_duration_ms") is not None, old.get("first_content_ms") is not None):
             unique[identity] = row
     for row in unique.values():
         if row["tokens"] <= 0 and not row["requests"]:
@@ -501,7 +705,11 @@ def aggregate(records, source, source_key, files, errors=0):
                 estimate_method="CJK 字符约 1 token，其余字符约 4 字符/token；仅估算可见文本" if has_estimate else "",
                 partial=errors > 0, unreadable_files=errors,
                 undated_tokens=sum(r["tokens"] for r in unique.values() if not r["date"]),
-                attribution="local-profile", duration_basis="request-wall-time",
+                attribution="local-profile", duration_basis="client-recorded-wall-time",
+                record_count=len(unique), timed_records=sum(r.get("request_duration_ms") is not None for r in unique.values()),
+                first_content_records=sum(r.get("first_content_ms") is not None for r in unique.values()),
+                usage_records=sum(bool(r.get("usage_recorded")) for r in unique.values()),
+                has_usage=any(r.get("usage_recorded") or r["estimated_tokens"] > 0 for r in unique.values()),
                 _records=[{k: v for k, v in r.items() if k not in METRICS or v != 0}
                           for r in unique.values()],
                 requests_basis="模型用量记录数；日志事件未必与 HTTP 请求或用户轮次一一对应")
@@ -537,6 +745,7 @@ def collect(app, root, cache_dir=None):
     records = []
     errors = 0
     files = 0
+    known_apps = {"codex", "chatgpt", "claude", "claude-code", "qoder", "qoder-cn", "qoderwork", "qwenwork", "qwenworkcn", "workbuddy", "workbuddy-intl", "codebuddy", "codebuddy-cn", "minimax", "zcode", "opencode", "marvis", "astudio", "dsh", "gemini", "gemini-cli"}
     for path, kind in sorted(paths_for(app, root)):
         if not path.is_file():
             continue
@@ -567,9 +776,15 @@ def collect(app, root, cache_dir=None):
             elif kind == "dsh":
                 changed = True
                 rows = dsh_file(path)
+            elif kind == "auto_db":
+                changed = True
+                rows = auto_db(path)
             else:
                 changed = True
                 rows = gemini_file(path)
+            if app not in known_apps:
+                # A coincidentally similar chat file is not proof that an unsupported client used tokens.
+                rows = [row for row in rows if row.get("usage_recorded")]
             updated[key] = {"stamp": stamp, "records": rows}
             records.extend(rows)
             files += 1

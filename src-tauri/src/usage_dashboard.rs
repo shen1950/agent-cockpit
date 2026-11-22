@@ -3,10 +3,15 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[path = "usage_machine_monitor.rs"]
+mod machine_requests;
+static REQUEST_SCAN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct Cache {
     document: Value,
+    requests: Value,
     profiles: HashMap<String, Value>,
     profile_errors: HashMap<String, String>,
     previous: BTreeMap<String, (f64, f64)>,
@@ -265,19 +270,21 @@ fn prepare_narrow_views(sources: &mut [Value]) {
     let mut counts: HashMap<usize, usize> = HashMap::new();
     let mut source_history = HashMap::new();
     let mut source_coverage = HashMap::new();
+    let mut source_requests = HashMap::new();
     let cutoff_now = now();
     for (index, source) in sources.iter().enumerate() {
         let Some(records) = source["_records"].as_array() else { continue; };
         counts.insert(index, records.len());
+        source_requests.insert(index, machine_requests::bounded(records, source, cutoff_now));
         source_history.insert(index, history_bucket(&records.iter().collect::<Vec<_>>(), cutoff_now));
         source_coverage.insert(index, history_coverage(&records.iter().collect::<Vec<_>>()));
         let app = source["app_id"].as_str().unwrap_or("");
         for record in records {
-            let key = (app.to_string(), record["session"].as_str().unwrap_or("").to_string(),
+            let key = (app.to_string(), record["dedup_key"].as_str().or_else(||record["session"].as_str()).unwrap_or("").to_string(),
                 record["id"].as_str().unwrap_or("").to_string());
             let replace = owners.get(&key).map(|(_, old)| {
-                (number(&record["exact_tokens"]), number(&record["tokens"])) >
-                    (number(&old["exact_tokens"]), number(&old["tokens"]))
+                (number(&record["exact_tokens"]), number(&record["tokens"]), record["request_duration_ms"].is_number(), record["first_content_ms"].is_number()) >
+                    (number(&old["exact_tokens"]), number(&old["tokens"]), old["request_duration_ms"].is_number(), old["first_content_ms"].is_number())
             }).unwrap_or(true);
             if replace { owners.insert(key, (index, record)); }
         }
@@ -302,10 +309,14 @@ fn prepare_narrow_views(sources: &mut [Value]) {
         }).collect();
         finished.insert(index, days);
     }
+    let mut app_requests: HashMap<usize, Vec<Value>> = app_records.iter()
+        .map(|(index, rows)| (*index, machine_requests::bounded_refs(rows, &sources[*index], cutoff_now))).collect();
     let mut app_history: HashMap<usize, (Vec<Value>, Value)> = app_records.into_iter()
         .map(|(index, records)| (index, (history_bucket(&records, cutoff_now),history_coverage(&records)))).collect();
     for (index, original) in counts {
         let source = &mut sources[index];
+        source["_monitor_source"] = json!(source_requests.remove(&index).unwrap_or_default());
+        source["_monitor_app"] = json!(app_requests.remove(&index).unwrap_or_default());
         source["source_historical_5m"] = json!(source_history.remove(&index).unwrap_or_default());
         source["source_historical_coverage"] = source_coverage.remove(&index).unwrap_or_else(|| json!({"timed_events":0,"without_time_events":0}));
         let (history, coverage) = app_history.remove(&index).unwrap_or_else(|| (Vec::new(),json!({"timed_events":0,"without_time_events":0})));
@@ -322,6 +333,7 @@ fn prepare_narrow_views(sources: &mut [Value]) {
 /// Compare record IDs across all profiles, keeping the fullest recorded revision.
 /// The internal numeric ledger is removed before anything reaches the WebView.
 fn deduplicate_sources(sources: &mut [Value]) {
+    let mut physical_families = HashMap::<String, String>::new();
     let mut owners: HashMap<(String, String, String), (usize, Value)> = HashMap::new();
     let mut counts = HashMap::new();
     for (index, source) in sources.iter_mut().enumerate() {
@@ -332,12 +344,15 @@ fn deduplicate_sources(sources: &mut [Value]) {
         // Desktop histories are synchronized from the Codex store. A matching
         // event is the same usage regardless of which product exposes it.
         let family = if matches!(app, "codex" | "codex-desktop") { "codex-family" } else { app };
+        let family = if let Some(root)=source["source_key"].as_str() {
+            physical_families.entry(path_key(Path::new(root))).or_insert_with(||family.to_string()).clone()
+        } else {family.to_string()};
         for record in records {
-            let identity = (family.to_string(), record["session"].as_str().unwrap_or("").to_string(),
+            let identity = (family.to_string(), record["dedup_key"].as_str().or_else(||record["session"].as_str()).unwrap_or("").to_string(),
                 record["id"].as_str().unwrap_or("").to_string());
             let replace = owners.get(&identity).map(|(_, old)| {
-                (number(&record["exact_tokens"]), number(&record["tokens"])) >
-                    (number(&old["exact_tokens"]), number(&old["tokens"]))
+                (number(&record["exact_tokens"]), number(&record["tokens"]), record["request_duration_ms"].is_number(), record["first_content_ms"].is_number()) >
+                    (number(&old["exact_tokens"]), number(&old["tokens"]), old["request_duration_ms"].is_number(), old["first_content_ms"].is_number())
             }).unwrap_or(true);
             if replace { owners.insert(identity, (index, record)); }
         }
@@ -347,6 +362,8 @@ fn deduplicate_sources(sources: &mut [Value]) {
     for (index, original_count) in counts {
         let source = &mut sources[index];
         let records = retained.remove(&index).unwrap_or_default();
+        let requests = machine_requests::bounded(&records, source, now());
+        source["_monitor_global"] = json!(requests);
         source["historical_5m"] = json!(history_bucket(&records.iter().collect::<Vec<_>>(), now()));
         source["historical_coverage"] = history_coverage(&records.iter().collect::<Vec<_>>());
         let duplicates = original_count - records.len();
@@ -386,7 +403,7 @@ fn deduplicate_sources(sources: &mut [Value]) {
     }
 }
 
-fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, String>) {
+fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, String>, Value) {
     let mut sources = Vec::new();
     let mut profiles = HashMap::new();
     let mut profile_errors = HashMap::new();
@@ -431,8 +448,9 @@ fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, Str
                         None
                     }
                 }};
-            let has_tokens = local.as_ref().map(|v| v["days"].as_array().map(|d| !d.is_empty()).unwrap_or(false)).unwrap_or(false);
-            if let Some(mut t) = local.filter(|_| has_tokens) {
+            let has_records = local.as_ref().is_some_and(|v| v["_records"].as_array().is_some_and(|r| !r.is_empty()) || v["days"].as_array().is_some_and(|d| !d.is_empty()));
+            let has_tokens = local.as_ref().is_some_and(|v| number(&v["total"]) > 0.0);
+            if let Some(mut t) = local.filter(|_| has_records) {
                 if app.id == "codex-desktop" || native.as_deref().map(path_key) == Some(path_key(profile)) {
                     t["scope"] = json!("device");
                     let coverage = t["coverage"].as_str().unwrap_or("");
@@ -480,7 +498,7 @@ fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, Str
                 }
                 sources.push(s);
             }
-            if !has_tokens && !ledger.contains_key(&app.id)
+            if !has_records && !ledger.contains_key(&app.id)
                 && (local_error.is_some() || trend["days"].as_array().map(|d| d.is_empty()).unwrap_or(true)) {
                 sources.push(json!({"id":format!("{}|unavailable|{}",app.id,instance), "app_id":app.id,
                     "app_name":app.name,"instance_id":instance,"instance_name":instance,"unit":"tokens",
@@ -496,7 +514,7 @@ fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, Str
         }
         // Shared histories may include previously logged-in accounts. Their vendor
         // bills must not be converted a second time under another account card.
-        if sources[start..].iter().any(|s| s["status"] == "ready") {
+        if sources[start..].iter().any(|s| s["status"] == "ready" && number(&s["total"]) > 0.0) {
             for s in &mut sources[start..] {
                 if s["status"] == "cached" {
                     s["count_in_total"] = json!(false);
@@ -505,16 +523,48 @@ fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, Str
             }
         }
     }
+    // Machine runtimes exist even when their desktop shell/profile has not been registered.
+    for (app, name, relative) in [
+        ("codex","Codex CLI",".codex"),("claude","Claude Code CLI",".claude"),
+        ("dsh","DeepSeek Harness",".dsh"),("gemini-cli","Gemini CLI",".gemini"),
+        ("opencode","OpenCode",".local/share/opencode"),("zcode","ZCode",".zcode"),
+        ("workbuddy","WorkBuddy",".workbuddy"),("workbuddy-intl","WorkBuddy 国际版",".workbuddy-ai"),
+        ("qoder","Qoder",".qoder"),("qoder-cn","Qoder CN",".qoder-cn"),
+        ("qwenwork","千问办公",".qwenworkcn"),("codebuddy","CodeBuddy",".codebuddy"),
+        ("codebuddy-cn","CodeBuddy CN",".codebuddy-cn"),("minimax","MiniMax Code",".minimax"),
+        ("traework-cn","TRAE CN",".trae-cn"),("marvis","Marvis",".marvis")
+    ] {
+        let dir=crate::registry::home().join(relative);
+        if !dir.is_dir() || sources.iter().any(|s|s["app_id"]==app && s["source_key"].as_str().is_some_and(|p|path_key(Path::new(p))==path_key(&dir))){continue;}
+        match crate::usage::collect_with_error(app,&dir.to_string_lossy()) {
+            Ok(Some(trend)) if trend["_records"].as_array().is_some_and(|r|!r.is_empty())=>{
+                let id=format!("{app}|{}",trend["source_key"].as_str().unwrap_or(relative));
+                let has_tokens=number(&trend["total"])>0.0;
+                sources.retain(|s|!(s["app_id"]==app && s["status"]=="unavailable" && s["instance_id"]==""));
+                let mut s=decorate(trend,app,name,"本机运行时记录",&id);s["scope"]=json!("device");sources.push(s);
+                if has_tokens {for bill in sources.iter_mut().filter(|s|s["app_id"]==app && s["status"]=="cached") {bill["count_in_total"]=json!(false);}}
+            }
+            Ok(_)=>{
+                if !sources.iter().any(|s|s["app_id"]==app && s["status"]=="unavailable") {
+                    sources.push(json!({"id":format!("{app}|runtime-unavailable"),"app_id":app,"app_name":name,
+                        "instance_name":"本机运行时","source":"运行时数据目录","status":"unavailable","count_in_total":false,"days":[],
+                        "reason":"目录已检查，但没有可识别的逐次usage记录；不是零消耗。"}));
+                }
+            },
+            Err(reason)=>sources.push(json!({"id":format!("{app}|runtime-unavailable"),"app_id":app,"app_name":name,
+                "instance_name":"本机运行时","status":"unavailable","count_in_total":false,"days":[],"reason":reason})),
+        }
+    }
     // 反代账本作为补充来源：客户端自己没留 token 记录的 Agent，这里能给出
     // 「经驾驶舱反代」那部分真实用量。已有本地会话记录的 Agent 只保留查看，
     // 免得同一次调用被算两遍。
     for (app_id, records) in &ledger {
-        let Some(def) = crate::registry::app_def(app_id) else { continue; };
+        let app_name = crate::registry::app_def(app_id).map(|d| d.name).unwrap_or_else(||format!("自定义接口 · {app_id}"));
         let has_local = sources.iter().any(|s| s["app_id"] == app_id.as_str()
-            && s["status"] == "ready" && s["count_in_total"] != false);
+            && s["status"] == "ready" && s["count_in_total"] != false && number(&s["total"]) > 0.0);
         let mut source = json!({
             "id": format!("{app_id}|proxy-ledger"),
-            "app_id": app_id, "app_name": def.name,
+            "app_id": app_id, "app_name": app_name,
             "instance_id": "驾驶舱反代", "instance_name": "驾驶舱反代",
             "unit": "tokens", "days": [], "status": "ready", "scope": "device",
             "source": "驾驶舱反代账本",
@@ -529,13 +579,14 @@ fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, Str
     }
     prepare_narrow_views(&mut sources);
     deduplicate_sources(&mut sources);
+    let requests = machine_requests::from_sources(&mut sources, now());
     for (profile, trend) in profiles.iter_mut() {
         // Per-instance history remains visible; dashboard alone deduplicates the
         // shared ledger. Keeping the original also avoids empty duplicate cards.
         let _ = profile;
         if let Some(obj) = trend.as_object_mut() { obj.remove("_records"); }
     }
-    (sources, profiles, profile_errors)
+    (sources, profiles, profile_errors, requests)
 }
 
 fn totals_by_source(sources: &[Value], today: &str) -> BTreeMap<String, (f64, f64)> {
@@ -630,7 +681,7 @@ pub fn snapshot(force: bool) -> Value {
         let c = cache().lock().unwrap();
         if !force && now() - c.sampled_at < 15.0 { return c.document.clone(); }
     }
-    let (sources, profiles, profile_errors) = collect_sources();
+    let (sources, profiles, profile_errors, requests) = collect_sources();
     let timestamp = now();
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let totals = totals_by_source(&sources, &today);
@@ -668,6 +719,8 @@ pub fn snapshot(force: bool) -> Value {
             "history":c.history,"by_source":by_source,"by_app_source":by_app_source,"by_selected_source":by_selected_source,
             "sample_retention_seconds":SAMPLE_RETENTION_SECONDS,"sample_max_per_source":SAMPLE_MAX_PER_SOURCE,
             "note":"消耗速率来自两次本地日志采样的增量，可能受延迟落盘影响。回复平均吞吐只统计有耗时的请求，包含首字等待。"}});
+    c.requests = requests;
+    c.requests["sampled_at"] = json!(timestamp);
     c.profiles = profiles;
     c.profile_errors = profile_errors;
     c.previous = totals;
@@ -680,6 +733,17 @@ pub fn snapshot(force: bool) -> Value {
         Err(reason) => json!({"ok":false,"reason":reason}),
     };
     c.document.clone()
+}
+
+/// Read cached whole-machine metadata; collection runs asynchronously, never in the IPC read.
+pub fn requests_snapshot(gateway: Value) -> Value {
+    let (frame, sampled)={let c=cache().lock().unwrap();(c.requests.clone(),c.sampled_at)};
+    if now()-sampled>=15.0 && REQUEST_SCAN.compare_exchange(false,true,Ordering::AcqRel,Ordering::Relaxed).is_ok() {
+        if std::thread::Builder::new().name("machine-usage-refresh".into()).spawn(||{
+            let _=std::panic::catch_unwind(||snapshot(false));REQUEST_SCAN.store(false,Ordering::Release);
+        }).is_err(){REQUEST_SCAN.store(false,Ordering::Release);}
+    }
+    machine_requests::with_gateway(frame,gateway,now())
 }
 
 pub fn trend_for(app: &str, dir: &str) -> Option<Value> {
@@ -702,7 +766,7 @@ pub fn watch() {
     std::thread::sleep(std::time::Duration::from_secs(12));
     loop {
         snapshot(false);
-        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_secs(15));
     }
 }
 

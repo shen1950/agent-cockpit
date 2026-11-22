@@ -53,7 +53,10 @@ pub fn collect(app_id: &str, data_dir: &str) -> Option<Value> {
 /// Distinguish unavailable runtime, inaccessible data, timeout and empty history.
 /// Diagnostic messages never expose paths, credentials or conversation text.
 pub fn collect_with_error(app_id: &str, data_dir: &str) -> CollectResult {
-    if !supported(app_id) || data_dir.trim().is_empty() { return Ok(None); }
+    if data_dir.trim().is_empty() { return Ok(None); }
+    let candidate=Path::new(data_dir);
+    if !supported(app_id) && !["projects","sessions","tmp"].iter().any(|p|candidate.join(p).is_dir())
+        && !["opencode.db","data/opencode.db","cli/db/db.sqlite","database/data.db","state.sqlite"].iter().any(|p|candidate.join(p).is_file()) {return Ok(None);}
     let path = Path::new(data_dir);
     match std::fs::metadata(path) {
         Ok(m) if m.is_dir() => (),

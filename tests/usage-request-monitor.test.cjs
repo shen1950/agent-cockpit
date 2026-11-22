@@ -58,6 +58,33 @@ test('Agent, model and status filters apply immediately without assigning calls 
       { id: 2, started_at: 99, app_id: 'b', model: 'One', outcome: 'completed' }] };
   assert.deepEqual(monitor.selectRows(snapshot, { app: 'a', model: 'one', status: 'failed' }).recent.map(row => row.id), [1]);
   assert.equal(monitor.selectRows(snapshot, { status: 'failed' }).active.length, 0);
-  assert.deepEqual(monitor.selectRows(snapshot, { sourceId: 'a|local-profile' }), { active: [], recent: [] });
-  assert.deepEqual(monitor.selectRows({ available: false }), { active: [], recent: [] });
+  assert.deepEqual(monitor.selectRows(snapshot, { sourceId: 'a|local-profile' }), { active: [], recent: [], gatewayActive: [] });
+  assert.deepEqual(monitor.selectRows({ available: false }), { active: [], recent: [], gatewayActive: [] });
+});
+
+test('machine default includes direct clients and does not add overlapping gateway history', () => {
+  const a = { id: 'direct-dsh', app_id: 'dsh', model: 'byok', started_at: 99, channel: 'local', outcome: 'completed' };
+  const b = { id: 'db-zcode', app_id: 'zcode', model: 'custom', started_at: 99, channel: 'local', outcome: 'recorded' };
+  const ledger = { id: 'fallback', app_id: 'traework-cn', started_at: 99, channel: 'gateway_ledger', outcome: 'recorded' };
+  const frame = { scope: 'machine', available: true, generated_at: 100, active: [], recent: [a, b, ledger],
+    by_source: { 'local-profile': [a] }, by_app: { dsh: [a] },
+    gateway: { available: true, active: [{ app_id: 'dsh', model: 'byok', outcome: 'in_progress' }], recent: [{ ...a, id: 'same-wire-call' }] } };
+  assert.deepEqual(monitor.selectRows(frame).recent.map(row => row.id), ['direct-dsh', 'db-zcode', 'fallback']);
+  assert.equal(monitor.selectRows(frame).gatewayActive.length, 1);
+  assert.deepEqual(monitor.selectRows(frame, { mode: 'local' }).recent.map(row => row.id), ['direct-dsh', 'db-zcode']);
+  assert.deepEqual(monitor.selectRows(frame, { mode: 'gateway' }).recent.map(row => row.id), ['same-wire-call']);
+  assert.equal(monitor.selectRows(frame, { sourceId: 'local-profile' }).recent[0].id, 'direct-dsh');
+  assert.equal(monitor.selectRows(frame, { app: 'dsh' }).recent[0].id, 'direct-dsh');
+});
+
+test('all-read window preserves undated records without inventing a midnight timestamp', () => {
+  const frame = { scope: 'machine', available: true, generated_at: 100, active: [], recent: [{ id: 'daily', started_at: null, date: '2026-11-21', outcome: 'recorded' }] };
+  assert.equal(monitor.selectRows(frame).recent.length, 0);
+  assert.equal(monitor.selectRows(frame, { window: 0 }).recent.length, 1);
+});
+
+test('recorded timing is usable without falsely calling an unknown status successful', () => {
+  const result = monitor.summarize([{ outcome: 'recorded', duration_ms: 1000, first_content_ms: 0, output_tokens: 0 }]);
+  assert.equal(result.completed, 0); assert.equal(result.recorded, 1);
+  assert.equal(result.endToEndTps, 0); assert.equal(result.generationTps, 0); assert.equal(result.firstMs, 0);
 });

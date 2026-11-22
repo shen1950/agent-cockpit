@@ -118,6 +118,11 @@
 .urm-table td:last-child { min-width: 120px; }
 .urm-completed { color: var(--ok); }
 .urm-failed { color: var(--danger); }
+.urm-recorded, .urm-unfinished, .urm-unverified { color: var(--text-muted); }
+.urm-table td:nth-child(3) { min-width: 180px; max-width: 280px; white-space: normal; overflow-wrap: anywhere; }
+.urm-coverage { min-width: 0; max-width: 100%; margin-top: 14px; }
+.urm-coverage > summary { cursor: pointer; font: 600 13px var(--font-sans); }
+.urm-coverage-table { min-width: 980px; }
 .urm-cancelled, .urm-interrupted { color: var(--text-muted); }
 .urm #ud-request-content { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; max-width: 100%; }
 .urm .ud-monitor-grid { width: 100%; min-width: 0; }

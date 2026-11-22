@@ -67,7 +67,7 @@ impl Drop for Observation { fn drop(&mut self) { self.finish(None,"interrupted",
 
 /// First generated content includes reasoning/tool arguments; HTTP headers, heartbeats and usage are excluded.
 pub fn has_content(v: &Value) -> bool {
-    let nonempty = |s: &Value| s.as_str().is_some_and(|s| !s.is_empty());
+    let nonempty = |s: &Value| s.as_str().is_some_and(|s| !s.trim().is_empty());
     if matches!(v["type"].as_str(), Some("response.output_text.delta"|"response.reasoning_text.delta"|"response.reasoning_summary_text.delta"|"response.function_call_arguments.delta")) {
         return nonempty(&v["delta"]);
     }
@@ -100,7 +100,8 @@ pub fn observe_candidates(v: &Value, pending: &mut std::collections::BTreeSet<(b
     }
     seen
 }
-pub fn snapshot() -> Value {
+pub fn snapshot() -> Value { crate::usage_dashboard::requests_snapshot(raw_snapshot()) }
+fn raw_snapshot() -> Value {
     let Ok(state) = store().lock() else { return json!({"available":false,"reason":"请求监测暂不可用"}); };
     let active:Vec<Value> = state.active.values().rev().map(|entry|
         entry.view(entry.start.elapsed().as_secs_f64()*1000.0,None,"in_progress",None)).collect();

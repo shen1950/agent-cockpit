@@ -260,7 +260,16 @@
     if (!day) return `${date}\n没有采集记录`;
     return `${date}\n实测 ${full(day.exact)} Token\n估算 ${full(day.estimated)} Token`;
   }
-  const api = { normalizeSources, scopedSources, aggregate, modelOptions, dateRange, rangeLabel, rangeWindow, fillDays, format, csvRows, monitorValues, scopedMonitor, historicalRates, heatTooltip, mergeSnapshot, pollDelay };
+  // Vocabulary shares only calendar dates and Agent identity, never a vendor
+  // bill/account/model filter that the conversation index cannot reproduce.
+  function vocabularyScope(options = {}, sources = [], now = new Date()) {
+    const bounds = validDate(options.selectedDate)
+      ? { from: options.selectedDate, to: options.selectedDate }
+      : dateRange(options.range || 'all', now, options.from, options.to);
+    const source = sources.find(item => item.id === options.sourceId);
+    return { ...bounds, app: String(options.app || source?.app_id || '') };
+  }
+  const api = { normalizeSources, scopedSources, aggregate, modelOptions, dateRange, rangeLabel, rangeWindow, fillDays, format, csvRows, monitorValues, scopedMonitor, historicalRates, heatTooltip, mergeSnapshot, pollDelay, vocabularyScope };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.UsageDashboard = api;
   if (typeof document === 'undefined') return;
@@ -306,7 +315,14 @@
     const exportButton = action('导出 CSV', () => {
       const data = current(); const blob = new Blob(['\uFEFF' + csvRows(data)], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob), link = dom('a'); link.href = url; link.download = `AgentCockpit-usage-${dateKey(new Date())}.csv`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-    }); live.append(exportButton); tools.append(live);
+    });
+    const vocabularyButton = action('对话词云', () => {
+      const scope = vocabularyScope(state, state.data?.sources || []);
+      if (scope.from && scope.to && scope.from > scope.to) return;
+      root.dispatchEvent(new CustomEvent('cockpit-open-wordcloud', { detail: scope }));
+    });
+    vocabularyButton.title = '查看同一日期和 Agent 的对话表达；不携带账号、用量来源或模型筛选，消息条数不等于调用次数。';
+    live.append(exportButton, vocabularyButton); tools.append(live);
     const status = dom('div', 'ud-status'); status.id = 'ud-status'; status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     const error = dom('div', 'ud-error'); error.id = 'ud-error'; error.hidden = true; error.setAttribute('role', 'alert');
     const body = dom('div', 'ud-body'); body.id = 'ud-body';
@@ -645,5 +661,20 @@
   api.selectApp = function (app) {
     state.app = String(app || ''); state.sourceId = '';
     if (state.mounted) { updateSourceOptions(); paint(); }
+  };
+  api.selectWindow = function (scope = {}) {
+    const from = String(scope.from || ''), to = String(scope.to || '');
+    if ((from && !validDate(from)) || (to && !validDate(to)) || (from && to && from > to)) return;
+    state.app = String(scope.app || ''); state.sourceId = ''; state.model = ''; state.selectedDate = '';
+    state.range = from || to ? 'custom' : 'all';
+    // Custom usage controls require both ends. Resolve an open start against
+    // collected history, rather than silently turning 'all history' into today.
+    const first = (state.data?.sources || []).flatMap(source => (source.days || []).map(day => day.date)).filter(validDate).sort()[0];
+    state.from = from || first || '1970-01-01'; state.to = to || dateKey(new Date());
+    if (state.mounted) {
+      byId('ud-range').value = state.range; byId('ud-custom').hidden = state.range !== 'custom';
+      const inputs = byId('ud-custom').querySelectorAll('input'); inputs[0].value = state.from; inputs[1].value = state.to;
+      updateSourceOptions(); paint(true);
+    }
   };
 })(typeof globalThis === 'undefined' ? this : globalThis);
