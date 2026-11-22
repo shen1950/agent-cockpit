@@ -44,6 +44,16 @@ function setup(tab = 'client', native = false, options = {}) {
     tick: async (functionName) => { const entry = [...timers].find(([, fn]) => fn.name === functionName); assert.ok(entry, `missing timer ${functionName}`); timers.delete(entry[0]); await entry[1](); } };
 }
 function button(panel, label) { return descendants(panel).find(n => n.tag === 'button' && text(n) === label); }
+test('subscription cutoff uses the login snapshot even when quota is unavailable', () => {
+  const { context, instance } = setup('client', false, { auth: { mode: 'chatgpt', has_auth: true, plan: 'plus' } });
+  const render = () => text(context.chatgptQuotaPanel(instance));
+  instance.chatgpt_auth.expires_at = 1900000000;
+  assert.match(render(), /本期订阅截至未知/);
+  instance.chatgpt_auth.subscription_active_until = '2020-11-27T12:00:00+00:00';
+  assert.match(render(), /上次记录的订阅截止日2020年11月/);
+  instance.chatgpt_auth.mode = 'apikey';
+  assert.doesNotMatch(render(), /订阅/);
+});
 function actionPayloads(s, action) { return s.requests.filter(r => r[0] === 'action' && r[1].payload.action === action).map(r => r[1].payload); }
 test('all upstream login entry types are reachable', () => {
   const s = setup();

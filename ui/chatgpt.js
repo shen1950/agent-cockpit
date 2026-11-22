@@ -333,6 +333,18 @@ function chatgptQuotaPanel(instance, options = {}) {
   refresh.disabled = busy;
   panel.appendChild(el('div', { class: 'cpt-quota-head' },
     el('strong', {}, mode === 'apikey' ? 'API 余额' : '账号额度'), refresh));
+  if (auth.mode === 'chatgpt' && auth.has_auth) {
+    const until = Date.parse(auth.subscription_active_until || '');
+    const known = Number.isFinite(until);
+    if (known || (auth.plan && auth.plan !== 'free')) {
+      const label = known && until < Date.now() ? '上次记录的订阅截止日' : '本期订阅截至';
+      const date = known ? new Date(until).toLocaleDateString('zh-CN', {
+        year: 'numeric', month: 'long', day: 'numeric'
+      }) : '未知';
+      panel.appendChild(el('div', { class: 'cpt-quota-line', title: '来自该账号最近保存的登录信息' },
+        el('span', {}, label), el('b', {}, date)));
+    }
+  }
   if (state === 'cached' && hasReadings) panel.appendChild(el('p', { class: 'cpt-quota-message warning' }, quota.message || '本次读取未成功，显示上次成功读取的结果。'));
   for (const window of quota.windows || []) {
     let remaining = chatgptNumber(window.remaining_percent), used = chatgptNumber(window.used_percent);

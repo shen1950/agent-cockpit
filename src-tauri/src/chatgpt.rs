@@ -116,8 +116,12 @@ fn summary(v: &Value) -> Value {
     let id = v.pointer("/tokens/id_token").and_then(Value::as_str).filter(|s|!s.is_empty()).unwrap_or(access);
     let c = claims(id);
     let api = v["OPENAI_API_KEY"].as_str().filter(|s| !s.is_empty());
+    let plan_claims = &c["https://api.openai.com/auth"];
+    let active_until = plan_claims["chatgpt_subscription_active_until"].as_str()
+        .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok());
     json!({"has_auth": api.is_some() || !access.is_empty(), "mode": if api.is_some(){"apikey"}else{"chatgpt"},
-        "account": c["email"], "plan": c.get("https://api.openai.com/auth").and_then(|v|v.get("chatgpt_plan_type")),
+        "account": c["email"], "plan": plan_claims["chatgpt_plan_type"],
+        "subscription_active_until": if api.is_none() && !access.is_empty() { active_until } else { None },
         "expires_at": claims(access)["exp"], "has_refresh": v.pointer("/tokens/refresh_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty())})
 }
 pub fn status(m: &Value) -> Value {
@@ -637,6 +641,18 @@ pub fn action(act:&str,p:&Value)->Option<Value>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn summary_reads_subscription_cutoff_from_plan_claims_only() {
+        let cutoff = "2026-11-25T10:33:02+00:00";
+        let encode = |value: Value| format!("test.{}.test", crate::secrets::b64_encode(value.to_string().as_bytes()));
+        let access = encode(json!({"exp": 1900000000}));
+        for (field, expected) in [(json!(cutoff), json!(cutoff)), (json!("invalid"), Value::Null), (Value::Null, Value::Null)] {
+            let id = encode(json!({"https://api.openai.com/auth": {"chatgpt_subscription_active_until": field}}));
+            let result = summary(&json!({"tokens": {"access_token": access, "id_token": id}}));
+            assert_eq!(result["subscription_active_until"], expected);
+            assert_eq!(result["expires_at"], 1900000000);
+        }
+    }
     #[test] fn import_formats_and_arrays(){
         let cases=[r#"{"tokens":{"access_token":"abc","refresh_token":"rt_test","account_id":"acct"}}"#,r#"{"accessToken":"abc"}"#,r#"{"session":{"accessToken":"abc"}}"#,r#"{"accounts":[{"access_token":"abc"}]}"#];
         for input in cases{let out=normalize_many(input).unwrap();assert_eq!(out.len(),1);assert_eq!(out[0]["tokens"]["access_token"],"abc");}
