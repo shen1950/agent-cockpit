@@ -1,26 +1,13 @@
-//! Antigravity 界面汉化管理。引擎与词典来自第三方开源项目 qqxpee/antigravity2-cn，
-//! 随驾驶舱分发在 tools/antigravity-l10n/（来源与许可见同目录 NOTICE.md）。
-//!
-//! 职责只有两件事：检测 Antigravity 的 app.asar 是否已注入汉化；一键运行引擎完成
-//! 安装/更新。引擎自带「关闭 Antigravity → 备份 → npx 解包 → 注入 → 重打包」全流程，
-//! 这里只负责定位文件、起进程、守超时、验结果，不复制它的逻辑。
-
+//! Antigravity 桌面端汉化。Node 引擎读取 ASAR 索引，安装时先校验新包再替换原件。
 use serde_json::{json, Value};
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// 汉化引擎注入 menu.js 时留下的特征串：asar 里搜得到 = 已注入。
-const MARKER: &[u8] = b"MENU TRANSLATION START";
 const ENGINE_JS: &str = "localization_engine.js";
-/// 引擎要跑 npx 解包/重打包，首次还要下载 asar 工具包，给足 5 分钟。
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
-
-// ---------------------------------------------------------------------------
-// 定位
-// ---------------------------------------------------------------------------
+static INSTALL: Mutex<()> = Mutex::new(());
 
 /// Antigravity 的 resources/app.asar，解析链与 antigravity.rs 的 detect_ide_version 同源。
 fn asar_path() -> Option<PathBuf> {
@@ -49,224 +36,124 @@ fn engine_dir() -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("tools").join("antigravity-l10n"));
     }
-    candidates.into_iter().find(|d| d.join(ENGINE_JS).is_file())
-}
-
-// ---------------------------------------------------------------------------
-// 状态检测
-// ---------------------------------------------------------------------------
-
-fn find_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn localized(asar: &Path) -> bool {
-    fs::read(asar)
-        .map(|bytes| find_sub(&bytes, MARKER).is_some())
-        .unwrap_or(false)
-}
-
-/// 在 asar 头部找主 package.json 的 `"version": "x.y.z"`（取法同 antigravity.rs）。
-fn first_version_in(bytes: &[u8]) -> Option<String> {
-    let needle = b"\"version\"";
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let mut j = i + needle.len();
-            while j < bytes.len() && matches!(bytes[j], b' ' | b':' | b'\t' | b'\n' | b'\r') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' {
-                let start = j + 1;
-                let mut end = start;
-                while end < bytes.len() && bytes[end] != b'"' {
-                    end += 1;
-                }
-                let v = String::from_utf8_lossy(&bytes[start..end]).to_string();
-                let dotted = v.split('.').count() >= 2;
-                if dotted && v.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                    return Some(v);
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn asar_version(asar: &Path) -> Option<String> {
-    let bytes = fs::read(asar).ok()?;
-    let head = &bytes[..bytes.len().min(512 * 1024)];
-    first_version_in(head)
-}
-
-fn node_available() -> bool {
-    Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn l10n_status() -> Value {
-    let asar = asar_path();
-    let engine = engine_dir();
-    json!({
-        "ok": true,
-        "found": asar.is_some(),
-        "asar": asar.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-        "version": asar.as_ref().and_then(|p| asar_version(p)).unwrap_or_default(),
-        "localized": asar.as_ref().map(|p| localized(p)).unwrap_or(false),
-        "engine_ready": engine.is_some(),
-        "engine_dir": engine.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-        "node_ready": node_available(),
+    candidates.into_iter().find(|d| {
+        [ENGINE_JS, "archive.cjs", "dicts/common.json"]
+            .iter()
+            .all(|name| d.join(name).is_file())
     })
 }
 
-// ---------------------------------------------------------------------------
-// 安装 / 更新
-// ---------------------------------------------------------------------------
-
-#[cfg(windows)]
-fn hide_window(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    // CREATE_NO_WINDOW：不闪黑框
-    cmd.creation_flags(0x0800_0000);
-}
-
-#[cfg(not(windows))]
-fn hide_window(_cmd: &mut Command) {}
-
-fn tail(text: &str, keep: usize) -> String {
-    let text = text.trim_end();
-    if text.chars().count() <= keep {
-        return text.to_string();
-    }
-    let skipped = text.chars().count() - keep;
-    let cut: String = text.chars().skip(skipped).collect();
-    format!("…{cut}")
-}
-
-fn l10n_install() -> Value {
-    let Some(engine) = engine_dir() else {
-        return json!({"ok": false, "msg": "未找到汉化引擎（tools/antigravity-l10n/localization_engine.js）"});
-    };
-    if !node_available() {
-        return json!({"ok": false, "msg": "本机没有可用的 node，请先安装 Node.js 再装汉化"});
-    }
-    let Some(asar) = asar_path() else {
-        return json!({"ok": false, "msg": "未找到 Antigravity 安装目录（resources/app.asar）"});
-    };
-
+fn engine_command(engine: &Path, asar: &Path, install: bool) -> Result<String, String> {
     let mut cmd = Command::new("node");
     cmd.arg(engine.join(ENGINE_JS))
-        .arg("--brand-title")
-        .arg("english")
-        .current_dir(&engine)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    // 引擎内部会调 npx 拉 asar 工具包，这两个环境变量让它免交互确认
-    cmd.env("CI", "1").env("NPM_CONFIG_YES", "true");
-    hide_window(&mut cmd);
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return json!({"ok": false, "msg": format!("启动汉化引擎失败: {e}")}),
-    };
-    // 管道必须一直有人读，否则子进程写满缓冲区会卡死；各起一个线程排干。
-    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
-    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
-
+        .arg("--install-dir")
+        .arg(asar);
+    if install {
+        cmd.args([
+            "--brand-title",
+            "english",
+            "--no-restart",
+            "--localization-only",
+        ]);
+    } else {
+        cmd.arg("--status");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
+        .current_dir(engine)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法运行 Node.js，请检查安装和 PATH：{e}"))?;
+    fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    }
+    let out = drain(child.stdout.take().unwrap());
+    let err = drain(child.stderr.take().unwrap());
+    let limit = Duration::from_secs(if install { 300 } else { 10 });
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if started.elapsed() > INSTALL_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(500));
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match other {
+                    Err(e) => format!("无法读取汉化引擎状态：{e}"),
+                    _ => format!("汉化引擎等待超时（{} 秒），请刷新状态", limit.as_secs()),
+                });
             }
-            Err(_) => break None,
         }
     };
-
-    let out = out_handle.join().unwrap_or_default();
-    let err = err_handle.join().unwrap_or_default();
-    let mut log = String::from_utf8_lossy(&out).to_string();
-    log.push_str(&String::from_utf8_lossy(&err));
-    let log = tail(&log, 4000);
-
-    match status {
-        None => json!({"ok": false, "msg": "汉化引擎超时（5 分钟）被终止", "output": log}),
-        Some(st) if !st.success() => json!({"ok": false, "msg": "汉化引擎运行失败，详见输出", "output": log}),
-        Some(_) => {
-            let done = localized(&asar);
-            let msg = if done {
-                "汉化已安装/更新，重新打开 Antigravity 生效"
-            } else {
-                "引擎跑完了，但没在 app.asar 里找到注入标记，可能不兼容当前版本"
-            };
-            json!({"ok": done, "localized": done, "msg": msg, "output": log})
-        }
+    let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
+    if status.success() {
+        Ok(stdout)
+    } else {
+        let stderr = err.join().unwrap_or_default();
+        Err(format!(
+            "汉化引擎失败：{}",
+            String::from_utf8_lossy(&stderr).trim()
+        ))
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tauri 命令
-// ---------------------------------------------------------------------------
+fn run(action: &str) -> Result<Value, String> {
+    let install = match action {
+        "install" => true,
+        "status" => false,
+        _ => return Err("未知汉化操作".into()),
+    };
+    let _guard = if install {
+        Some(INSTALL.try_lock().map_err(|_| "汉化正在安装中")?)
+    } else {
+        None
+    };
+    let asar = asar_path();
+    let engine = engine_dir();
+    if let (Some(asar), Some(engine)) = (&asar, &engine) {
+        let log = if install {
+            engine_command(engine, asar, true)?
+        } else {
+            String::new()
+        };
+        let stdout = engine_command(engine, asar, false)?;
+        let result: Value =
+            serde_json::from_str(&stdout).map_err(|e| format!("汉化状态无法解析：{e}"))?;
+        let version = result["version"].as_str().ok_or("缺少客户端版本")?;
+        let localized = result["localized"].as_bool().ok_or("缺少汉化状态")?;
+        if install && !localized {
+            return Err("当前程序包未通过汉化校验".into());
+        }
+        Ok(
+            json!({"ok":true, "found":true, "version":version, "localized":localized,
+            "engine_ready":true, "node_ready":true, "output":log.trim_end(),
+            "msg":if install { "汉化已安装，重新打开 Antigravity 生效" } else { "" }}),
+        )
+    } else if install {
+        Err("未找到 Antigravity 程序包或汉化引擎，请刷新状态".into())
+    } else {
+        Ok(
+            json!({"ok":true, "found":asar.is_some(), "engine_ready":engine.is_some(),
+            "node_ready":false}),
+        )
+    }
+}
 
-/// 前端入口：payload {action: "status" | "install"}。业务失败走 {ok:false,msg}，
-/// 不返回 Err（与 commands.rs 同一套约定）。install 会强杀 Antigravity.exe，
-/// 确认对话框由前端负责。
 #[tauri::command]
 pub async fn antigravity_l10n(payload: Value) -> Result<Value, String> {
-    let act = payload["action"].as_str().unwrap_or("status");
-    let result = match act {
-        "install" => l10n_install(),
-        _ => l10n_status(),
-    };
-    Ok(result)
-}
-
-// ---------------------------------------------------------------------------
-// 测试
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn marker_search_finds_injection() {
-        let mut fake = b"console.log('official');".to_vec();
-        fake.extend_from_slice(b"\n/* --- MENU TRANSLATION START --- */\nconst translations={};");
-        assert!(find_sub(&fake, MARKER).is_some());
-        assert!(find_sub(b"clean official asar", MARKER).is_none());
-    }
-
-    #[test]
-    fn version_scan_reads_package_json_field() {
-        let head = br#"{"name":"antigravity","productName":"Antigravity","version":"2.29.0","main":"dist/main.js"}"#;
-        assert_eq!(first_version_in(head).as_deref(), Some("2.29.0"));
-        assert_eq!(first_version_in(b"{}"), None);
-    }
-
-    #[test]
-    fn tail_keeps_last_lines() {
-        assert_eq!(tail("abcdef", 10), "abcdef");
-        assert_eq!(tail("abcdef", 3), "…def");
-    }
+    let action = payload["action"].as_str().unwrap_or("status").to_owned();
+    let result = tauri::async_runtime::spawn_blocking(move || run(&action))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(result.unwrap_or_else(|msg| json!({"ok": false, "msg": msg})))
 }

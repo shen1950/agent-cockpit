@@ -3,6 +3,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const child_process = require('child_process');
+const { withArchive, writePatchedArchive } = require('./archive.cjs');
 
 // macOS 环境下自动补全 PATH，确保 npx、codesign 等工具能被顺利找到
 if (process.platform === 'darwin') {
@@ -183,22 +184,15 @@ function normalizeText(text) {
 function loadDictionary() {
     const totalMap = {};
     const dictsDir = path.join(__dirname, DICTS_FOLDER);
-    if (fs.existsSync(dictsDir)) {
-        const files = fs.readdirSync(dictsDir);
-        for (const file of files) {
-            if (file.endsWith('.json')) {
-                try {
-                    const filePath = path.join(dictsDir, file);
-                    const fileContent = fs.readFileSync(filePath, 'utf-8');
-                    const data = JSON.parse(fileContent);
-                    for (const [k, v] of Object.entries(data)) {
-                        const normK = normalizeText(k);
-                        if (normK) totalMap[normK] = v;
-                    }
-                } catch (e) {
-                    // ignore
-                }
-            }
+    const files = fs.readdirSync(dictsDir).filter(file => file.endsWith('.json'));
+    if (!files.includes('common.json')) throw new Error('汉化词典缺少 common.json');
+    for (const file of files) {
+        const entries = Object.entries(JSON.parse(fs.readFileSync(path.join(dictsDir, file), 'utf8')));
+        if (!entries.length) throw new Error('汉化词典为空：' + file);
+        for (const [key, value] of entries) {
+            if (typeof value !== 'string') throw new Error('汉化词条格式错误：' + file);
+            const normalized = normalizeText(key);
+            if (normalized) totalMap[normalized] = value;
         }
     }
     if (BRAND_TITLE_MODE === 'english') {
@@ -1272,91 +1266,69 @@ function ensureWritePermission(targetDir) {
 // ==========================================
 // Antigravity 2.0 汉化引擎 (ASAR打包注入模式)
 // ==========================================
+function archiveStatus(file) {
+    return withArchive(file, ({ header, read }) => {
+        const version = JSON.parse(read(header.files['package.json'])).version;
+        if (!version) throw new Error('无法读取 Antigravity 版本');
+        const preload = read(header.files.dist?.files['preload.js']);
+        return { version, localized: preload.includes(SIGNATURE_START) && preload.includes(SIGNATURE_END) };
+    });
+}
+
 function install20(resourcesDir) {
-    const asarPath = path.join(resourcesDir, "app.asar");
-    const bakPath = path.join(resourcesDir, "app.asar.bak");
-
-    if (!fs.existsSync(asarPath)) {
-        console.error(`[错误] 未在资源目录中找到 app.asar: ${resourcesDir}`);
-        return false;
-    }
-
-    // 1. 备份与官方更新检测
-    let isAlreadyLocalized = false;
+    const asarPath = path.join(resourcesDir, 'app.asar');
+    const backup = asarPath + '.bak';
+    const stage = fs.mkdtempSync(path.join(resourcesDir, '.l10n-'));
     try {
-        const asarBuffer = fs.readFileSync(asarPath);
-        isAlreadyLocalized = asarBuffer.indexOf(Buffer.from(SIGNATURE_START, "utf8")) !== -1;
-    } catch (e) {}
-
-    if (!isAlreadyLocalized) {
-        console.log(`[备份] 检测到全新官方英文版本，正在同步创建/更新官方备份包: ${bakPath} ...`);
-        try {
-            fs.copyFileSync(asarPath, bakPath);
-            console.log(`[备份] 备份成功！`);
-        } catch (e) {
-            console.error(`[错误] 创建备份失败: ${e.message}`);
-            if (process.platform === 'darwin' && e.code === 'EPERM') {
-                console.error(`[提示] macOS 写入受限，请使用管理员权限运行脚本。`);
+        const snapshot = path.join(stage, 'original');
+        fs.copyFileSync(asarPath, snapshot);
+        const digest = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+        const before = digest(snapshot);
+        const current = archiveStatus(snapshot);
+        const source = current.localized ? backup : snapshot;
+        if (current.localized) {
+            if (!fs.existsSync(backup)) throw new Error('缺少官方原版备份，请先修复或更新 Antigravity');
+            const original = archiveStatus(backup);
+            if (original.localized || original.version !== current.version)
+                throw new Error('备份与当前官方版本不匹配，请先修复或更新 Antigravity');
+        }
+        const output = path.join(stage, 'app.asar');
+        withArchive(source, archive => {
+            const scripts = {};
+            for (const name of ['preload.js', 'menu.js', 'tray.js', 'loadingOverlay.js', 'updater.js']) {
+                const entry = archive.header.files.dist.files[name];
+                if (entry) scripts[name] = archive.read(entry).toString('utf8');
             }
-            return false;
-        }
-    } else if (fs.existsSync(bakPath)) {
-        // 尝试用官方备份覆盖当前 app.asar，以确保每次汉化都基于最干净的官方英文包
-        try {
-            fs.copyFileSync(bakPath, asarPath);
-            console.log(`[还原] 已重置当前 app.asar 为官方原始备份包，以进行全新注入...`);
-        } catch (e) {
-            console.log(`[提示] 当前 app.asar 被锁定（可能是客户端正在运行），将使用当前包进行增量注入。`);
-        }
-    } else {
-        console.log(`[备份] 正在创建官方原始包备份: app.asar.bak ...`);
-        try {
-            fs.copyFileSync(asarPath, bakPath);
-            console.log(`[备份] 备份成功！`);
-        } catch (e) {
-            console.error(`[错误] 创建备份失败: ${e.message}`);
-            return false;
-        }
+            translateScripts(scripts);
+            for (const [name, script] of Object.entries(scripts))
+                new (require('node:vm').Script)(script, { filename: name });
+            writePatchedArchive(output, archive, scripts);
+        });
+        const result = archiveStatus(output);
+        if (result.version !== current.version || !result.localized) throw new Error('新程序包汉化校验失败');
+        if (digest(asarPath) !== before) throw new Error('安装期间客户端程序包发生变化，请刷新后重试');
+        if (!current.localized) fs.renameSync(snapshot, backup);
+        fs.renameSync(output, asarPath);
+        return true;
+    } finally {
+        fs.rmSync(stage, { recursive: true, force: true });
     }
+}
 
-    // 2. 临时提取目录
-    const tempDir = path.join(__dirname, "_temp_asar");
-    if (fs.existsSync(tempDir)) {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-
-    console.log(`[解包] 正在使用 npx 提取 app.asar...`);
-    const extractRes = runCommandSync(`npx -y @electron/asar extract "${asarPath}" "${tempDir}"`);
-    if (!extractRes.success || !fs.existsSync(tempDir)) {
-        console.error(`[错误] 解包失败，可能是由于系统未安装 Node.js/npm 或者网络限制。`);
-        console.error(`详情: ${extractRes.stderr}\n${extractRes.stdout}`);
-        return false;
-    }
-
-    // 3. 注入 preload.js
-    const preloadPath = path.join(tempDir, "dist", "preload.js");
-    if (!fs.existsSync(preloadPath)) {
-        console.error(`[错误] 解压后未能在指定路径找到 preload.js: ${preloadPath}`);
-        fs.rmSync(tempDir, { recursive: true, force: true });
-        return false;
-    }
-
-    console.log(`[修改] 正在向 preload.js 注入汉化代码...`);
-    let content = fs.readFileSync(preloadPath, 'utf-8');
-
+function translateScripts(scripts) {
+    const content = scripts['preload.js'];
     // 清理已有的汉化，重新注入
     const cleanedContent = cleanJsContent(content);
     const translationJs = generateJs();
     const newContent = cleanedContent + "\n" + translationJs;
 
-    fs.writeFileSync(preloadPath, newContent, 'utf-8');
+    scripts['preload.js'] = newContent;
     console.log(`[修改] 注入成功！`);
 
     // 3.1 注入 menu.js (系统菜单汉化)
-    const menuPath = path.join(tempDir, "dist", "menu.js");
-    if (fs.existsSync(menuPath)) {
+    if (scripts['menu.js']) {
         console.log(`[修改] 正在向 menu.js 注入菜单汉化代码...`);
-        let menuContent = fs.readFileSync(menuPath, 'utf-8');
+        let menuContent = scripts['menu.js'];
         
         const menuCleaned = cleanMenuJsContent(menuContent);
         
@@ -1521,7 +1493,7 @@ function install20(resourcesDir) {
         const idx = menuCleaned.indexOf(targetStr);
         if (idx !== -1) {
             const patchedMenuContent = menuCleaned.substring(0, idx) + menuTranslationJs + "\n    " + menuCleaned.substring(idx);
-            fs.writeFileSync(menuPath, patchedMenuContent, 'utf-8');
+            scripts['menu.js'] = patchedMenuContent;
             console.log(`[修改] 菜单汉化注入成功！`);
         } else {
             console.warn(`[警告] 未能在 menu.js 中找到设定的插入点。`);
@@ -1529,10 +1501,9 @@ function install20(resourcesDir) {
     }
 
     // 3.2 注入 tray.js (任务栏右键菜单汉化)
-    const trayPath = path.join(tempDir, "dist", "tray.js");
-    if (fs.existsSync(trayPath)) {
+    if (scripts['tray.js']) {
         console.log(`[修改] 正在向 tray.js 注入任务栏菜单汉化...`);
-        let trayContent = fs.readFileSync(trayPath, 'utf-8');
+        let trayContent = scripts['tray.js'];
         
         // 先清理已有的汉化块
         let trayCleaned = cleanTrayJsContent(trayContent);
@@ -1555,9 +1526,9 @@ function install20(resourcesDir) {
         if (translations[item.label]) {
             item.label = translations[item.label];
         } else if (item.label.startsWith('Open ')) {
-            item.label = (USE_TW ? '開啟 ' : '打开 ') + item.label.slice(5);
+            item.label = '${USE_TW ? '開啟 ' : '打开 '}' + item.label.slice(5);
         } else if (item.label === 'Quit') {
-            item.label = USE_TW ? '結束' : '退出';
+            item.label = '${USE_TW ? '結束' : '退出'}';
         }
     }
     /* --- TRAY TRANSLATION END --- */`;
@@ -1591,15 +1562,14 @@ function install20(resourcesDir) {
             : "countItem.label = count > 0 ? `${count} 个智能体运行中` : '无运行中的智能体';";
         trayPatched = trayPatched.replace(countRegex, replacementCount);
         
-        fs.writeFileSync(trayPath, trayPatched, 'utf-8');
+        scripts['tray.js'] = trayPatched;
         console.log(`[修改] 任务栏菜单汉化注入成功！`);
     }
 
     // 3.3 注入 loadingOverlay.js (加载页汉化)
-    const loadingPath = path.join(tempDir, "dist", "loadingOverlay.js");
-    if (fs.existsSync(loadingPath)) {
+    if (scripts['loadingOverlay.js']) {
         console.log(`[修改] 正在向 loadingOverlay.js 注入加载页汉化...`);
-        let loadingContent = fs.readFileSync(loadingPath, 'utf-8');
+        let loadingContent = scripts['loadingOverlay.js'];
         
         const replacementText = USE_TW
             ? '<div class="text">正在載入 Antigravity…</div>'
@@ -1610,15 +1580,14 @@ function install20(resourcesDir) {
             .replace('<div class="text">反重力引擎已啟動，正在努力擺脫地心引力...</div>', replacementText)
             .replace('<div class="text">反重力引擎已启动，正在努力摆脱地心引力...</div>', replacementText);
         
-        fs.writeFileSync(loadingPath, loadingContent, 'utf-8');
+        scripts['loadingOverlay.js'] = loadingContent;
         console.log(`[修改] 加载页汉化注入成功！`);
     }
 
     // 3.4 注入 updater.js (更新弹窗汉化)
-    const updaterPath = path.join(tempDir, "dist", "updater.js");
-    if (fs.existsSync(updaterPath)) {
+    if (scripts['updater.js']) {
         console.log(`[修改] 正在向 updater.js 注入更新弹窗汉化...`);
-        let updaterContent = fs.readFileSync(updaterPath, 'utf-8');
+        let updaterContent = scripts['updater.js'];
         
         // 替换 Check for Updates 弹窗的属性
         const targetOptions = `                title: 'Check for Updates',
@@ -1633,27 +1602,10 @@ function install20(resourcesDir) {
                 buttons: ['确定'],`;
         
         updaterContent = updaterContent.replace(targetOptions, replacementOptions);
-        fs.writeFileSync(updaterPath, updaterContent, 'utf-8');
+        scripts['updater.js'] = updaterContent;
         console.log(`[修改] 更新弹窗汉化注入成功！`);
     }
 
-    // 4. 重新打包
-    console.log(`[打包] 正在将修改后的内容打包回 app.asar...`);
-    const packRes = runCommandSync(`npx -y @electron/asar pack "${tempDir}" "${asarPath}"`);
-    
-    // 5. 清理临时文件夹
-    fs.rmSync(tempDir, { recursive: true, force: true });
-
-    if (!packRes.success) {
-        console.error(`[错误] 打包失败。`);
-        console.error(`详情: ${packRes.stderr}\n${packRes.stdout}`);
-        return false;
-    }
-
-    cleanElectronCache();
-    resignAppOnMac(resourcesDir);
-    console.log(`[√] Antigravity 2.0 汉化部署完成！`);
-    return true;
 }
 
 function restore20(resourcesDir) {
@@ -1893,7 +1845,7 @@ function main() {
     wasAppRunning = checkIfAppIsRunning();
     if (noKill) {
         console.log("[跳过] 检测到 --no-kill 参数，跳过关闭 Antigravity 运行进程。");
-    } else {
+    } else if (wasAppRunning) {
         closeAntigravityProcesses();
     }
 
@@ -1939,16 +1891,20 @@ function main() {
         console.log("====== 正在安装 Antigravity 中文汉化 ======");
         if (isV2) {
             success = install20(resourcesDir);
+            if (success) {
+                cleanElectronCache();
+                resignAppOnMac(resourcesDir);
+            }
         } else {
             success = install10(installDir);
         }
-        if (success) {
+        if (success && !args.includes('--localization-only')) {
             injectProxyIfNeeded(installDir);
         }
     }
 
     // 5. 校验通过且原来客户端在运行，则自动重新启动客户端
-    if (success && wasAppRunning) {
+    if (success && wasAppRunning && !args.includes('--no-restart')) {
         console.log("\n[启动] 检测到安装前反重力客户端处于开启状态，正在重新启动客户端...");
         try {
             if (process.platform === 'win32') {
@@ -1981,4 +1937,18 @@ function main() {
     }
 }
 
-main();
+if (require.main === module) {
+    try {
+        if (process.argv.includes('--status')) {
+            loadDictionary();
+            console.log(JSON.stringify(archiveStatus(getOptionValue('--install-dir'))));
+        } else {
+            main();
+        }
+    } catch (error) {
+        console.error(error.message);
+        process.exitCode = 1;
+    }
+}
+
+module.exports = { archiveStatus, install20 };
