@@ -343,16 +343,12 @@ html.rail #btn-nav-toggle::before { content: "\00BB" }
   border-top: 1px solid var(--line); margin-top: var(--sp-1);
   display: flex; flex-direction: column; gap: var(--sp-1);
 }
-/* 侧栏最下面这一截：首页 / 更多 / 设置 打底，外观里拖进来的行也出现在这里。
-   悬停/选中的底色不铺满整条侧栏，收成固定宽（她量的蓝框 ≈178px）；
-   侧栏拖得比这还窄时 min 兜底铺满。 */
+/* 底部入口沿用 .applist button 的整行宽度，点击区与悬停底色一起随侧栏伸缩。 */
 #viewlist li { position: relative }
-#viewlist button { width: min(100%, 178px) }
 /* 「更多」「设置」弹层开着时入口行保持高亮，跟 hover 一致 */
 #btn-more-menu[aria-expanded="true"], #btn-gear-menu[aria-expanded="true"] {
   background: var(--bg-hover); color: var(--text);
 }
-/* 图标条里菜单行收成 54px（跟 Agent 按钮同宽同列）。宽度规则本体在文件末尾的 rail 块里。 */
 /* 弹层：挂在 body 上的独立 fixed 层，理由和 .tipbox 一样——
    .side-fixed 现在会滚，绝对定位的子元素放进去会被 overflow 裁掉 */
 .sidepop {
@@ -362,6 +358,19 @@ html.rail #btn-nav-toggle::before { content: "\00BB" }
   display: flex; flex-direction: column; gap: 1px;
 }
 .sidepop[hidden] { display: none }
+/* 支持锚点定位的 WebView2 直接跟随展开的按钮。覆盖旧 WebView 用的一次性内联坐标。 */
+@supports (left: anchor(right)) {
+  #viewlist [aria-expanded="true"] { anchor-name: --side-menu-trigger }
+  .sidepop {
+    --menu-width: min(168px, calc(100% - 16px));
+    position-anchor: --side-menu-trigger;
+    width: var(--menu-width); min-width: 0;
+    left: clamp(8px, calc(anchor(right) + 6px), calc(100% - var(--menu-width) - 8px)) !important;
+    top: 8px !important; bottom: max(8px, anchor(bottom));
+    align-self: safe end; height: max-content; max-height: calc(100% - 16px);
+    overflow-y: auto;
+  }
+}
 .sidepop button {
   display: flex; align-items: center; gap: 10px; width: 100%;
   padding: 7px 9px; border-radius: var(--r-sm); text-align: left;
@@ -1652,7 +1661,8 @@ html.rail .applist .badge, html.rail .applist .cap { visibility: hidden }
 html.rail #viewlist .label { display: none }
 /* 菜单行的图标也钉在展开态的位置（x=33），不用居中——居中会让它横挪 11px，
    而且展开态里它本来就跟 Agent 图标（x=36）差 3px，收起后保持同一差值才叫"没动" */
-html.rail #viewlist button { width: 54px }html.rail .btn.addapp { font-size: 0; margin: var(--sp-2) var(--sp-1) 0; width: calc(100% - var(--sp-2)) }
+html.rail #viewlist button { font-size: 0; flex-wrap: nowrap }
+html.rail .btn.addapp { font-size: 0; margin: var(--sp-2) var(--sp-1) 0; width: calc(100% - var(--sp-2)) }
 html.rail .btn.addapp::after { content: "＋"; font-size: 15px }
 /* 图标条模式下两个扫描按钮竖排、只留图标 */
 html.rail .sidehead { justify-content: center }
