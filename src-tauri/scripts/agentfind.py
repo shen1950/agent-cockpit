@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -79,12 +80,33 @@ def _script_fingerprint():
     reusing a live service, so a leftover older build cannot keep serving a
     stale UI. Must stay byte-identical to script_fingerprint() in agentfind.rs."""
     h = 0xcbf29ce484222325
-    for b in Path(__file__).read_bytes():
-        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    components = (Path(__file__), Path(__file__).with_name("wordcloud_core.py"))
+    for component in components:
+        for b in component.read_bytes() if component.exists() else b"":
+            h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
     return f"{h:016x}"
 
 
 SCRIPT_FINGERPRINT = _script_fingerprint()
+SESSIONS_CONTRACT = 2 if Path(__file__).with_name("wordcloud_core.py").is_file() else 0
+_WORDCLOUD_MODULE = None
+_WORDCLOUD_IMPORT_LOCK = threading.Lock()
+
+
+def conversation_wordcloud(params):
+    """Load the bundled offline analyzer by path, including under Python -I."""
+    global _WORDCLOUD_MODULE
+    with _WORDCLOUD_IMPORT_LOCK:
+        if _WORDCLOUD_MODULE is None:
+            path = Path(__file__).with_name("wordcloud_core.py")
+            if not path.is_file():
+                raise RuntimeError("本地词云组件缺失，请更新驾驶舱后重新连接会话看板。")
+            spec = importlib.util.spec_from_file_location("agentfind_wordcloud_core", path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+            _WORDCLOUD_MODULE = module
+    return _WORDCLOUD_MODULE.query(DB_PATH, params)
 
 
 # --------------------------------------------------------------------------
@@ -426,7 +448,7 @@ AGENT_REGISTRY = [
     ("kiro", "Kiro"), ("windsurf", "Windsurf"), ("github-copilot", "GitHub Copilot"),
     ("zed", "Zed"), ("grok", "Grok Bot"), ("codebuddy", "CodeBuddy"),
     ("codebuddy-cn", "CodeBuddy CN"), ("trae", "Trae"), ("trae-solo", "TRAE SOLO"),
-    ("trae-solo-cn", "TRAE SOLO CN"),
+    ("trae-solo-cn", "TRAE SOLO CN"), ("raccoon", "商汤小浣熊"),
 ]
 
 # registry id → AgentFind 的 source id。已有本地数据的沿用现成 source（含 DB 里的计数），
@@ -443,8 +465,10 @@ REGISTRY_MAP = {
     "kiro": "kiro", "windsurf": "windsurf", "github-copilot": "vscode-copilot",
     "zed": "zed", "grok": "grok", "codebuddy": ".codebuddy",
     "codebuddy-cn": "codebuddy-cn", "trae": "trae", "trae-solo": "trae-solo",
-    "trae-solo-cn": "trae-solo-cn",
+    "trae-solo-cn": "trae-solo-cn", "raccoon": "raccoon",
 }
+
+WAL_AWARE_FILES = {"local-chat.sqlite3"}
 
 SKIP_DIRS = {"node_modules", ".git", "vendor_imports", "backups_state", "skills", "plugins"}
 SCAN_SKIP = {".agents", ".cache", ".config", ".local", ".npm", ".cargo", ".conda", ".android"}
@@ -455,12 +479,40 @@ def pretty(dirname: str) -> str:
     return re.sub(r"[-_]+", " ", name).strip().title() or name
 
 
+def _profile_override(app_id: str):
+    """档案被搬到别处时（走 `--client-profile` 启动的产品，如商汤小浣熊），驾驶舱在
+    `profile-overrides.json` 里记着当前真实位置。这里必须跟着读——否则数据源还指着
+    已经搬走的旧目录，这个 Agent 会从界面上直接消失，而且不报错。"""
+    root = Path(os.environ.get("AGENT_COCKPIT_HOME") or (HOME / ".agent-cockpit"))
+    try:
+        table = json.loads((root / "profile-overrides.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = table.get(app_id) if isinstance(table, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    p = Path(raw.strip())
+    # 相对路径不认；目录不存在的覆盖值是过期配置，也别跟着走
+    return p if p.is_absolute() and p.is_dir() else None
+
+
+def _raccoon_databases():
+    profile = _profile_override("raccoon")
+    if profile:
+        return [profile / "user-data/local-chat.sqlite3"]
+    roaming = Path(os.environ.get("APPDATA", "")) / "office-raccoon"
+    candidates = (HOME / ".office-raccoon/user-data/local-chat.sqlite3",
+                  roaming / "user-data/local-chat.sqlite3", roaming / "local-chat.sqlite3")
+    return next(([db] for db in candidates if db.is_file()), [])
+
+
 def discover_sources():
     """[(source_id, label, kind, [root, ...])]，kind ∈ claude_jsonl | codex_jsonl | opencode_db | trae_memory | copilot_db"""
     out, known = [], set()
 
     def add(sid, label, kind, roots):
-        roots = [r for r in roots if Path(r).exists()]
+        if kind != "raccoon_sqlite":
+            roots = [r for r in roots if Path(r).exists()]
         if roots and sid not in known:
             known.add(sid)
             out.append((sid, label, kind, roots))
@@ -544,8 +596,10 @@ def discover_sources():
         "trae": [APPDATA / "Trae"],
         "trae-solo": [APPDATA / "TRAE SOLO"],
         "trae-solo-cn": [APPDATA / "TRAE SOLO CN"],
+        "raccoon": _raccoon_databases(),
     }
     agent_kind = {
+        "raccoon": "raccoon_sqlite",
         "astudio": "astudio_rollout",
         "antigravity": "gemini_db",
         "zcode": "opencode_db", "opencode": "opencode_db",
@@ -576,7 +630,8 @@ def discover_sources():
 
 KIND_PATTERN = {"opencode_db": "*.db", "copilot_db": "session-store.db",
                 "dsh_jsonl_zst": "*", "trae_memory": "*",
-                "astudio_rollout": "*.jsonl", "gemini_db": "*.db"}
+                "astudio_rollout": "*.jsonl", "gemini_db": "*.db",
+                "raccoon_sqlite": "local-chat.sqlite3"}
 
 # 像 Agent 数据目录的名字特征；命中才去嗅探，避免把 Adobe/Ansys 那些也扫一遍
 AGENTISH = re.compile(
@@ -1102,6 +1157,98 @@ def parse_opencode_db(path: Path, sid="opencode", label="opencode"):
     return out
 
 
+_RACCOON_SKIP_TYPES = {
+    "reasoning", "thinking", "tool", "tool_call", "tool_result", "tool-call",
+    "system", "notice", "error", "plan", "file", "artifact", "suggestion", "event",
+}
+
+
+def _raccoon_text(value, depth=0):
+    """从 payload 的 content 里取正文。content 可能是字符串、块列表，或助手侧的对象
+    （content.stages[].content 才是真正的分段正文），逐层收敛到纯文本。"""
+    if value is None or depth > 16 or isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        return ""
+    if isinstance(value, list):
+        return "\n".join(t for t in (_raccoon_text(v, depth + 1) for v in value) if t)
+    if isinstance(value, dict):
+        if value.get("type") not in (None, "generate", "text", "markdown", "input_text", "output_text"):
+            return ""
+        if "stages" in value:
+            stages = value["stages"]
+            if not isinstance(stages, list):
+                return ""
+            return "\n".join(text for stage in stages if isinstance(stage, dict)
+                             and stage.get("type") in (None, "generate", "text", "markdown")
+                             and (text := _raccoon_text(stage.get("content"), depth + 1)))
+        for key in ("text", "markdown", "content", "parts", "value", "answer", "body"):
+            if key in value:
+                got = _raccoon_text(value[key], depth + 1)
+                if got.strip():
+                    return got
+        return ""
+    return ""
+
+
+def parse_raccoon_db(path: Path, sid="raccoon", label="商汤小浣熊"):
+    """商汤小浣熊（@raccoon/office-desktop）：本地会话库
+    `<档案>/user-data/local-chat.sqlite3`，sessions + messages 两张表，
+    正文在 messages.payload_json 的 content 字段（会话标题/工作区直接取列）。
+
+    只读事务从同一个 SQLite 快照读取两张表，包含已提交的 WAL。
+    读取错误交给刷新器重试；成功读取的空库才代表索引应清空。
+    """
+    msgs = {}
+    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("begin")
+        rows = list(con.execute(
+            "select id, title, workspace_dir, created_at_ms, updated_at_ms, "
+            "last_chatted_at_ms from sessions order by created_at_ms"))
+        for r in con.execute(
+                "select session_id, seq, role, type, created_at_ms, payload_json "
+                "from messages where active = 1 and visible = 1 "
+                "order by session_id, seq"):
+            msgs.setdefault(r["session_id"], []).append(r)
+    finally:
+        con.close()
+
+    out = []
+    for sr in rows:
+        sid_ = str(sr["id"])
+        p = Parsed(sid=sid_, source=sid, label=label, src_file=str(path))
+        p.project = sr["workspace_dir"] or ""
+        p.title = (sr["title"] or "").strip()
+        p.started = to_epoch(sr["created_at_ms"])
+        p.ended = (to_epoch(sr["last_chatted_at_ms"])
+                   or to_epoch(sr["updated_at_ms"]) or p.started)
+        for mr in msgs.get(sid_, []):
+            role = (mr["role"] or "").strip().lower()
+            if role not in ("user", "assistant"):
+                continue
+            if (mr["type"] or "").strip().lower() in _RACCOON_SKIP_TYPES:
+                continue
+            try:
+                payload = json.loads(mr["payload_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            text = _raccoon_text(payload.get("content"))
+            if not text.strip():
+                continue
+            ts = to_epoch(mr["created_at_ms"])
+            paths_in_text(text, p.artifacts)
+            p.add(ts, role, text)
+        if p.messages:
+            out.append(p.finish())
+    return out
+
+
 def _zstd_decompress(raw: bytes):
     """DSH 的会话是 zstd 压缩的 JSONL；3.14+ 用标准库，否则退回可选的 zstandard。"""
     try:
@@ -1485,7 +1632,17 @@ def read_con():
 
 def file_sig(path: Path):
     st = path.stat()
-    return f"{int(st.st_mtime)}:{st.st_size}"
+    sig = f"{int(st.st_mtime)}:{st.st_size}"
+    if path.name in WAL_AWARE_FILES:
+        # 解析规则升级时自动重读此来源，并替换旧的全文内容。
+        sig = f"raccoon-v2:{st.st_mtime_ns}:{st.st_size}"
+        wal = path.with_name(path.name + "-wal")
+        try:
+            ws = wal.stat()
+            sig += f":{ws.st_mtime_ns}:{ws.st_size}"
+        except FileNotFoundError:
+            pass
+    return sig
 
 
 def project_name(p):
@@ -1498,6 +1655,14 @@ def drop_session(con, sid):
     con.execute("delete from msg_fts where sid=?", (sid,))
     con.execute("delete from session where sid=?", (sid,))
     con.execute("delete from desktop_signal where sid=?", (sid,))
+
+
+def drop_inactive_raccoon_profiles(con, active):
+    others = con.execute("select sid from session where source='raccoon' and src_file<>?",
+                         (str(active),)).fetchall()
+    for row in others:
+        drop_session(con, row["sid"])
+    con.execute("delete from file where source='raccoon' and path<>?", (str(active),))
 
 
 def store_session(con, p: Parsed):
@@ -1524,18 +1689,11 @@ def refresh(con, sources, force=False, log=None):
     t0 = time.time()
     with IDX_LOCK:
         seen, n_new, n_upd, n_skip = set(), 0, 0, 0
-        existing = {} if force else {r["path"]: r["sig"]
-                                    for r in con.execute("select path,sig from file")}
-        if force:
-            con.execute("delete from file")
+        existing = {r["path"]: r["sig"] for r in con.execute("select path,sig from file")}
 
-        def handle(path, parsed_list, source):
-            nonlocal n_new, n_upd, n_skip
+        def handle(path, parsed_list, source, sig):
+            nonlocal n_new, n_upd
             sp = str(path)
-            sig = file_sig(path)
-            if not force and existing.get(sp) == sig:
-                n_skip += 1
-                return
             if sp in existing:
                 n_upd += 1
             else:
@@ -1554,30 +1712,54 @@ def refresh(con, sources, force=False, log=None):
         try:
             for sid, label, kind, roots in sources:
                 b_new, b_upd = n_new, n_upd
-                for f in iter_files(roots, KIND_PATTERN.get(kind, "*.jsonl")):
+                files = roots if kind == "raccoon_sqlite" else iter_files(roots, KIND_PATTERN.get(kind, "*.jsonl"))
+                for f in files:
                     seen.add(str(f))
                     try:
+                        # 真增量：sig 没变就只 stat 不解析。以前先 parse 再在
+                        # handle 里查 sig，等于每轮把全部会话文件重读一遍。
+                        try:
+                            sig = file_sig(f)
+                        except FileNotFoundError:
+                            if kind == "raccoon_sqlite" and f.parent.parent.is_dir():
+                                drop_inactive_raccoon_profiles(con, f)
+                            raise
+                        if not force and existing.get(str(f)) == sig:
+                            n_skip += 1
+                            continue
                         if kind == "opencode_db":
-                            handle(f, parse_opencode_db(f, sid, label), sid)
+                            handle(f, parse_opencode_db(f, sid, label), sid, sig)
                         elif kind == "copilot_db":
-                            handle(f, parse_copilot_db(f, sid, label), sid)
+                            handle(f, parse_copilot_db(f, sid, label), sid, sig)
                         elif kind == "dsh_jsonl_zst":
                             if DSH_FILE.match(f.name):
-                                handle(f, parse_dsh_file(f, sid, label), sid)
+                                handle(f, parse_dsh_file(f, sid, label), sid, sig)
                         elif kind == "trae_memory":
-                            handle(f, parse_trae_memory(f), sid)
+                            handle(f, parse_trae_memory(f), sid, sig)
                         elif kind == "astudio_rollout":
-                            handle(f, parse_astudio_rollout(f, sid, label), sid)
+                            handle(f, parse_astudio_rollout(f, sid, label), sid, sig)
                         elif kind == "gemini_db":
-                            handle(f, parse_gemini_antigravity(f, sid, label), sid)
+                            handle(f, parse_gemini_antigravity(f, sid, label), sid, sig)
+                        elif kind == "raccoon_sqlite":
+                            # 记录读取前的签名；快照之后提交的写入留给下一轮。
+                            parsed = parse_raccoon_db(f, sid, label)
+                            con.execute("savepoint raccoon_source")
+                            try:
+                                handle(f, parsed, sid, sig)
+                                drop_inactive_raccoon_profiles(con, f)
+                            except Exception:
+                                con.execute("rollback to raccoon_source")
+                                raise
+                            finally:
+                                con.execute("release raccoon_source")
                         else:
-                            handle(f, parse_transcript_file(f, sid, label), sid)
+                            handle(f, parse_transcript_file(f, sid, label), sid, sig)
                     except Exception as e:
                         say(f"  ! {f.name}: {type(e).__name__}: {e}")
                 touched = (n_new - b_new) + (n_upd - b_upd)
                 say(f"  {label}: " + (f"索引 {touched} 个记录文件" if touched else "无变化"))
 
-            for r in list(con.execute("select path from file")):
+            for r in list(con.execute("select path,source from file")):
                 if r["path"] not in seen and not Path(r["path"]).exists():
                     for s in list(con.execute("select sid from session where src_file=?",
                                               (r["path"],))):
@@ -1596,10 +1778,17 @@ def refresh(con, sources, force=False, log=None):
 
 def rebuild(con, sources, log=None):
     with IDX_LOCK:
-        con.execute("delete from session")
-        con.execute("delete from msg_fts")
-        con.execute("delete from file")
-    return refresh(con, sources, force=True, log=log)
+        # 其他来源维持原全量重建语义；小浣熊读到完整快照后再替换旧数据。
+        con.execute("begin")
+        try:
+            con.execute("delete from msg_fts where sid not in (select sid from session where source='raccoon')")
+            con.execute("delete from session where source<>'raccoon'")
+            con.execute("delete from file where source<>'raccoon'")
+            con.execute("commit")
+        except Exception:
+            con.execute("rollback")
+            raise
+        return refresh(con, sources, force=True, log=log)
 
 
 # 标题规则升级后的一次性回填：老索引里 Codex 系会话的标题全是注入包装的抬头
@@ -2217,7 +2406,7 @@ def serve(port, open_browser, initial_query):
         url += "?q=" + quote(initial_query)
     if already_running(port):
         print(f"已有 AgentFind 服务在运行 → {url}")
-        write_port_file(port)
+        # Only the listening process publishes readiness for a new launcher.
         if open_browser:
             webbrowser.open(url)
         return
@@ -2274,7 +2463,8 @@ def serve(port, open_browser, initial_query):
                     self._json(desktop_feed(read_con()))
                 elif u.path == "/api/agentfind":
                     self._json({"service": "AgentFind", "sessions_ui": 1,
-                                "script": SCRIPT_FINGERPRINT, "pid": os.getpid()})
+                                "script": SCRIPT_FINGERPRINT, "sessions_contract": SESSIONS_CONTRACT,
+                                "pid": os.getpid()})
                 elif u.path == "/api/meta":
                     ov = overview(read_con())
                     ov.update(progress=STATE["progress"], ready=STATE["ready"], pid=os.getpid(),
@@ -2305,6 +2495,9 @@ def serve(port, open_browser, initial_query):
                     self._json({"results": res, "total": total, "browse": browsing,
                                 "progress": STATE["progress"], "scanned": forced,
                                 "last_scan": STATE["last_scan"]})
+                elif u.path == "/api/wordcloud":
+                    # Strict read-only index access; never refresh raw clients here.
+                    self._json(conversation_wordcloud(q))
                 elif u.path == "/api/session":
                     self._json(session_detail(read_con(), q.get("id", "")) or {"error": "会话不在索引中"})
                 elif u.path == "/api/browse":
@@ -2583,14 +2776,27 @@ button:not(.ghost):not(.go):not(.session-name):not(.more-rows){border-color:var(
 .board-card .snips{max-height:115px;overflow:auto}.board-card .snips li{font-size:12px}
 .board-more{width:100%;min-height:42px;padding:7px;margin:0;background:var(--surface);color:var(--mid);border:1px solid var(--line);align-self:start}
 .board-empty{font-size:12px;color:var(--mute);padding:12px 4px}
+/* Conversation vocabulary: local-only, the same source/project scope as the board. */
+#wordcloud[hidden]{display:none}#wordcloud{--wc-tone-1:#97532c;--wc-tone-2:#326e83;--wc-tone-3:#726097;--wc-tone-4:#47765c;--wc-tone-5:#936b25;margin:14px 0;overflow-anchor:none}
+html[data-theme=dark] #wordcloud{--wc-tone-1:#dfaa83;--wc-tone-2:#83bdcf;--wc-tone-3:#b6a0dc;--wc-tone-4:#94c2a5;--wc-tone-5:#d8bc78}
+.wc-head{display:flex;justify-content:space-between;gap:14px;align-items:center;margin-bottom:14px}.wc-head h2{font-size:20px;margin:0}.wc-kicker{font-size:12px;color:var(--mute)}
+.wc-controls{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:12px}.wc-controls label{font-size:12px;color:var(--mid)}.wc-controls select{font-size:13px;padding:6px 9px}.wc-controls input{background:var(--surface);color:var(--ink);padding:5px}
+#wc-source{min-width:150px;max-width:260px;height:auto;min-height:32px;padding:4px 8px}
+.wc-modes{display:flex;gap:4px;flex-wrap:wrap}.wc-modes button{border:1px solid var(--line);padding:6px 12px;border-radius:8px;background:var(--surface);color:var(--mid)}.wc-modes button[aria-pressed=true]{color:var(--red);background:var(--tint);border-color:var(--red)}
+.wc-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:12px 0}.wc-stat{border:1px solid var(--line);border-radius:10px;padding:10px 13px;background:var(--surface)}.wc-stat strong{display:block;font-size:23px;line-height:1.4;font-variant-numeric:tabular-nums}.wc-stat span{color:var(--mute);font-size:12px}
+.wc-grid{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(240px,1fr);gap:14px}.wc-panel{background:var(--surface);border:1px solid var(--line);border-radius:13px;padding:14px;min-width:0}.wc-panel h3{font-size:13px;margin:0 0 9px}.wc-cloud{min-height:290px;display:flex;align-items:center;justify-content:center}.wc-cloud svg{display:block;width:100%;height:auto}.wc-cloud text{cursor:pointer;transition:opacity .15s}.wc-cloud text:hover,.wc-cloud text:focus{opacity:.65;outline:none;text-decoration:underline}
+.wc-list{max-height:360px;overflow:auto;margin:0;padding:0;list-style:none}.wc-list li{margin:0 0 9px}.wc-rank{position:relative;display:grid;grid-template-columns:23px minmax(0,1fr) auto;gap:8px;width:100%;text-align:left;border:0!important;background:transparent;color:var(--ink);padding:4px 0 8px;font-size:12px}.wc-rank em{font-style:normal;color:var(--mute);font-variant-numeric:tabular-nums}.wc-rank b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wc-rank small{color:var(--mute);font-variant-numeric:tabular-nums}.wc-rank::after{content:'';position:absolute;left:31px;bottom:0;height:3px;width:calc((100% - 31px) * var(--ratio));border-radius:4px;background:var(--red);opacity:.48}
+.wc-notes{font-size:12px;color:var(--mute);line-height:1.8;margin:12px 0}.wc-notes summary{cursor:pointer}.wc-notes ul{margin:5px 0;padding-left:19px}.wc-warning{color:var(--red);font-size:12px;margin:7px 0}.wc-evidence{margin-top:14px}.wc-evidence[hidden]{display:none}.wc-evidence article{border-top:1px solid var(--line);padding:10px 0}.wc-evidence article p{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--mid);font-size:12px;margin:4px 0}.wc-evidence button{font-size:12px;padding:4px 8px}.wc-evidence .session-meta{white-space:normal}.wc-busy{opacity:.55;pointer-events:none}
+@media(max-width:760px){.wc-grid{grid-template-columns:minmax(0,1fr)}.wc-cloud{min-height:210px}.wc-head{align-items:flex-start}.wc-stats{gap:6px}.wc-stat{padding:8px}.wc-stat strong{font-size:20px}}
 </style></head><body>
 <header><div class="inner">
 <h1>会话看板 <small>AgentFind</small></h1>
 <div class="sub" id="sub">加载中…</div>
 </div></header>
 <div class="wrap">
-<div class="bar" id="search-panel">
- <div class="search-heading">
+<button class="ghost" id="bar-restore" type="button" onclick="restoreBar()" hidden
+ aria-label="显示搜索与筛选栏">▸ 显示搜索与筛选</button>
+<div class="bar" id="search-panel"> <div class="search-heading">
   <strong>搜索与筛选</strong>
   <div class="search-heading-actions">
    <button class="ghost" id="pin-toggle" type="button" aria-pressed="false" title="固定后向下滚动不再收起筛选条件，随时能改关键词">固定展开</button>
@@ -2618,6 +2824,7 @@ button:not(.ghost):not(.go):not(.session-name):not(.more-rows){border-color:var(
  <div class="q toolbar-actions" role="group" aria-label="索引与视图操作">
   <button class="ghost" onclick="go(1)">刷新索引</button>
   <button class="ghost" onclick="browse()">时间线</button>
+  <button class="ghost" id="wordcloud-toggle" type="button" onclick="openWordcloud()" aria-pressed="false">对话词云</button>
   <button class="ghost" id="vbtn" onclick="flip()" title="切换看板和表格">表格视图</button>
  </div>
  </div>
@@ -2634,6 +2841,31 @@ button:not(.ghost):not(.go):not(.session-name):not(.more-rows){border-color:var(
  </div>
 </div>
 <div class="status" role="status" id="status"></div>
+<section id="wordcloud" aria-labelledby="wc-title" hidden>
+ <div class="wc-head"><div><div class="wc-kicker">对话里的高频表达</div><h2 id="wc-title">我的对话词云</h2></div>
+  <div class="wc-controls"><button id="wc-usage" type="button" class="ghost" onclick="wcUsage()" hidden>同范围用量</button><button type="button" class="ghost" onclick="closeWordcloud()">返回会话</button></div></div>
+ <div class="wc-controls">
+  <label>统计谁 <select id="wc-role" onchange="wcLoad()"><option value="user">我提问</option><option value="assistant">Agent 回答</option><option value="both">双方对话</option></select></label>
+  <label>Agent <select id="wc-source" multiple size="1" onchange="wcSourceChanged()" title="可多选；按住 Ctrl 多选。留空表示全部 Agent"><option value="">全部 Agent</option></select></label>
+  <label>语言 <select id="wc-lang" onchange="wcLoad()" title="默认只统计中文词与技术名词；选全部语言会连英文一起统计，可能混入系统注入词"><option value="zh">中文优先</option><option value="all">全部语言</option></select></label>
+  <label>时间 <select id="wc-range" onchange="wcPreset(this.value)"><option value="today">今天</option><option value="yesterday">昨天</option><option value="month" selected>这个月</option><option value="year">这一年</option><option value="all">全部时间</option><option value="custom">自定义</option></select></label>
+  <label>从 <input type="date" id="wc-from" aria-label="词云开始日期" onchange="wcCustom()"></label>
+  <label>至 <input type="date" id="wc-to" aria-label="词云结束日期" onchange="wcCustom()"></label>
+  <button class="ghost" type="button" onclick="wcLoad()">重新统计</button>
+ </div>
+ <div class="wc-controls"><div class="wc-modes" role="group" aria-label="词云统计维度">
+  <button type="button" data-wc-mode="words" aria-pressed="true" onclick="wcMode('words')">高频词</button>
+  <button type="button" data-wc-mode="phrases" aria-pressed="false" onclick="wcMode('phrases')">常用短句</button>
+  <button type="button" data-wc-mode="topics" aria-pressed="false" onclick="wcMode('topics')">问题线索 · 规则分类</button>
+ </div></div>
+ <div class="wc-kicker" id="wc-scope"></div>
+ <div class="wc-stats" id="wc-stats"></div>
+ <div id="wc-warning" class="wc-warning" role="status" aria-live="polite"></div>
+ <div class="wc-grid" id="wc-result"><section class="wc-panel"><h3 id="wc-cloud-title">点一个词，看看在哪些对话里说过</h3><div id="wc-cloud" class="wc-cloud"></div></section>
+  <section class="wc-panel"><h3 id="wc-ranking-title">高频词排行</h3><ol id="wc-list" class="wc-list"></ol></section></div>
+ <details class="wc-notes"><summary>统计口径与覆盖范围</summary><ul id="wc-notes"></ul></details>
+ <section id="wc-evidence" class="wc-panel wc-evidence" hidden aria-live="polite"></section>
+</section>
 <div class="board-tools" id="board-tools">
  <div class="board-modes" role="group" aria-label="会话分组">
   <button id="group-agent" type="button" aria-pressed="false" onclick="groupBy('agent')">按 Agent</button>
@@ -2702,7 +2934,7 @@ document.addEventListener('scroll',event=>{
  if(searchPinned || searchScrollSettling)return;
  if(searchCollapsed){
   // 滚回页面初始位置时，把滚动自动收起的筛选区还回来；手动收起的不强行展开。
-  if(searchAutoCollapsed && target===document && position<=0)setSearchCollapsed(false);
+  if(searchAutoCollapsed && position<=0 && previous>0)setSearchCollapsed(false);
   return;
  }
  const delta=position-previous;
@@ -2711,7 +2943,7 @@ document.addEventListener('scroll',event=>{
 },{capture:true,passive:true});
 const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
  .replace(/"/g,'&quot;');
-let sel=new Set(), MSGS=[], META=null, SLBL='';
+let sel=new Set(), MSGS=[], META=null, SLBL='', WC_BAR_HIDDEN=false;
 function EX(){return (META&&META.examples&&META.examples.length)?META.examples:['报错','总结','README']}
 function unc(){const m=META||{},u=(m.uncovered||[]).join(' / '),k=(m.unrecognized||[]).join(' / '),n=(m.no_chat||[]).join(' / ');
  let s=u?`注意：暂时读不到 <em>${esc(u)}</em> 里的记录，所以「没查到」不等于「没聊过」。`:'';
@@ -2782,8 +3014,9 @@ function picked(){
 }
 const lbls=()=>[...sel].map(s=>((META.sources||[]).find(x=>x.source===s)||{}).label||s).join('、');
 // 框里有词 → 交给服务端全文检索；没词 → 本地筛，可任意多选、毫秒出结果
-function apply(){if($('q').value.trim())go();else filt()}
+function apply(){if(WC_OPEN){wcSyncDates();wcLoad();return}if($('q').value.trim())go();else filt()}
 function filt(){
+ if(WC_OPEN){wcLoad();return}
  ++REQ;
  if(!ALL){loadIdx().then(apply).catch(()=>toast('索引暂时不可用'));return}
  if(!SJ){SJ='t';SUP=ORDER==='asc'}
@@ -2794,6 +3027,7 @@ function filt(){
  paint();
 }
 function paint(){
+ if(WC_OPEN)return;
  $('board-tools').hidden=false;
  for(const mode of ['agent','project']){
   const button=$('group-'+mode);
@@ -2818,7 +3052,7 @@ function setsort(k){if(SJ===k)SUP=!SUP;else{SJ=k;SUP=(k==='p'||k==='l')}
  if(k==='t')ORDER=SUP?'asc':'desc';
  if(searched){LAST.sort((x,y)=>{const a=sval(x),b=sval(y);return (SUP?1:-1)*(a>b?1:a<b?-1:0)});paint()}
  else if(ALL){LAST=picked();paint()}}
-function flip(){VIEW=VIEW==='card'?'table':'card';
+function flip(){if(WC_OPEN)closeWordcloud(false);VIEW=VIEW==='card'?'table':'card';
  $('vbtn').textContent=VIEW==='card'?'表格视图':'看板视图';paint()}
 function tableRow(x){
  const action=LVL[x.open_level]||LVL.file;
@@ -2861,6 +3095,10 @@ function renderTable(groups){
  $('out').replaceChildren(wrap);
 }
 async function go(fresh){
+ if(WC_OPEN){
+  if(fresh){$('wc-warning').textContent='正在刷新会话索引…';try{await j('/api/search?fresh=1&limit=1');await loadIdx();await meta()}catch(e){$('wc-warning').textContent='索引刷新失败，请重新连接。';return}}
+  await wcLoad();return;
+ }
  const q=$('q').value.trim();
  if(!q){
   if(fresh){const request=++REQ;$('status').textContent='正在扫描新记录…';
@@ -2904,11 +3142,185 @@ $('source').onchange=()=>{
 function sessionURL(q){
  const params=new URLSearchParams();if(embedded){params.set('embed','cockpit');params.set('theme',document.documentElement.dataset.theme)}if(q)params.set('q',q);
  if($('project-query').value.trim())params.set('project_query',$('project-query').value.trim());
+ for(const id of ['from','to','proj'])if($(id).value)params.set(id,$(id).value);
+ if(WC_OPEN){params.set('view','wordcloud');params.set('wc_role',$('wc-role').value);params.set('wc_mode',WC_MODE);params.set('wc_range',$('wc-range').value);params.set('wc_lang',$('wc-lang').value);params.set('bar','hidden')}
  for(const id of sel)params.append('source',id);
  history.replaceState(null,'',location.pathname+(params.size?'?'+params:''));
 }
 function node(tag,cls,text){
  const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n;
+}
+/* ---- Local dialogue vocabulary; no CDN, external service or raw-record writes ---- */
+let WC_OPEN=false,WC_MODE='words',WC_REQ=0,WC_PARAMS=null;
+const wcDay=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+function wcBounds(range,now=new Date()){
+ const end=new Date(now.getFullYear(),now.getMonth(),now.getDate()),start=new Date(end);
+ if(range==='all')return {from:'',to:''};
+ if(range==='yesterday'){start.setDate(start.getDate()-1);return {from:wcDay(start),to:wcDay(start)}}
+ if(range==='month')start.setDate(1);
+ if(range==='year'){start.setMonth(0,1)}
+ return {from:wcDay(start),to:wcDay(end)};
+}
+function wcSyncDates(){
+ $('wc-from').value=$('from').value;$('wc-to').value=$('to').value;
+ const current=wcBounds($('wc-range').value);
+ if(current.from!==$('from').value||current.to!==$('to').value)$('wc-range').value='custom';
+}
+function wcPreset(range,load=true){
+ if(range!=='custom'){
+  const bounds=wcBounds(range);$('wc-from').value=bounds.from;$('wc-to').value=bounds.to;
+  $('from').value=bounds.from;$('to').value=bounds.to;
+ }
+ if(load)wcLoad();
+}
+function wcCustom(){
+ $('wc-range').value='custom';$('from').value=$('wc-from').value;$('to').value=$('wc-to').value;wcLoad();
+}
+function openWordcloud(){
+ if(WC_OPEN){wcLoad();return}
+ $('wc-usage').hidden=!embedded;
+ ++REQ;WC_OPEN=true;$('wordcloud').hidden=false;$('out').hidden=true;$('board-tools').hidden=true;
+ $('wordcloud-toggle').setAttribute('aria-pressed','true');
+ // 词云自带全部筛选控件，搜索栏整体收起，只留一个恢复按钮。
+ WC_BAR_HIDDEN=true;$('search-panel').hidden=true;$('bar-restore').hidden=false;
+ wcFillSources();
+ if($('from').value||$('to').value){$('wc-range').value='custom';wcSyncDates()}else wcPreset($('wc-range').value,false);
+ wcLoad();
+}
+function closeWordcloud(reload=true){
+ WC_OPEN=false;++WC_REQ;++REQ;$('wordcloud').hidden=true;$('out').hidden=false;
+ $('wordcloud-toggle').setAttribute('aria-pressed','false');
+ if(WC_BAR_HIDDEN){WC_BAR_HIDDEN=false;$('search-panel').hidden=false;$('bar-restore').hidden=true}
+ if(reload)apply();else $('board-tools').hidden=false;
+}
+function restoreBar(){
+ // 从词云恢复搜索栏：直接退出词云回到看板，而不是只把搜索栏叠在词云上。
+ if(WC_OPEN)closeWordcloud();
+}
+function wcUsage(){
+ if(!embedded)return;
+ // 一个 Agent 在索引里可能对应多个来源（ChatGPT = codex-desktop + codex）。
+ // 回程必须带全部 app id，否则用量页匹配不上就退化成「全部 Agent」，往返一次范围就变了。
+ const sources=[...sel],registry=META?.registry_sources||{},apps=[];
+ for(const source of sources){
+  for(const [app,key] of Object.entries(registry)) if(key===source&&!apps.includes(app))apps.push(app);
+  if(!apps.length&&registry[source]&&!apps.includes(source))apps.push(source);
+ }
+ parent.postMessage({type:'cockpit-wordcloud-usage',from:$('wc-from').value,to:$('wc-to').value,app:apps.length===1?apps[0]:'',apps,sourceCount:sources.length},'*');
+}
+// 词云内置的 Agent 多选：与看板共享同一份来源选择，筛选词云不必展开搜索栏。
+function wcFillSources(){
+ const picker=$('wc-source');if(!picker)return;
+ const chosen=new Set(sel),current=[...picker.selectedOptions].map(o=>o.value).filter(Boolean);
+ picker.replaceChildren(new Option('全部 Agent',''));
+ for(const src of META?.sources||[])picker.add(new Option(src.label+' ('+src.n+')',src.source));
+ for(const id of chosen)if(![...picker.options].some(o=>o.value===id))picker.add(new Option(id+' (0)',id));
+ // 保留用户刚才的选择；没有选择时回落到看板当前选择。
+ const target=current.length?current.filter(id=>[...picker.options].some(o=>o.value===id)):[...chosen];
+ for(const option of picker.options)option.selected=target.includes(option.value);
+ if(!target.length)picker.options[0].selected=true;
+}
+function wcSourceChanged(){
+ const picker=$('wc-source'),picked=[...picker.selectedOptions].map(o=>o.value).filter(Boolean);
+ sel.clear();
+ for(const id of picked)sel.add(id);
+ if(!picked.length){picker.options[0].selected=true}
+ syncSource();wcLoad();
+}
+function wcMode(mode){
+ WC_MODE=mode;
+ document.querySelectorAll('[data-wc-mode]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.wcMode===mode)));
+ wcLoad();
+}
+function wcParams(){
+ const p=new URLSearchParams({mode:WC_MODE,role:$('wc-role').value,lang:$('wc-lang').value});
+ for(const [key,id] of [['from','wc-from'],['to','wc-to'],['project','proj'],['project_query','project-query'],['q','q']]){
+  const value=$(id).value.trim();if(value)p.set(key,value);
+ }
+ if(sel.size)p.set('sources',[...sel].join(','));
+ if($('noauto').classList.contains('on'))p.set('auto','0');
+ return p;
+}
+async function wcLoad(){
+ if(!WC_OPEN)return;
+ const me=++WC_REQ,p=wcParams(),role=$('wc-role').value;
+ sessionURL($('q').value.trim());
+ $('wc-title').textContent=role==='user'?'我的对话词云':role==='assistant'?'Agent 回答词云':'双方对话词云';
+ $('wc-evidence').hidden=true;$('wc-result').classList.add('wc-busy');WC_PARAMS=null;
+ $('wc-stats').replaceChildren();$('wc-cloud').replaceChildren();$('wc-list').replaceChildren();
+ if(p.get('from')&&p.get('to')&&p.get('from')>p.get('to')){
+  $('wc-warning').textContent='开始日期不能晚于结束日期。';$('wc-result').classList.remove('wc-busy');return;
+ }
+ $('wc-warning').textContent='正在本机统计…';$('status').textContent='对话词云 · 本地计算，不上传对话';
+ $('wc-scope').textContent=`${sel.size?lbls():'全部 Agent'} · ${p.get('project')||p.get('project_query')||'全部项目'} · ${p.get('from')||'最早记录'} 至 ${p.get('to')||'最新记录'} · 按消息记录日期${p.get('q')?' · 正文包含「'+p.get('q')+'」':''}`;
+ try{
+  const result=await j('/api/wordcloud?'+p);
+  if(me!==WC_REQ||!WC_OPEN)return;
+  if(result.error)throw new Error(result.error);
+  WC_PARAMS=p;
+  const summary=result.summary||{},items=result.items||[];
+  for(const [value,label] of [[summary.messages||0,'条有效文本块'],[summary.sessions||0,'场涉及对话'],[summary.characters||0,'字清洗后正文']]){
+   const cell=node('div','wc-stat');cell.append(node('strong','',Number(value).toLocaleString()),node('span','',label));$('wc-stats').append(cell);
+  }
+  $('wc-warning').textContent=summary.truncation_reasons?.includes('busy')?'另一项词云统计正在进行，请稍后重新统计。':summary.truncated?'本次只统计了部分近期记录；请缩小日期范围，并在下方查看截断原因。':!items.length?(WC_MODE==='phrases'?'这个范围内没有重复出现的短句。':'这个范围内暂无可统计内容，试试放宽时间或切换 Agent。'):'';
+  const notes=[...(result.notes||[]),'以 AgentFind 已收录文本块为单位，不等于发送轮数；单条索引最长 20,000 字符，未接入来源不在统计中。','日期采用各来源记录的消息时间；有些来源仅有会话级时间，不能保证精确到发送时刻。',WC_MODE==='words'?'中文采用本地轻量词典分词，英文技术名按统一形式统计；不是完整语言学分词。':WC_MODE==='phrases'?'常用短句表示重复表达候选，不等于已经判定是你的口癖。':'主题为关键词规则归类，可交叉命中；不是大模型语义分析。'];
+  if(summary.unknown_time)notes.push(`所选角色与来源中有 ${summary.unknown_time} 条时间未知文本；有日期范围时不计入。`);
+  $('wc-notes').replaceChildren(...[...new Set(notes)].map(text=>node('li','',text)));
+  $('wc-ranking-title').textContent=WC_MODE==='words'?'高频词 · 出现次数':WC_MODE==='phrases'?'重复短句 · 出现次数':'问题线索 · 命中文本数';
+  const maximum=Math.max(1,...items.map(item=>item.count));
+  for(const [index,item] of items.entries()){
+   const row=node('li'),button=node('button','wc-rank');button.type='button';button.style.setProperty('--ratio',Math.max(.01,item.count/maximum));
+   button.title=`${item.count} 次 · ${item.messages} 条文本 · ${item.sessions} 场对话`;
+   button.append(node('em','',String(index+1).padStart(2,'0')),node('b','',item.text),node('small','',item.count+' 次'));
+   button.onclick=()=>wcEvidence(item);row.append(button);$('wc-list').append(row);
+  }
+  wcDraw(items.slice(0,60));
+ }catch(error){if(me===WC_REQ){$('wc-warning').textContent='统计失败：'+error.message;$('wc-cloud').textContent='请重新连接会话看板后再试。'}}
+ finally{if(me===WC_REQ)$('wc-result').classList.remove('wc-busy')}
+}
+function wcDraw(items){
+ const box=$('wc-cloud');box.replaceChildren();if(!items.length)return;
+ const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');
+ svg.setAttribute('viewBox','0 0 760 350');svg.setAttribute('role','group');svg.setAttribute('aria-label','对话词云，词语越大表示出现越多，可点击查看原文');
+ const canvas=document.createElement('canvas'),context=canvas.getContext('2d'),placed=[];
+ const maximum=Math.max(1,...items.map(item=>item.count)),minimum=Math.min(...items.map(item=>item.count));
+ for(const [index,item] of items.entries()){
+  const weight=maximum===minimum ? 0.45 : (Math.sqrt(item.count)-Math.sqrt(minimum))/(Math.sqrt(maximum)-Math.sqrt(minimum));
+  const size=Math.min(53,16+weight*37,650/Math.max(1,item.text.length));
+  context.font=`600 ${size}px "Microsoft YaHei UI", "Segoe UI", sans-serif`;
+  const width=Math.min(710,context.measureText(item.text).width+12),height=size*1.3;
+  let spot=null;
+  for(let step=0;step<1800;step++){
+   const angle=step*.23+index*.8,radius=step*.19,x=380+Math.cos(angle)*radius*1.8,y=175+Math.sin(angle)*radius;
+   const rect={x:x-width/2,y:y-height/2,w:width,h:height};
+   if(rect.x<8||rect.y<8||rect.x+width>752||rect.y+height>342)continue;
+   if(placed.every(other=>rect.x+rect.w<other.x||other.x+other.w<rect.x||rect.y+rect.h<other.y||other.y+other.h<rect.y)){spot={x,y,rect};break}
+  }
+  if(!spot)continue;
+  placed.push(spot.rect);
+  const text=document.createElementNS(ns,'text');text.setAttribute('x',spot.x);text.setAttribute('y',spot.y);
+  text.setAttribute('text-anchor','middle');text.setAttribute('dominant-baseline','central');text.setAttribute('font-size',size);text.setAttribute('font-weight','600');
+  text.setAttribute('fill',`var(--wc-tone-${index%5+1})`);text.setAttribute('role','button');text.setAttribute('tabindex','0');text.setAttribute('aria-label',`${item.text}，${item.count} 次，查看原文`);
+  text.textContent=item.text;const title=document.createElementNS(ns,'title');title.textContent=`${item.text} · ${item.count} 次 · ${item.sessions} 场对话`;text.append(title);
+  text.onclick=()=>wcEvidence(item);text.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();wcEvidence(item)}};svg.append(text);
+ }
+ box.append(svg);
+}
+async function wcEvidence(item){
+ if(!WC_PARAMS)return;
+ const me=++WC_REQ,p=new URLSearchParams(WC_PARAMS);p.set('term',item.text);
+ const panel=$('wc-evidence');panel.hidden=false;panel.replaceChildren(node('h3','',`「${item.text}」出现在哪些对话里`),node('p','wc-kicker','正在读取同一统计范围内的原文…'));
+ try{
+  const result=await j('/api/wordcloud?'+p);if(me!==WC_REQ||!WC_OPEN)return;if(result.error)throw new Error(result.error);
+  panel.replaceChildren(node('h3','',`「${item.text}」的原文依据`));
+  const matches=result.matches||[];
+  panel.append(node('p','wc-kicker',`展示 ${matches.length} 条${result.has_more?' · 还有更多命中，缩小时间范围可继续查看':''}${result.summary?.truncated?' · 本次扫描已达上限':''}；与当前角色、日期和清洗规则一致。`));
+  for(const match of matches){
+   const article=node('article'),button=node('button','ghost',match.title||'未命名会话');button.onclick=()=>openS(match.sid,match.seq);
+   article.append(button,node('div','session-meta',`${match.label||match.source} · ${match.day||'时间未知'} · ${ROLE_CN(match.role)}`),node('p','',match.text));panel.append(article);
+  }
+  if(!matches.length)panel.append(node('p','wc-kicker','未找到原文，索引可能刚被更新，请重新统计。'));
+ }catch(error){if(me===WC_REQ)panel.replaceChildren(node('p','wc-warning','原文读取失败：'+error.message))}
 }
 function groupBy(value){
  if(value!==GROUP){GROUP=value;paint()}
@@ -2984,6 +3396,7 @@ async function meta(){
  if(sig!==(window.CHIP_SIG||'')){
   $('chips').innerHTML=chipHtml(m.sources);
   syncSource();
+  if(WC_OPEN)wcFillSources();
   $('coverage').innerHTML=unc();
   window.CHIP_SIG=sig;
  }
@@ -3015,7 +3428,7 @@ function card(x){
   ${x.project_name?`<span class="lnk" data-p="${esc(x.project_name)}" onclick="q2(this.dataset.p)">只看这个项目的对话</span>`:''}
  </div></div>`}
 function q2(p){$('q').value=p;go()}
-async function openS(id){
+async function openS(id,targetSeq=null){
  const d=await j('/api/session?id='+encodeURIComponent(id));
  if(d.error){toast(d.error);return}
  const s=d.session;
@@ -3031,6 +3444,7 @@ async function openS(id){
   +`style="font-size:13px" oninput="renderM()"></div></div><div class="db" id="dbody"></div>`;
  MSGS=d.messages;renderM();
  $('mask').style.display='block';$('drawer').classList.add('open');
+ if(targetSeq!==null){const target=$('dbody').querySelector(`[data-seq="${Number(targetSeq)}"]`);if(target){const details=target.querySelector('details');if(details)details.open=true;target.style.outline='2px solid var(--red)';target.style.borderRadius='9px';requestAnimationFrame(()=>target.scrollIntoView({block:'center'}))}}
 }
 const ROLE_CN=r=>r==='user'?'用户':r==='assistant'?'Agent':r==='summary'?'摘要':'工具调用';
 const INJ_RE=/^\s*<(INSTRUCTIONS|user_instructions|environment_context|turn_context|user_action|system_warning|permissions_input|persisted-file)\b/i;
@@ -3046,12 +3460,12 @@ function renderM(){
   if(m.role==='user'){
    // 注入包装（Codex 每轮的 <INSTRUCTIONS> 等）不是用户打的话：收起成一行，搜索时才展开
    if(!f&&INJ_RE.test(m.text)&&m.text.length>600)
-    return sep+`<div class="m sysw"><details><summary>用户 ${fmt(m.ts)} · 注入的指令/上下文（已收起）</summary><div class="mt">${esc(m.text)}</div></details></div>`;
-   return sep+`<div class="m user"><div class="ava">我</div><div class="bcol">${who}<div class="bubble">${esc(m.text)}</div></div></div>`;
+    return sep+`<div class="m sysw" data-seq="${m.seq}"><details><summary>用户 ${fmt(m.ts)} · 注入的指令/上下文（已收起）</summary><div class="mt">${esc(m.text)}</div></details></div>`;
+   return sep+`<div class="m user" data-seq="${m.seq}"><div class="ava">我</div><div class="bcol">${who}<div class="bubble">${esc(m.text)}</div></div></div>`;
   }
   if(m.role==='assistant'){
    const tag=SLBL?esc(SLBL[0].toUpperCase()):'A';
-   return sep+`<div class="m"><div class="ava">${tag}</div><div class="bcol">${who}<div class="bubble">${esc(m.text)}</div></div></div>`;
+   return sep+`<div class="m" data-seq="${m.seq}"><div class="ava">${tag}</div><div class="bcol">${who}<div class="bubble">${esc(m.text)}</div></div></div>`;
   }
   if(m.role==='summary')
    return sep+`<div class="m sysw"><details open><summary>摘要 ${fmt(m.ts)}</summary><div class="mt">${esc(m.text)}</div></details></div>`;
@@ -3062,6 +3476,7 @@ function renderM(){
 }
 function closeD(){$('mask').style.display='none';$('drawer').classList.remove('open')}
 async function browse(){
+ if(WC_OPEN)closeWordcloud(false);
  const me=++REQ;
  $('status').textContent='载入时间线…';
  if(!ALL)await loadIdx();if(me!==REQ)return;
@@ -3100,11 +3515,29 @@ setInterval(()=>{if(ALL&&!$('q').value.trim())loadIdx().catch(()=>{})},120000); 
  const u=new URLSearchParams(location.search);await meta();
  $('project-query').value=u.get('project_query')||'';
  const agent=u.get('agent');
- if(agent){sel.add(META.registry_sources?.[agent]||agent);if(agent==='codex-desktop')sel.add('codex')}
- else for(const source of u.getAll('source'))sel.add(source);
+ const registry=META.registry_sources||{};
+ // 一个 app 可能对应多个对话来源（ChatGPT = codex-desktop + codex）。
+ // 选中该 app 指向的全部来源，避免只看其中一个（常见为空）导致统计落空。
+ const apps=u.getAll('app').filter(Boolean);
+ if(apps.length){
+  for(const app of apps)sel.add(registry[app]||app);
+ }else if(agent){
+  sel.add(registry[agent]||agent);
+  if(agent==='codex-desktop')sel.add(registry.codex||'codex');
+ }else for(const source of u.getAll('source'))sel.add(source);
  syncSource();$('chips').innerHTML=chipHtml(META.sources);
  await loadIdx();
- if(u.get('q')){$('q').value=u.get('q');await go()}
+ for(const id of ['from','to','proj'])if(u.get(id))$(id).value=u.get(id);
+ if(u.get('view')==='wordcloud'){
+  $('q').value=u.get('q')||'';
+  if(['user','assistant','both'].includes(u.get('wc_role')))$('wc-role').value=u.get('wc_role');
+  if(['today','yesterday','month','year','all','custom'].includes(u.get('wc_range')))$('wc-range').value=u.get('wc_range');
+  if(['zh','all'].includes(u.get('wc_lang')))$('wc-lang').value=u.get('wc_lang');
+  WC_MODE=['words','phrases','topics'].includes(u.get('wc_mode'))?u.get('wc_mode'):'words';
+  document.querySelectorAll('[data-wc-mode]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.wcMode===WC_MODE)));
+  openWordcloud();
+ }
+ else if(u.get('q')){$('q').value=u.get('q');await go()}
  else if(u.get('sid')){LAST=picked();paint();await openS(u.get('sid'))}
  else filt();
 })().catch(()=>{$('status').textContent='会话索引未能载入，请刷新页面重试。'});

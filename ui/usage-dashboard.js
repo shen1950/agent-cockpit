@@ -58,11 +58,23 @@
   // uses its own deduplicated history; a selected source can show its own
   // history without adding it to the other sources. Shared history is not an
   // account bill, so keep its attribution visible in the coverage table.
+  // app 可能是单个 id，也可能是多个 id 的数组（词云往返时一个 Agent 会对应
+  // 多个对话来源）。空值表示不限。
+  function appMatches(app, candidate) {
+    if (!app) return true;
+    const list = Array.isArray(app) ? app : [app];
+    return list.length === 0 || list.includes(candidate);
+  }
   function scopedSources(payload, { app = '', sourceId = '' } = {}) {
     const raw = Array.isArray(payload?.sources) ? payload.sources : [];
+    // Several app ids can be selected at once (one Agent spans several
+    // conversation sources). Each app keeps its own app_days/app_status so the
+    // per-Agent deduplication still holds; merging them would count twice.
+    const apps = Array.isArray(app) ? app.filter(Boolean) : (app ? [app] : []);
     return normalizeSources({ sources: raw.map(s => {
       if (!s || typeof s !== 'object') return s;
-      const rows = sourceId && s.id === sourceId ? s.source_days : !sourceId && app && s.app_id === app ? s.app_days : null;
+      const rows = sourceId && s.id === sourceId ? s.source_days
+        : !sourceId && apps.includes(s.app_id) ? s.app_days : null;
       if (!Array.isArray(rows)) return s;
       const status = sourceId ? (s.source_status || (rows.length ? 'ready' : 'duplicate')) : (s.app_status || (rows.length ? 'ready' : 'duplicate'));
       return { ...s, days: rows, status, count_in_total: status === 'ready',
@@ -76,7 +88,7 @@
   function modelOptions(sources, app = '', sourceId = '') {
     const labels = new Map();
     for (const s of sources) {
-      if ((app && s.app_id !== app) || (sourceId && s.id !== sourceId) || s.count_in_total === false || s.status === 'duplicate') continue;
+      if ((app && !appMatches(app, s.app_id)) || (sourceId && s.id !== sourceId) || s.count_in_total === false || s.status === 'duplicate') continue;
       for (const day of s.days) for (const m of day.models || []) {
         if (!m || typeof m !== 'object') continue;
         if (!labels.has(modelKey(m))) labels.set(modelKey(m), modelName(m));
@@ -86,7 +98,7 @@
   }
   function aggregate(sources, options = {}) {
     const { from = '', to = '', app = '', sourceId = '', model = '', includeEstimated = true, ratios = {}, dimension = 'agent' } = options;
-    const selected = sources.filter(s => (!app || s.app_id === app) && (!sourceId || s.id === sourceId));
+    const selected = sources.filter(s => appMatches(app, s.app_id) && (!sourceId || s.id === sourceId));
     const days = new Map(), groups = new Map(), sourceTotals = [];
     let exact = 0, estimated = 0, requests = 0, sessions = 0, hasRequests = false, hasSessions = false;
     const addGroup = (map, key, label, value) => {
@@ -195,7 +207,7 @@
   function scopedMonitor(monitor, sources, { app = '', sourceId = '', model = '' } = {}) {
     if (model) return { unavailable: '当前模型没有细分速率，暂不能按模型统计监测数据。' };
     if (!app && !sourceId) return monitor || {};
-    const chosen = sources.filter(s => (!app || s.app_id === app) && (!sourceId || s.id === sourceId)
+    const chosen = sources.filter(s => appMatches(app, s.app_id) && (!sourceId || s.id === sourceId)
       && s.count_in_total !== false && s.status === 'ready');
     const lookup = sourceId ? (monitor?.by_selected_source || monitor?.by_source) : (monitor?.by_app_source || monitor?.by_source);
     const entries = chosen.map(s => lookup?.[s.id]).filter(Boolean);
@@ -228,7 +240,7 @@
     const coverageField = sourceId ? 'source_historical_coverage' : app ? 'app_historical_coverage' : 'historical_coverage';
     let untimed = 0, hasCoverage = false;
     for (const source of sources) {
-      if ((app && source.app_id !== app) || (sourceId && source.id !== sourceId) || source.count_in_total === false || source.status !== 'ready') continue;
+      if (!appMatches(app, source.app_id) || (sourceId && source.id !== sourceId) || source.count_in_total === false || source.status !== 'ready') continue;
       const coverage = source[coverageField];
       if (coverage && typeof coverage === 'object') { hasCoverage = true; untimed += number(coverage.without_time_events); }
       for (const row of Array.isArray(source[field]) ? source[field] : []) {
@@ -260,7 +272,29 @@
     if (!day) return `${date}\n没有采集记录`;
     return `${date}\n实测 ${full(day.exact)} Token\n估算 ${full(day.estimated)} Token`;
   }
-  const api = { normalizeSources, scopedSources, aggregate, modelOptions, dateRange, rangeLabel, rangeWindow, fillDays, format, csvRows, monitorValues, scopedMonitor, historicalRates, heatTooltip, mergeSnapshot, pollDelay };
+  // Vocabulary shares only calendar dates and Agent identity, never a vendor
+  // bill/account/model filter that the conversation index cannot reproduce.
+  // One Agent can span several conversation sources (ChatGPT is codex-desktop
+  // plus codex), so the round trip carries the whole app list.
+  function vocabularyScope(options = {}, sources = [], now = new Date()) {
+    const bounds = validDate(options.selectedDate)
+      ? { from: options.selectedDate, to: options.selectedDate }
+      : dateRange(options.range || 'all', now, options.from, options.to);
+    const source = sources.find(item => item.id === options.sourceId);
+    const apps = source ? [source.app_id] : options.appList?.length ? options.appList : options.app ? [options.app] : [];
+    return { ...bounds, app: apps.length === 1 ? apps[0] : '', apps: [...apps] };
+  }
+  // The conversation index names sources differently from the usage dashboard
+  // (codex-desktop / codex vs the usage app ids). Map an app id to the app ids
+  // the usage data actually uses, so returning to usage keeps the same scope.
+  function usageAppsFor(source, registry) {
+    const map = registry && typeof registry === 'object' ? registry : {};
+    const apps = [];
+    for (const [app, key] of Object.entries(map)) if (key === source && !apps.includes(app)) apps.push(app);
+    if (!apps.length && map[source]) apps.push(source);
+    return apps;
+  }
+  const api = { normalizeSources, scopedSources, aggregate, modelOptions, dateRange, rangeLabel, rangeWindow, fillDays, format, csvRows, monitorValues, scopedMonitor, historicalRates, heatTooltip, mergeSnapshot, pollDelay, vocabularyScope, usageAppsFor };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.UsageDashboard = api;
   if (typeof document === 'undefined') return;
@@ -271,11 +305,17 @@
   let preferences = {};
   try { preferences = JSON.parse(localStorage.getItem('cockpit-usage-preferences') || '{}') || {}; } catch (_) { /* Broken preferences do not hide usage. */ }
   const state = { active: false, mounted: false, pending: false, timer: null, bridge: null, data: null, error: '',
-    range: 'all', from: dateKey(new Date()), to: dateKey(new Date()), app: '', sourceId: '', model: '', selectedDate: '', dimension: 'agent',
+    range: 'all', from: dateKey(new Date()), to: dateKey(new Date()), app: '', appList: [], sourceId: '', model: '', selectedDate: '', dimension: 'agent',
     includeEstimated: preferences.includeEstimated !== false, ratios: preferences.ratios || {}, interval: [0, 15, 30, 60].includes(preferences.interval) ? preferences.interval : 30,
     monitorRange: '24h', selectedRatePoint: null };
   function persist() { try { localStorage.setItem('cockpit-usage-preferences', JSON.stringify({ ratios: state.ratios, includeEstimated: state.includeEstimated, interval: state.interval })); } catch (_) { /* Read-only webviews can still show charts. */ } }
   const byId = id => document.getElementById(id);
+  // The Agent filter is a single id for manual picks, but the vocabulary round
+  // trip can carry several app ids that belong to the same Agent.
+  function activeApps() {
+    if (Array.isArray(state.appList) && state.appList.length > 1) return state.appList;
+    return state.app;
+  }
   function select(id, options, value, onChange) {
     const input = dom('select'); input.id = id;
     for (const [key, label] of options) { const opt = dom('option', '', label); opt.value = key; input.append(opt); }
@@ -294,7 +334,7 @@
       input.addEventListener('change', () => { state[key] = input.value; paint(true); }); custom.append(input);
     }
     tools.append(custom,
-      labelled('Agent', select('ud-agent', [['', '全部 Agent']], '', value => { state.app = value; state.sourceId = ''; updateSourceOptions(); paint(true); })),
+      labelled('Agent', select('ud-agent', [['', '全部 Agent']], '', value => { state.app = value; state.appList = []; state.sourceId = ''; updateSourceOptions(); paint(true); })),
       labelled('数据来源', select('ud-source', [['', '全部来源']], '', value => { state.sourceId = value; updateSourceOptions(); paint(true); })),
       labelled('模型', select('ud-model', [['', '全部模型']], '', value => { state.model = value; paint(true); })),
       labelled('拆分维度', select('ud-dimension', [['agent', 'Agent'], ['model', '模型']], state.dimension, value => { state.dimension = value; paint(true); })));
@@ -306,7 +346,14 @@
     const exportButton = action('导出 CSV', () => {
       const data = current(); const blob = new Blob(['\uFEFF' + csvRows(data)], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob), link = dom('a'); link.href = url; link.download = `AgentCockpit-usage-${dateKey(new Date())}.csv`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-    }); live.append(exportButton); tools.append(live);
+    });
+    const vocabularyButton = action('对话词云', () => {
+      const scope = vocabularyScope(state, state.data?.sources || []);
+      if (scope.from && scope.to && scope.from > scope.to) return;
+      root.dispatchEvent(new CustomEvent('cockpit-open-wordcloud', { detail: scope }));
+    });
+    vocabularyButton.title = '查看同一日期和 Agent 的对话表达；不携带账号、用量来源或模型筛选，消息条数不等于调用次数。';
+    live.append(exportButton, vocabularyButton); tools.append(live);
     const status = dom('div', 'ud-status'); status.id = 'ud-status'; status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     const error = dom('div', 'ud-error'); error.id = 'ud-error'; error.hidden = true; error.setAttribute('role', 'alert');
     const body = dom('div', 'ud-body'); body.id = 'ud-body';
@@ -322,20 +369,21 @@
     target.append(tools, status, error, body);
   }
   function updateSourceOptions() {
-    const sources = scopedSources(state.data, { app: state.app, sourceId: state.sourceId }), appControl = byId('ud-agent'), sourceControl = byId('ud-source'), modelControl = byId('ud-model');
+    const scope = activeApps(), sources = scopedSources(state.data, { app: scope, sourceId: state.sourceId }), appControl = byId('ud-agent'), sourceControl = byId('ud-source'), modelControl = byId('ud-model');
     if (!appControl || !sourceControl || !modelControl) return;
     const apps = [...new Map(sources.map(s => [s.app_id, s.app_name])).entries()];
     const set = (control, options, value) => { control.replaceChildren(...options.map(([key, text]) => { const option = dom('option', '', text); option.value = key; return option; })); control.value = value; };
-    set(appControl, [['', '全部 Agent'], ...apps], state.app);
-    set(sourceControl, [['', '全部来源'], ...sources.filter(s => !state.app || s.app_id === state.app).map(s => [s.id, `${s.app_name} · ${s.instance_name || s.source || '本机'}`])], state.sourceId);
-    const models = modelOptions(sources, state.app, state.sourceId);
+    const multi = Array.isArray(scope) && scope.length > 1;
+    set(appControl, multi ? [['', `已选 ${scope.length} 个 Agent`], ...apps] : [['', '全部 Agent'], ...apps], multi ? '' : state.app);
+    set(sourceControl, [['', '全部来源'], ...sources.filter(s => appMatches(scope, s.app_id)).map(s => [s.id, `${s.app_name} · ${s.instance_name || s.source || '本机'}`])], state.sourceId);
+    const models = modelOptions(sources, scope, state.sourceId);
     // Keep a selected model available even when the new Agent has no records for it.
     // The empty result then accurately shows that combination was not recorded.
     if (state.model && !models.some(([key]) => key === state.model)) models.push([state.model, `${state.model}（当前来源未记录）`]);
     set(modelControl, [['', '全部模型'], ...models], state.model);
   }
   function current(extra = {}) {
-    return aggregate(scopedSources(state.data, { app: state.app, sourceId: state.sourceId }), { ...dateRange(state.range, new Date(), state.from, state.to), app: state.app, sourceId: state.sourceId, model: state.model, includeEstimated: state.includeEstimated, ratios: state.ratios, dimension: state.dimension, ...extra });
+    return aggregate(scopedSources(state.data, { app: activeApps(), sourceId: state.sourceId }), { ...dateRange(state.range, new Date(), state.from, state.to), app: activeApps(), sourceId: state.sourceId, model: state.model, includeEstimated: state.includeEstimated, ratios: state.ratios, dimension: state.dimension, ...extra });
   }
   function updateStatus() {
     if (!state.mounted) return;
@@ -495,9 +543,9 @@
     const note = selectedDayNote(data); if (note) section.append(note); return section;
   }
   function monitoring() {
-    const sources = scopedSources(state.data, { app: state.app, sourceId: state.sourceId });
-    const m = scopedMonitor(state.data?.monitor, sources, { app: state.app, sourceId: state.sourceId, model: state.model }), values = monitorValues(m, state.includeEstimated);
-    const scope = state.sourceId ? '所选来源' : state.app ? '所选 Agent' : '全部 Agent';
+    const appScope = activeApps(), sources = scopedSources(state.data, { app: appScope, sourceId: state.sourceId });
+    const m = scopedMonitor(state.data?.monitor, sources, { app: appScope, sourceId: state.sourceId, model: state.model }), values = monitorValues(m, state.includeEstimated);
+    const scope = state.sourceId ? '所选来源' : (Array.isArray(appScope) && appScope.length > 1 ? `已选 ${appScope.length} 个 Agent` : state.app ? '所选 Agent' : '全部 Agent');
     const section = card('用量监测', `${scope}；消耗速率来自日志新增记录，回复吞吐和首字时间来自有计时的历史请求。`);
     if (m.unavailable) section.append(dom('p', 'ud-note', m.unavailable));
     const persistence = state.data?.monitor?.history_persistence;
@@ -515,7 +563,7 @@
     })));
     section.append(controls);
     const historical = state.monitorRange !== 'live';
-    const result = historical ? historicalRates(sources, { app: state.app, sourceId: state.sourceId, model: state.model,
+    const result = historical ? historicalRates(sources, { app: appScope, sourceId: state.sourceId, model: state.model,
       range: state.monitorRange, includeEstimated: state.includeEstimated }) : null;
     const points = historical ? result.points : values.history;
     if (points.length) {
@@ -634,6 +682,7 @@
   }
   api.setVisible = function (active, bridge) {
     state.bridge = bridge || state.bridge;
+    root.UsageRequestMonitor?.setVisible(active, state.bridge, !state.interval);
     const changed = state.active !== !!active; state.active = !!active;
     if (!active) { clearTimeout(state.timer); state.timer = null; return; }
     mount();
@@ -641,7 +690,29 @@
   };
   api.refresh = refresh;
   api.selectApp = function (app) {
-    state.app = String(app || ''); state.sourceId = '';
+    state.app = String(app || ''); state.appList = []; state.sourceId = '';
     if (state.mounted) { updateSourceOptions(); paint(); }
+  };
+  api.selectWindow = function (scope = {}) {
+    const from = String(scope.from || ''), to = String(scope.to || '');
+    if ((from && !validDate(from)) || (to && !validDate(to)) || (from && to && from > to)) return;
+    // The conversation index can span several usage app ids for one Agent
+    // (ChatGPT is codex-desktop plus codex). Keep the whole list so the round
+    // trip compares the same scope instead of falling back to every Agent.
+    const list = Array.isArray(scope.apps) ? scope.apps.map(String).filter(Boolean)
+      : (scope.app ? [String(scope.app)] : []);
+    state.app = list.length === 1 ? list[0] : '';
+    state.appList = list;
+    state.sourceId = ''; state.model = ''; state.selectedDate = '';
+    state.range = from || to ? 'custom' : 'all';
+    // Custom usage controls require both ends. Resolve an open start against
+    // collected history, rather than silently turning 'all history' into today.
+    const first = (state.data?.sources || []).flatMap(source => (source.days || []).map(day => day.date)).filter(validDate).sort()[0];
+    state.from = from || first || '1970-01-01'; state.to = to || dateKey(new Date());
+    if (state.mounted) {
+      byId('ud-range').value = state.range; byId('ud-custom').hidden = state.range !== 'custom';
+      const inputs = byId('ud-custom').querySelectorAll('input'); inputs[0].value = state.from; inputs[1].value = state.to;
+      updateSourceOptions(); paint(true);
+    }
   };
 })(typeof globalThis === 'undefined' ? this : globalThis);
