@@ -10476,15 +10476,22 @@ function openSidePopup(anchor, items) {
     sidePop.appendChild(b);
   }
   document.body.appendChild(sidePop);
-  // 只在右侧伸出：左缘贴锚点行右缘，顶缘对齐锚点行（超出窗口就往上收）；
-  // 贴着窗口右缘放不下时只允许夹回窗口内，这是"只在右边"的极限
+  anchor.setAttribute('aria-expanded', 'true');
+  positionSidePopup();
+}
+
+function positionSidePopup() {
+  if (!sidePop) return;
+  const anchor = document.querySelector('#viewlist [aria-expanded="true"]');
   const r = anchor.getBoundingClientRect();
-  const pw = sidePop.offsetWidth, ph = sidePop.offsetHeight;
-  const top = Math.max(8, Math.min(r.top - 4, window.innerHeight - ph - 8));
-  const left = Math.max(8, Math.min(r.right + 6, window.innerWidth - pw - 8));
+  const zoom = Number(document.body.style.zoom) || 1;
+  // 弹层沿用原入口的位置。只有高亮和点击区铺满侧栏。
+  const menuOffset = document.documentElement.classList.contains('rail') ? 54 : 178;
+  const preferredLeft = r.left / zoom + Math.min(r.width / zoom, menuOffset) + 6;
+  const left = Math.max(8, Math.min(preferredLeft, window.innerWidth / zoom - sidePop.offsetWidth - 8));
+  const top = Math.max(8, Math.min(r.top / zoom - 4, window.innerHeight / zoom - sidePop.offsetHeight - 8));
   sidePop.style.left = left + 'px';
   sidePop.style.top = top + 'px';
-  anchor.setAttribute('aria-expanded', 'true');
 }
 
 /* 侧栏下半截：首页 + (side_visible 各行) + 更多 + 设置，4 秒一轮跟着 settings 重画。
@@ -10539,6 +10546,7 @@ function renderViewlist() {
 }
 
 function bindSideMenuClosers() {
+  window.addEventListener('resize', positionSidePopup);
   document.addEventListener('click', closeSideMenu);
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSideMenu(); });
 }

@@ -352,25 +352,13 @@ html.rail #btn-nav-toggle::before { content: "\00BB" }
 /* 弹层：挂在 body 上的独立 fixed 层，理由和 .tipbox 一样——
    .side-fixed 现在会滚，绝对定位的子元素放进去会被 overflow 裁掉 */
 .sidepop {
-  position: fixed; z-index: 9998; min-width: 168px; padding: 4px;
+  position: fixed; z-index: 9998; width: min(168px, calc(100% - 16px)); padding: 4px;
+  max-height: calc(100% - 16px); overflow-y: auto;
   background: var(--bg-raised); border: 1px solid var(--line-strong);
   border-radius: var(--r-md); box-shadow: 0 10px 28px rgba(0, 0, 0, .22);
   display: flex; flex-direction: column; gap: 1px;
 }
 .sidepop[hidden] { display: none }
-/* 支持锚点定位的 WebView2 直接跟随展开的按钮。覆盖旧 WebView 用的一次性内联坐标。 */
-@supports (left: anchor(right)) {
-  #viewlist [aria-expanded="true"] { anchor-name: --side-menu-trigger }
-  .sidepop {
-    --menu-width: min(168px, calc(100% - 16px));
-    position-anchor: --side-menu-trigger;
-    width: var(--menu-width); min-width: 0;
-    left: clamp(8px, calc(anchor(right) + 6px), calc(100% - var(--menu-width) - 8px)) !important;
-    top: 8px !important; bottom: max(8px, anchor(bottom));
-    align-self: safe end; height: max-content; max-height: calc(100% - 16px);
-    overflow-y: auto;
-  }
-}
 .sidepop button {
   display: flex; align-items: center; gap: 10px; width: 100%;
   padding: 7px 9px; border-radius: var(--r-sm); text-align: left;
