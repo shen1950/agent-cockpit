@@ -4,7 +4,6 @@ Only calls loopback GET endpoints; never refreshes the index, opens a client,
 prints conversation text/terms, or writes production data.
 """
 import argparse
-import ast
 from datetime import date, timedelta
 import hashlib
 import json
@@ -42,13 +41,20 @@ def json_get(base, path, params=None):
 
 
 def fingerprint():
-    script = ROOT / "src-tauri/scripts/agentfind.py"
-    tree = ast.parse(script.read_text(encoding="utf-8"))
-    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
-                    and node.name == "_script_fingerprint")
-    scope = {"Path": Path, "__file__": str(script)}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(script), "exec"), scope)
-    return scope["_script_fingerprint"]()
+    """Compute the identity from the checkout components as embedded in the installed exe."""
+    binary = (ROOT / "bin/AgentCockpit.exe").read_bytes()
+    value = 0xcbf29ce484222325
+    for name in ("agentfind.py", "wordcloud_core.py"):
+        source = (ROOT / "src-tauri/scripts" / name).read_bytes()
+        lf = source.replace(b"\r\n", b"\n")
+        for candidate in (lf, lf.replace(b"\n", b"\r\n")):
+            if candidate in binary:
+                break
+        else:
+            raise AssertionError(f"Installed executable does not embed the checkout version of {name}")
+        for byte in candidate:
+            value = ((value ^ byte) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return f"{value:016x}"
 
 
 def validate_result(result, role, mode):
