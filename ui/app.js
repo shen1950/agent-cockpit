@@ -795,6 +795,7 @@ function renderNav(d) {
     const running = d.instances.some((i) => ids.includes(i.app) && i.running)
       || d.procs.some((p) => ids.includes(p.app_id) && (p.windows ?? 1) > 0);
     const cap = capabilityLabel(a);
+    const capClass = { '支持多开': 'yes', '账号切换': 'no' }[cap] || 'cli';
     // 「现在用的是哪个号」：共用一份档案的产品以客户端登录态为准（磁盘换号记录不随登录变化）；
     // 只有这个产品压根没有本机直读通道、登录态读不到时，才退回按档案认领关系标。
     const mv = (a.machine && a.machine.value) || {};
@@ -832,7 +833,7 @@ function renderNav(d) {
             ? `档案目录还指向已删除的账号「${a.swapped}」，点进该程序用「还原默认档案」修好`
             : `${cur.tag}：${cur.name}`,
         }, `⇄${cur.name || a.swapped}`) : null,
-        el('span', { class: `cap ${a.id === 'claude-desktop' ? 'cli' : a.isolatable ? 'yes' : (a.kind === 'cli' ? 'cli' : 'no')}`, title: cap },
+        el('span', { class: `cap ${capClass}`, title: cap },
           cap)));
     b.addEventListener('click', () => {
       if (dragMoved) { dragMoved = false; return; }   // 刚拖完别顺手选中这一项
