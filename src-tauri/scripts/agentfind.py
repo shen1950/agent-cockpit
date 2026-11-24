@@ -1578,6 +1578,11 @@ def refresh(con, sources, force=False, log=None):
                 for f in iter_files(roots, KIND_PATTERN.get(kind, "*.jsonl")):
                     seen.add(str(f))
                     try:
+                        # 真增量：sig 没变就只 stat 不解析。以前先 parse 再在
+                        # handle 里查 sig，等于每轮把全部会话文件重读一遍。
+                        if not force and existing.get(str(f)) == file_sig(f):
+                            n_skip += 1
+                            continue
                         if kind == "opencode_db":
                             handle(f, parse_opencode_db(f, sid, label), sid)
                         elif kind == "copilot_db":
