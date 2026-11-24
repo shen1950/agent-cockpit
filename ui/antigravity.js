@@ -152,84 +152,153 @@ function renderAntigravityDetail(detail, instance) {
   restoreScroll(body, detail.scroll || 0);
 }
 
-/* 三选项卡「添加账号」：OAuth 授权 / refresh_token 导入 / 本机导入。 */
 function openAntigravityAdd(options = {}) {
   const overlay = el('div', { class: 'cpt-overlay' });
   const status = el('div', { class: 'hintline', role: 'status', aria: { live: 'polite' } });
-  const name = el('input', { value: options.existingName || '', placeholder: '账号名称', aria: { label: 'Antigravity 账号名称' } });
-  let removed = false;
-  const close = () => { removed = true; overlay.remove(); };
-
-  const done = (ok, msg) => {
-    status.textContent = msg || '';
-    if (ok) { close(); S.cur = 'antigravity'; if (options.existingName && S.detail) S.detail.sec = 'info'; render(); }
+  const actions = el('div', { class: 'cpt-actions' });
+  const waiting = el('div', { hidden: true });
+  const title = options.existingName ? '更新 Antigravity 登录' : '添加 Antigravity 账号';
+  const name = options.existingName || '';
+  let phase = 'idle', closed = false, flow = '', timer;
+  const call = (action, extra = {}) => invoke('action', { payload: { app: 'antigravity', name, action, ...extra } });
+  const message = text => { status.textContent = text; status.hidden = !text; };
+  const buttons = [];
+  const setPhase = next => {
+    phase = next;
+    for (const button of buttons) button.disabled = next !== 'idle';
+    waiting.hidden = next !== 'waiting';
+    choices.hidden = next === 'waiting';
   };
-
-  /* Tab 1：OAuth 授权 */
-  const oauthTab = el('div', { class: 'cpt-settings' },
-    el('p', {}, '跳到浏览器用 Google 账号授权，授权成功后自动登记并写入登录凭据。'),
-    el('div', { class: 'cpt-actions' }, btn('开始 OAuth 授权', 'primary', async () => {
-      if (!name.value.trim()) { status.textContent = '请先填写账号名称。'; name.focus(); return; }
-      status.textContent = '正在打开浏览器授权…';
-      const result = await invoke('action', { payload: { action: 'antigravity_oauth_start', app: 'antigravity', name: name.value.trim() } });
-      if (!result?.ok) { status.textContent = result?.msg || '无法启动授权'; return; }
-      status.textContent = '请在浏览器中完成 Google 授权，此页会自动更新…';
-      const deadline = Date.now() + 10 * 60 * 1000;
-      const poll = async () => {
-        const st = await invoke('action', { payload: { action: 'antigravity_oauth_status', app: 'antigravity' } });
-        if (removed) return;
-        if (st?.status === 'success') { done(true, `已登记 ${st.detail}`); }
-        else if (st?.status === 'error') { status.textContent = st.detail || '授权失败'; }
-        else if (Date.now() < deadline) setTimeout(poll, 1500);
-      };
-      poll();
-    })));
-
-  /* Tab 2：refresh_token 导入 */
-  const tokenInput = el('textarea', { rows: 3, placeholder: '粘贴 refresh_token（1//…）', aria: { label: 'refresh_token' } });
-  const emailInput = el('input', { placeholder: 'Google 邮箱（可选，凭据里能读到就不填）', aria: { label: '账号邮箱' } });
-  const importTab = el('div', { class: 'cpt-settings' },
-    el('p', {}, '直接粘贴 Google OAuth 的 refresh_token，也可整段粘贴账号 JSON。'),
-    el('label', {}, 'refresh_token', tokenInput), el('label', {}, '邮箱（可选）', emailInput),
-    el('div', { class: 'cpt-actions' }, btn('开始导入', 'primary', async () => {
-      if (!name.value.trim()) { status.textContent = '请先填写账号名称。'; name.focus(); return; }
-      const rt = tokenInput.value.trim();
-      if (!rt) { status.textContent = '请粘贴 refresh_token。'; return; }
-      const result = await antigravityAction('antigravity_import', name.value.trim(),
-        { refresh_token: rt, email: emailInput.value.trim() });
-      if (result.ok) done(true, result.msg); else if (result.msg) status.textContent = result.msg;
-    })));
-
-  /* Tab 3：本机导入 */
-  const localTab = el('div', { class: 'cpt-settings' },
-    el('p', {}, '读取本机当前登录的 Antigravity 账号（Windows 凭据管理器里的登录凭据）。'),
-    el('div', { class: 'cpt-actions' }, btn('读取本机登录', 'primary', async () => {
-      if (!name.value.trim()) { status.textContent = '请先填写账号名称。'; name.focus(); return; }
-      const result = await antigravityAction('antigravity_capture', name.value.trim());
-      if (result.ok) done(true, result.msg); else if (result.msg) status.textContent = result.msg;
-    })));
-
-  const tabs = [['oauth', 'OAuth 授权', oauthTab], ['token', 'Token / JSON', importTab], ['local', '本机导入', localTab]];
-  let active = 'oauth';
-  const tabBar = el('div', { class: 'cpt-tabs', role: 'tablist' });
-  const bodies = el('div', {});
-  const show = () => {
-    clear(tabBar); clear(bodies);
-    for (const [id, label] of tabs) {
-      const t = btn(label, '', () => { active = id; show(); });
-      t.setAttribute('aria-selected', String(id === active));
-      t.setAttribute('role', 'tab');
-      tabBar.appendChild(t);
+  const close = () => {
+    clearTimeout(timer);
+    closed = true;
+    overlay.remove();
+    document.removeEventListener('keydown', onEscape, true);
+  };
+  const saved = async email => {
+    close();
+    S.cur = 'antigravity';
+    if (options.existingName && S.detail) S.detail.sec = 'info';
+    toast('已保存账号 ' + email, true);
+    await load();
+  };
+  const cancel = async dismiss => {
+    if (phase === 'cancelling') return;
+    const id = flow;
+    if (id) {
+      setPhase('cancelling');
+      clearTimeout(timer);
+      try {
+        const r = await call('antigravity_oauth_cancel', { flow_id: id });
+        if (!r?.ok) throw new Error(r?.msg || '请重试');
+        if (r.status === 'success') { await saved(r.detail); return; }
+      } catch (_) {
+        setPhase('waiting');
+        message('暂时无法确认是否已取消。可以重试取消，或等待登录结果。');
+        timer = setTimeout(() => poll(id), 1500);
+        return;
+      }
     }
-    bodies.appendChild(tabs.find(([id]) => id === active)[2]);
+    flow = '';
+    if (dismiss) close();
+    else { setPhase('idle'); message('已取消登录，可以重新选择账号。'); }
   };
-  show();
+  function onEscape(event) {
+    if (event.key !== 'Escape') return;
+    event.preventDefault(); event.stopImmediatePropagation();
+    void cancel(true);
+  }
+  const poll = async id => {
+    if (closed || flow !== id || phase !== 'waiting') return;
+    try {
+      const r = await call('antigravity_oauth_status', { flow_id: id });
+      if (closed || flow !== id || phase !== 'waiting') return;
+      if (!r?.ok) throw new Error();
+      if (r.status === 'success') { flow = ''; await saved(r.detail); return; }
+      if (r.status !== 'waiting') {
+        flow = ''; setPhase('idle'); message(r.detail || '登录已结束，可以重试。'); return;
+      }
+    } catch (_) {
+      if (closed || flow !== id || phase !== 'waiting') return;
+      message('暂时没有收到登录结果，正在重新连接。');
+    }
+    timer = setTimeout(() => poll(id), 1500);
+  };
+  const link = el('input', { type: 'text', readOnly: true, aria: { label: 'Google 授权链接' } });
+  const oauth = btn('使用 Google 登录', 'primary', async () => {
+    if (phase !== 'idle') return;
+    setPhase('starting'); message('正在打开默认浏览器…');
+    try {
+      const r = await call('antigravity_oauth_start');
+      if (!r?.ok || !r.flow_id || !r.url) throw new Error(r?.msg || '无法创建登录链接，请重试。');
+      if (closed) {
+        const result = await call('antigravity_oauth_cancel', { flow_id: r.flow_id });
+        if (result?.status === 'success') await saved(result.detail);
+        return;
+      }
+      flow = r.flow_id; link.value = r.url;
+      setPhase('waiting');
+      message(r.opened ? '等待 Google 返回结果。关闭了浏览器？可以取消登录后重试。'
+        : '系统未能打开浏览器。请复制链接，在常用浏览器中打开。');
+      void poll(flow);
+    } catch (error) {
+      if (!closed) { setPhase('idle'); message(String(error.message || error)); }
+    }
+  });
+  waiting.append(el('div', { class: 'cpt-settings' }, el('label', {}, '浏览器没打开？也可以复制登录链接。', link),
+    el('div', { class: 'cpt-actions' }, btn('复制登录链接', '', async () => {
+      try { await navigator.clipboard.writeText(link.value); message('链接已复制，请粘贴到浏览器地址栏。'); }
+      catch (_) { link.focus(); link.select(); message('链接已选中，按 Ctrl+C 复制。'); }
+    }), btn('取消这次登录', '', () => cancel(false)))));
 
-  const dialog = el('div', { class: 'cpt-add', role: 'dialog', aria: { modal: 'true', label: '添加 Antigravity 账号' } },
-    el('h2', {}, options.existingName ? 'Antigravity 登录管理' : '添加 Antigravity 账号',
-      qhelp('Google 账号授权后凭据写入系统凭据库；多个账号共享本机对话，切换需重启客户端。')),
-    el('label', {}, '账号名称', name), tabBar, bodies, status,
-    el('div', { class: 'cpt-actions' }, btn('取消', '', close)));
+  const performImport = async (action, extra) => {
+    if (phase !== 'idle') return;
+    setPhase('saving'); message('正在识别账号并保存…');
+    try {
+      const r = await call(action, extra);
+      if (!r?.ok) throw new Error(r?.msg || '未能添加账号，请重试。');
+      await saved(r.account);
+    } catch (error) {
+      if (!closed) { setPhase('idle'); message(String(error.message || error)); }
+      else toast(String(error.message || error), false);
+    }
+  };
+  const local = btn('添加本机已登录的账号', '', () => performImport('antigravity_capture'));
+  actions.append(oauth, local);
+  const input = el('textarea', { rows: 3, placeholder: '粘贴单个账号的 JSON 或 refresh_token', aria: { label: '账号备份内容' } });
+  const file = el('input', { type: 'file', accept: '.json,application/json' });
+  const readBackup = async () => {
+    if (phase !== 'idle') return;
+    try {
+      let raw = input.value.trim();
+      if (file.files?.length) {
+        if (file.files[0].size > 1024 * 1024) throw new Error('文件过大，请选择单个账号的 JSON 备份。');
+        raw = (await file.files[0].text()).trim();
+      }
+      if (!raw) throw new Error('请先选择备份文件，或粘贴备份内容。');
+      let backup = raw;
+      if (file.files?.length || (raw.startsWith('{') || raw.startsWith('['))) {
+        try { backup = JSON.parse(raw); } catch (_) { throw new Error('无法读取 JSON，请选择完整的账号备份文件。'); }
+        if (Array.isArray(backup) && backup.length === 1) [backup] = backup;
+        if (!backup || Array.isArray(backup) || typeof backup !== 'object') throw new Error('请选择只包含一个账号的 JSON 备份。');
+      }
+      if (!closed) await performImport('antigravity_import', { backup });
+    } catch (error) { message(String(error.message || error)); }
+  };
+  const restore = btn('从备份添加', '', readBackup);
+  const advanced = el('details', {}, el('summary', {}, '已有账号备份？'),
+    el('div', { class: 'cpt-settings' }, el('label', {}, '选择单个账号的 JSON 备份文件', file),
+      el('label', {}, '或粘贴备份内容', input), el('div', { class: 'cpt-actions' }, restore)));
+  const choices = el('div', {}, el('div', { class: 'cpt-settings' },
+    el('p', {}, '选择要添加的 Google 账号。已在这台电脑的 Antigravity 登录过，可以直接添加当前账号。'),
+    actions, advanced));
+  buttons.push(oauth, local, restore, file, input);
+  message('');
+  const dialog = el('div', { class: 'cpt-add', role: 'dialog', aria: { modal: 'true', label: title } },
+    el('h2', {}, title), choices, waiting, status,
+    el('div', { class: 'cpt-actions' }, btn('关闭', '', () => cancel(true))));
   overlay.appendChild(dialog); document.body.appendChild(overlay);
+  document.addEventListener('keydown', onEscape, true);
+  oauth.focus();
   return overlay;
 }

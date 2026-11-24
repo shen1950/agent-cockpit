@@ -255,7 +255,7 @@ fn email_from_id_token(id_token: &str) -> Option<String> {
     let payload = id_token.split('.').nth(1)?;
     let bytes = b64url_decode(payload).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
-    v.get("email").and_then(Value::as_str).map(str::to_string)
+    v.get("email").and_then(Value::as_str).filter(|s| s.contains('@')).map(str::to_string)
 }
 
 /// base64url（无 padding，`-`/`_`）解码，补成标准 base64 后交给 secrets 的译码器。
@@ -296,7 +296,7 @@ fn read_current_payload() -> Result<Payload, String> {
             return Ok(p);
         }
     }
-    Err("未找到 Antigravity 登录凭据：请先在本机登录官方客户端，或用 refresh_token 导入".into())
+    Err("未找到 Antigravity 登录凭据：请先在本机登录官方客户端，或选择「使用 Google 登录」".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -359,85 +359,114 @@ fn failure(message: impl Into<String>) -> Value {
 // 登记 / 切换
 // ---------------------------------------------------------------------------
 
-/// 登记本机当前登录的账号（读凭据管理器当前那套）。
-fn capture(name: &str) -> Result<Value, String> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if name.is_empty() || reg::bad_account_name(name).is_some() {
-        return Err("账号名称无效".into());
-    }
-    let payload = read_current_payload()?;
-    let email = payload
-        .email()
-        .ok_or("登录凭据里没有 email（id_token / id_token_email 均缺失），无法确认身份；请改用 refresh_token 导入")?;
-    // 快照统一带上邮箱：只有旧版 JWT 的凭据，切号写回后也能通过身份核验。
-    let payload = payload.with_email(&email);
-    register(name, &email, &payload)?;
-    let meta = reg::find_instance(APP, name).ok_or("账号登记失败")?;
-    Ok(json!({ "msg": format!("已登记账号 {email}"), "account": email, "antigravity_auth": status(&meta) }))
+fn google_email(access: &str) -> Result<String, String> {
+    let info: Value = agent().get("https://www.googleapis.com/oauth2/v2/userinfo")
+        .set("Authorization", &format!("Bearer {access}"))
+        .call().map_err(|_| "无法向 Google 确认邮箱，请检查网络或使用 Google 登录")?
+        .into_json().map_err(|_| "无法读取 Google 账号资料")?;
+    info["email"].as_str().filter(|e| e.contains('@')).map(str::to_owned)
+        .ok_or_else(|| "Google 未返回邮箱，请使用 Google 登录并允许读取邮箱".into())
 }
 
-/// refresh_token 导入：payload 里给 `refresh_token`（+ 可选 `email` / 完整 id_token）。
-/// 没有 email 时会尝试从 id_token 解，解不出就报错让用户补。
-fn import(name: &str, p: &Value) -> Result<Value, String> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if name.is_empty() || reg::bad_account_name(name).is_some() {
-        return Err("账号名称无效".into());
+fn refreshed_email(payload: &Payload) -> Result<String, String> {
+    let (access, id, _) = refresh_access_token(payload.clean_refresh_token())
+        .map_err(|_| "无法验证登录凭据，请检查网络，或选择「使用 Google 登录」重新授权")?;
+    match id.as_deref().and_then(email_from_id_token) {
+        Some(email) => Ok(email),
+        None => google_email(&access),
     }
-    // 兼容三种输入：完整 payload 对象 / {"refresh_token","email"} / 纯 refresh_token 字符串
-    let payload: Payload = if let Ok(pl) = serde_json::from_value::<Payload>(p.clone()) {
-        pl
-    } else {
-        let rt = p["refresh_token"].as_str().or_else(|| p.as_str()).ok_or("请提供 refresh_token")?;
-        Payload {
-            token: Token {
-                access_token: String::new(),
-                token_type: "Bearer".to_string(),
-                refresh_token: rt.to_string(),
-                expiry: String::new(),
-                extra: Default::default(),
-            },
-            auth_method: "consumer".to_string(),
-            id_token: p["id_token"].as_str().map(str::to_string),
-            id_token_email: p["id_token_email"].as_str().map(str::to_string),
-            extra: Default::default(),
+}
+
+fn current_email(payload: &Payload) -> Option<String> {
+    payload.email().or_else(|| read_catalog().iter().find_map(|entry| {
+        let email = entry["email"].as_str()?;
+        let saved = snapshot_for_email(email).ok()?;
+        (saved.clean_refresh_token() == payload.clean_refresh_token()).then(|| email.to_owned())
+    }))
+}
+
+fn capture(name: &str) -> Result<Value, String> {
+    let payload = read_current_payload()?;
+    let email = match current_email(&payload) {
+        Some(email) => email,
+        None => {
+            let access = &payload.token.access_token;
+            match (!access.is_empty()).then(|| google_email(access)).and_then(Result::ok) {
+                Some(email) => email,
+                None => refreshed_email(&payload)?,
+            }
         }
     };
-    if payload.clean_refresh_token().is_empty() {
-        return Err("refresh_token 为空".into());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if read_current_payload()?.clean_refresh_token() != payload.clean_refresh_token() {
+        return Err("本机登录已变更，请重新读取当前账号".into());
     }
-    let email = payload
-        .email()
-        .or_else(|| p["email"].as_str().map(|s| s.trim().to_string()))
-        .filter(|e| !e.is_empty())
-        .ok_or("无法从凭据里确认 email：请同时提供 email，或补上 id_token")?;
-    // 手工导入没有 JWT，邮箱要落进快照，否则之后切号写回就核验不过。
-    let payload = payload.with_email(&email);
-    register(name, &email, &payload)?;
-    let meta = reg::find_instance(APP, name).ok_or("账号登记失败")?;
-    Ok(json!({ "msg": format!("已导入账号 {email}"), "account": email, "antigravity_auth": status(&meta) }))
+    save_import(name, &email, payload.with_email(&email))
 }
 
-/// 登记一个账号：存凭据快照 + 绑定卡片。capture 与 import 共用。
-fn register(name: &str, email: &str, payload: &Payload) -> Result<(), String> {
-    // 同一个 email 只能挂一张卡：另开卡登记同一登录会串号。
-    if reg::load_instances(APP)
-        .iter()
-        .any(|m| m["name"] != name && m["quota_user_id"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(email)))
-    {
-        return Err("该登录已登记，请使用对应账号卡片".into());
+fn import_payload(input: &Value) -> Result<Payload, String> {
+    if let Ok(payload) = serde_json::from_value::<Payload>(input.clone()) {
+        if !payload.clean_refresh_token().is_empty() { return Ok(payload); }
     }
-    let existing = reg::find_instance(APP, name);
-    if let Some(m) = existing.as_ref() {
-        if m["quota_user_id"].as_str().is_some_and(|old| !old.is_empty() && !old.eq_ignore_ascii_case(email)) {
-            return Err("当前登录与这张卡片不符，请选择对应账号".into());
+    let rt = input["refresh_token"].as_str().or_else(|| input.as_str()).unwrap_or("").trim();
+    if rt.split('|').next().unwrap_or("").trim().is_empty() || rt.starts_with(['{', '[']) {
+        return Err("请选择含有 refresh_token 的单个账号备份，或使用 Google 登录".into());
+    }
+    Ok(Payload {
+        token: Token { access_token: String::new(), token_type: "Bearer".into(),
+            refresh_token: rt.to_owned(), expiry: String::new(), extra: Default::default() },
+        auth_method: "consumer".into(), id_token: None, id_token_email: None, extra: Default::default(),
+    })
+}
+
+fn import(name: &str, p: &Value) -> Result<Value, String> {
+    let backup = import_payload(p.get("backup").unwrap_or(p))?;
+    let refresh = backup.clean_refresh_token();
+    let (access, id, lifetime) = refresh_access_token(refresh)
+        .map_err(|_| "无法验证备份，请检查网络，或选择「使用 Google 登录」")?;
+    let (email, payload) = oauth_identity(access, refresh.to_owned(), id, lifetime)?;
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_import(name, &email, payload)
+}
+
+fn save_import(name: &str, email: &str, payload: Payload) -> Result<Value, String> {
+    let meta = register(name, email, &payload)?;
+    invalidate();
+    Ok(json!({ "msg": format!("已保存账号 {email}"), "account": email, "antigravity_auth": status(&meta) }))
+}
+
+fn registration_name(requested: &str, email: &str, cards: &[Value]) -> Result<String, String> {
+    let requested = requested.trim();
+    let bound = cards.iter().find(|m| m["quota_user_id"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(email)));
+    if let Some(name) = bound.and_then(|m| m["name"].as_str()) {
+        if requested.is_empty() || requested == name { return Ok(name.to_owned()); }
+        return Err(format!("这个 Google 账号已经保存在「{name}」中"));
+    }
+    let mut name = if requested.is_empty() { email.to_lowercase() } else { requested.to_owned() };
+    let occupied = |n: &str| cards.iter().any(|m| m["name"].as_str().is_some_and(|v| v.eq_ignore_ascii_case(n)));
+    if requested.is_empty() && (reg::bad_account_name(&name).is_some() || occupied(&name)) {
+        name = (1..).map(|i| format!("Google 账号 {i}")).find(|n| !occupied(n)).unwrap();
+    }
+    if reg::bad_account_name(&name).is_some() { return Err("账号名称无效".into()); }
+    if let Some(m) = cards.iter().find(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&name))) {
+        if m["name"] != name || m["quota_user_id"].as_str().is_some_and(|old| !old.is_empty() && !old.eq_ignore_ascii_case(email)) {
+            return Err("当前登录与这张卡片不符，请从「添加账号」登记其他邮箱".into());
         }
     }
+    Ok(name)
+}
+
+fn register(requested: &str, email: &str, payload: &Payload) -> Result<Value, String> {
+    let cards = reg::load_instances(APP);
+    let name = registration_name(requested, email, &cards)?;
+    let existing = cards.into_iter().find(|m| m["name"] == name);
     save_snapshot(email, payload)?;
     let original = existing.unwrap_or_else(|| {
         json!({ "app": APP, "name": name, "created": chrono::Local::now().format("%Y-%m-%d").to_string(), "workdir": "" })
     });
     let meta = bind(original, email);
-    reg::save_instance_checked(APP, &meta)
+    reg::save_instance_checked(APP, &meta)?;
+    Ok(meta)
 }
 
 /// 换号：把目标账号凭据写回系统凭据 + 回退文件，再重启客户端。
@@ -542,7 +571,7 @@ pub fn launch_app() -> Result<Value, String> {
 
 pub fn status(meta: &Value) -> Value {
     let email = meta["quota_user_id"].as_str().unwrap_or("").trim().to_string();
-    let current = read_current_payload().ok().and_then(|p| p.email());
+    let current = read_current_payload().ok().and_then(|p| current_email(&p));
     let is_current = !email.is_empty()
         && current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&email));
     json!({
@@ -588,7 +617,7 @@ fn invalidate() {
 pub fn machine_state() -> Value {
     match read_current_payload() {
         Ok(p) => {
-            let email = p.email().unwrap_or_default();
+            let email = current_email(&p).unwrap_or_default();
             json!({
                 "ok": true, "app": APP, "account": email, "user_id": email,
                 "user_type": "", "left": null, "total": null, "expires_on": "",
@@ -766,7 +795,7 @@ fn urlencode(s: &str) -> String {
 }
 
 /// refresh_token 换 access_token + id_token（用 Antigravity 官方 client）。
-fn refresh_access_token(refresh_token: &str) -> Result<(String, Option<String>), String> {
+fn refresh_access_token(refresh_token: &str) -> Result<(String, Option<String>, i64), String> {
     let form = format!(
         "grant_type=refresh_token&client_id={}&client_secret={}&refresh_token={}",
         urlencode(OAUTH_CLIENT_ID),
@@ -804,7 +833,7 @@ fn refresh_access_token(refresh_token: &str) -> Result<(String, Option<String>),
         if access.is_empty() {
             return Err("刷新成功但没有 access_token".into());
         }
-        return Ok((access, v["id_token"].as_str().map(str::to_string)));
+        return Ok((access, v["id_token"].as_str().map(str::to_string), token_lifetime(&v)));
     }
     Err(last_transport)
 }
@@ -916,7 +945,7 @@ fn read_quota(payload: &Payload) -> Result<(String, Vec<Value>), String> {
     if rt.is_empty() {
         return Err("凭据里没有 refresh_token".into());
     }
-    let (access, _id_token) = refresh_access_token(rt)?;
+    let (access, _, _) = refresh_access_token(rt)?;
     let mut last_err = String::new();
     for host in CODE_ASSIST_HOSTS {
         match read_quota_on(host, &access) {
@@ -1034,42 +1063,61 @@ fn random_token(len: usize) -> String {
 }
 
 struct OAuthFlow {
-    state: String,
-    name: String,
-    status: String, // waiting / success / error
-    detail: String, // 成功=email，失败=错误信息
+    id: String,
+    status: &'static str,
+    detail: String,
 }
-static OAUTH: std::sync::OnceLock<std::sync::Mutex<Option<OAuthFlow>>> = std::sync::OnceLock::new();
 
-fn set_oauth_status(status: &str, detail: &str) {
-    if let Ok(mut g) = OAUTH.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-        if let Some(f) = g.as_mut() {
-            f.status = status.to_string();
-            f.detail = detail.to_string();
+impl OAuthFlow {
+    fn waiting(&self, id: &str) -> bool { self.id == id && self.status == "waiting" }
+    fn result(&self) -> Value { json!({ "status": self.status, "detail": self.detail }) }
+}
+
+static OAUTH: Mutex<Option<OAuthFlow>> = Mutex::new(None);
+
+fn oauth_slot() -> std::sync::MutexGuard<'static, Option<OAuthFlow>> {
+    OAUTH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn oauth_status(id: &str, cancel: bool) -> Value {
+    let mut slot = oauth_slot();
+    if let Some(f) = slot.as_mut().filter(|f| f.id == id) {
+        if cancel && f.waiting(id) {
+            f.status = "cancelled";
+            f.detail = "已取消登录".into();
         }
+        return f.result();
     }
+    json!({ "status": "cancelled", "detail": "这次登录已结束，可以重新登录。" })
 }
 
 fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-        std::process::Command::new(std::path::PathBuf::from(&windir).join("explorer.exe"))
-            .arg(url)
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(hwnd: isize, verb: *const u16, file: *const u16, params: *const u16,
+                dir: *const u16, show: i32) -> isize;
+        }
+        let url: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+        let result = unsafe { ShellExecuteW(0, verb.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+        if result <= 32 { return Err("系统未能打开默认浏览器".into()); }
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        std::process::Command::new(program).arg(url).spawn().map_err(|_| "无法打开默认浏览器")?;
     }
     Ok(())
 }
 
 /// authorization_code 换 access_token + refresh_token + id_token。
-fn exchange_code(code: &str, verifier: &str, redirect: &str) -> Result<(String, String, Option<String>), String> {
+fn token_lifetime(response: &Value) -> i64 {
+    response["expires_in"].as_i64().unwrap_or(3600).clamp(0, 86400)
+}
+
+fn exchange_code(code: &str, verifier: &str, redirect: &str) -> Result<(String, String, Option<String>, i64), String> {
     let form = format!(
         "grant_type=authorization_code&client_id={}&client_secret={}&redirect_uri={}&code={}&code_verifier={}",
         urlencode(OAUTH_CLIENT_ID),
@@ -1101,19 +1149,20 @@ fn exchange_code(code: &str, verifier: &str, redirect: &str) -> Result<(String, 
     if access.is_empty() || refresh.is_empty() {
         return Err("授权码交换没有返回 access_token 或 refresh_token".into());
     }
-    Ok((access, refresh, v["id_token"].as_str().map(str::to_string)))
+    Ok((access, refresh, v["id_token"].as_str().map(str::to_string), token_lifetime(&v)))
 }
 
-/// 授权成功后：写凭据（系统凭据 + 回退文件）+ 存台账 + 绑定卡片。
-fn finish_oauth(name: &str, access_token: &str, refresh_token: &str, id_token: Option<String>) -> Result<String, String> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let email = id_token.as_deref().and_then(email_from_id_token).ok_or("授权返回的 id_token 里没有 email")?;
-    let expiry = (chrono::Utc::now() + chrono::Duration::seconds(3600)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+fn oauth_identity(access_token: String, refresh_token: String, id_token: Option<String>, lifetime: i64) -> Result<(String, Payload), String> {
+    let email = match id_token.as_deref().and_then(email_from_id_token) {
+        Some(email) => email,
+        None => google_email(&access_token)?,
+    };
+    let expiry = (chrono::Utc::now() + chrono::Duration::seconds(lifetime)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
     let payload = Payload {
         token: Token {
-            access_token: access_token.to_string(),
+            access_token,
             token_type: "Bearer".to_string(),
-            refresh_token: refresh_token.to_string(),
+            refresh_token,
             expiry,
             extra: Default::default(),
         },
@@ -1122,24 +1171,12 @@ fn finish_oauth(name: &str, access_token: &str, refresh_token: &str, id_token: O
         id_token_email: Some(email.clone()),
         extra: Default::default(),
     };
-    let serialized = serde_json::to_string(&payload).map_err(|_| "凭据序列化失败")?;
-    #[cfg(windows)]
-    wincred::write(&serialized)?;
-    atomic_write(&fallback_path(), serialized.as_bytes())?;
-    register(name, &email, &payload)?;
-    invalidate();
-    Ok(email)
+    Ok((email, payload))
 }
 
-/// 启动 OAuth 授权：开浏览器，后台等本地回调、换 token、登记账号。
-pub fn oauth_start(name: &str) -> Result<Value, String> {
-    if name.is_empty() || reg::bad_account_name(name).is_some() {
+fn oauth_start(name: &str, open: impl FnOnce(&str) -> Result<(), String>) -> Result<Value, String> {
+    if !name.is_empty() && reg::bad_account_name(name).is_some() {
         return Err("账号名称无效".into());
-    }
-    if let Ok(g) = OAUTH.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-        if g.as_ref().is_some_and(|f| f.status == "waiting") {
-            return Err("已有一次授权在进行中，请先完成或取消".into());
-        }
     }
     let state = random_token(32);
     let verifier = random_token(64);
@@ -1159,70 +1196,73 @@ pub fn oauth_start(name: &str) -> Result<Value, String> {
         urlencode(&challenge),
         urlencode(&state),
     );
-    {
-        let slot = OAUTH.get_or_init(|| std::sync::Mutex::new(None));
-        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-        *g = Some(OAuthFlow { state: state.clone(), name: name.to_string(), status: "waiting".into(), detail: String::new() });
-    }
-    let state2 = state.clone();
-    let verifier2 = verifier.clone();
-    let redirect2 = redirect.clone();
-    let name2 = name.to_string();
+    let id = state.clone();
+    *oauth_slot() = Some(OAuthFlow { id: id.clone(), status: "waiting", detail: String::new() });
+    let name = name.to_owned();
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(600);
-        loop {
-            if std::time::Instant::now() > deadline {
-                set_oauth_status("error", "授权超时，请重试");
-                break;
-            }
-            match server.recv_timeout(Duration::from_secs(1)) {
-                Ok(Some(req)) => {
-                    let req_url = req.url().to_string();
-                    let path = req_url.split('?').next().unwrap_or("");
-                    if path == "/oauth-callback" {
-                        let q = req_url.split('?').nth(1).unwrap_or("");
-                        let code = query_param(q, "code");
-                        let got_state = query_param(q, "state");
-                        let (status, detail) = if got_state.as_deref() != Some(state2.as_str()) {
-                            ("error".to_string(), "回调 state 不匹配".to_string())
-                        } else if let Some(c) = code {
-                            match exchange_code(&c, &verifier2, &redirect2) {
-                                Ok((at, rt, idt)) => match finish_oauth(&name2, &at, &rt, idt) {
-                                    Ok(email) => ("success".to_string(), email),
-                                    Err(e) => ("error".to_string(), e),
-                                },
-                                Err(e) => ("error".to_string(), e),
+        while oauth_slot().as_ref().is_some_and(|f| f.waiting(&state)) {
+            let (status, detail) = if std::time::Instant::now() >= deadline {
+                ("timeout", "登录链接已过期，请重新登录。".to_owned())
+            } else {
+                match server.recv_timeout(Duration::from_millis(250)) {
+                    Ok(None) => continue,
+                    Err(_) => ("error", "无法接收登录结果，请重试。".to_owned()),
+                    Ok(Some(req)) => {
+                        let (path, query) = req.url().split_once('?').unwrap_or((req.url(), ""));
+                        if path != "/oauth-callback" || query_param(query, "state").as_deref() != Some(state.as_str()) {
+                            let _ = req.respond(tiny_http::Response::empty(400));
+                            continue;
+                        }
+                        let outcome = if query_param(query, "error").as_deref() == Some("access_denied") {
+                            Err(("cancelled", "你已在 Google 取消登录。".to_owned()))
+                        } else if let Some(code) = query_param(query, "code") {
+                            exchange_code(&code, &verifier, &redirect)
+                                .and_then(|(at, rt, idt, lifetime)| oauth_identity(at, rt, idt, lifetime))
+                                .map_err(|_| ("error", "无法完成 Google 授权，请检查网络后重试。".to_owned()))
+                        } else {
+                            Err(("error", "Google 未完成授权，请重试。".to_owned()))
+                        };
+                        // Cancellation/replacement and registration share one commit point.
+                        let _guard = outcome.is_ok().then(|| LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+                        let mut slot = oauth_slot();
+                        let Some(flow) = slot.as_mut().filter(|f| f.waiting(&state)) else {
+                            let _ = req.respond(tiny_http::Response::from_string("Login cancelled."));
+                            break;
+                        };
+                        let (status, detail) = match outcome {
+                            Ok((email, payload)) => {
+                                match register(&name, &email, &payload) {
+                                    Ok(_) => { invalidate(); ("success", email) }
+                                    Err(msg) => ("error", msg),
+                                }
                             }
-                        } else {
-                            ("error".to_string(), "回调里没有授权码".to_string())
+                            Err(e) => e,
                         };
-                        let body = if status == "success" {
-                            format!("<html><body style=\"font-family:sans-serif;padding:24px\"><h2>授权成功</h2><p>账号 {} 已登记，可关闭此页返回驾驶舱。</p></body></html>", detail)
-                        } else {
-                            format!("<html><body style=\"font-family:sans-serif;padding:24px\"><h2>授权失败</h2><p>{}</p></body></html>", detail)
+                        flow.status = status;
+                        flow.detail = detail;
+                        drop(slot);
+                        drop(_guard);
+                        let msg = match status {
+                            "success" => "登录成功，账号已保存。可以关闭此页，返回驾驶舱。",
+                            "cancelled" => "已取消登录。可以关闭此页，返回驾驶舱。",
+                            _ => "登录失败。请返回驾驶舱查看原因。",
                         };
-                        let _ = req.respond(
-                            tiny_http::Response::from_string(body).with_header(
-                                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap(),
-                            ),
-                        );
-                        set_oauth_status(&status, &detail);
+                        let _ = req.respond(tiny_http::Response::from_string(msg).with_header(
+                            tiny_http::Header::from_bytes("Content-Type", "text/plain; charset=utf-8").unwrap()));
                         break;
-                    } else {
-                        let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404));
                     }
                 }
-                Ok(None) => {}
-                Err(_) => {
-                    set_oauth_status("error", "回调监听中断");
-                    break;
-                }
+            };
+            if let Some(flow) = oauth_slot().as_mut().filter(|f| f.waiting(&state)) {
+                flow.status = status;
+                flow.detail = detail;
             }
+            break;
         }
     });
-
-    open_browser(&url)?;
-    Ok(json!({ "url": url, "port": port }))
+    let opened = open(&url).is_ok();
+    Ok(json!({ "flow_id": id, "url": url, "opened": opened, "port": port }))
 }
 
 fn query_param(q: &str, key: &str) -> Option<String> {
@@ -1254,17 +1294,15 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn oauth_status() -> Value {
-    let g = OAUTH.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
-    match g.as_ref() {
-        Some(f) => json!({ "status": f.status, "detail": f.detail, "name": f.name }),
-        None => json!({ "status": "idle", "detail": "", "name": "" }),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 命令分发
 // ---------------------------------------------------------------------------
+
+pub fn onboarding_action(payload: &Value) -> bool {
+    payload["app"] == APP && matches!(payload["action"].as_str(), Some(
+        "antigravity_capture" | "antigravity_import" | "antigravity_oauth_start" |
+        "antigravity_oauth_cancel" | "antigravity_oauth_status" | "new_instance"))
+}
 
 pub fn action(act: &str, p: &Value) -> Option<Value> {
     if p["app"] != APP {
@@ -1288,6 +1326,7 @@ pub fn action(act: &str, p: &Value) -> Option<Value> {
             | "restore"
             | "antigravity_oauth_start"
             | "antigravity_oauth_status"
+            | "antigravity_oauth_cancel"
     );
     if !supported {
         return None;
@@ -1302,8 +1341,9 @@ pub fn action(act: &str, p: &Value) -> Option<Value> {
         "antigravity_switch" | "auth_switch" | "swap_set" | "restore" => materialize(name, force),
         "antigravity_remove" | "delete" => unregister(name).map_err(failure),
         "local_read" | "pull_local" | "quota_refresh" => refresh_quota(name).map_err(failure),
-        "antigravity_oauth_start" => oauth_start(name).map_err(failure),
-        "antigravity_oauth_status" => Ok(oauth_status()),
+        "antigravity_oauth_start" => oauth_start(name, open_browser).map_err(failure),
+        "antigravity_oauth_status" | "antigravity_oauth_cancel" => Ok(oauth_status(
+            p["flow_id"].as_str().unwrap_or(""), act == "antigravity_oauth_cancel")),
         _ => Err(failure("Antigravity 共享本机登录态，请用账号登录管理")),
     };
     Some(match result {
@@ -1322,6 +1362,47 @@ pub fn action(act: &str, p: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_uses_identity_and_preserves_old_card_names() {
+        let cards = vec![json!({"name":"工作", "quota_user_id":"me@example.com"}),
+                         json!({"name":"other@example.com","quota_user_id":"someone@example.com"})];
+        assert_eq!(registration_name("", "ME@example.com", &cards).unwrap(), "工作");
+        assert_eq!(registration_name("", "New@example.com", &cards).unwrap(), "new@example.com");
+        assert_eq!(registration_name("", "other@example.com", &cards).unwrap(), "Google 账号 1");
+        assert!(registration_name("工作", "other@example.com", &cards).is_err());
+    }
+
+    #[test]
+    fn backups_use_identity_and_access_from_the_refreshed_session() {
+        let backup = json!({"token":{"refresh_token":"fixture|project","access_token":"stale"},
+            "id_token_email":"stale@example.com"});
+        let parsed = import_payload(&backup).unwrap();
+        let (email, verified) = oauth_identity("fresh".into(), parsed.clean_refresh_token().into(),
+            Some(jwt_with_email("fresh@example.com")), 1200).unwrap();
+        assert_eq!(verified.token.access_token, "fresh");
+        assert_eq!(verified.email(), Some(email));
+        assert_eq!(verified.id_token_email.as_deref(), Some("fresh@example.com"));
+        assert_eq!(import_payload(&json!({"refresh_token":"flat"})).unwrap().clean_refresh_token(), "flat");
+        assert!(import_payload(&json!({"email":"x@example.com"})).is_err());
+    }
+
+    #[test]
+    fn loopback_login_cancels_only_the_matching_flow_without_a_browser() {
+        let first = oauth_start("", |_| Err("mock opener".into())).unwrap();
+        assert_eq!(first["opened"], false);
+        let id1 = first["flow_id"].as_str().unwrap();
+        assert_eq!(oauth_status(id1, true)["status"], "cancelled");
+        let second = oauth_start("", |_| Ok(())).unwrap();
+        let id2 = second["flow_id"].as_str().unwrap();
+        let callback = format!("http://127.0.0.1:{}/oauth-callback", second["port"]);
+        let http = ureq::AgentBuilder::new().try_proxy_from_env(false).timeout(Duration::from_secs(3)).build();
+        assert!(http.get(&format!("{callback}?state=wrong&error=access_denied")).call().is_err());
+        assert_eq!(oauth_status(id1, true)["status"], "cancelled");
+        assert_eq!(oauth_status(id2, false)["status"], "waiting");
+        http.get(&format!("{callback}?state={id2}&error=access_denied")).call().unwrap();
+        assert_eq!(oauth_status(id2, false)["status"], "cancelled");
+    }
 
     fn stub_token() -> Token {
         Token {

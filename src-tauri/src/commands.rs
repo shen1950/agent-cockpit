@@ -402,6 +402,11 @@ pub async fn action(
     handle: tauri::AppHandle,
     payload: Value,
 ) -> Result<Value, String> {
+    if crate::antigravity::onboarding_action(&payload) {
+        return tauri::async_runtime::spawn_blocking(move || service_action(&handle, &payload))
+            .await
+            .map_err(|_| "账号任务异常结束".to_string())?;
+    }
     service_action(&handle, &payload)
 }
 
@@ -434,7 +439,7 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
     // 所以界面看着是活的。锁只在真正落账的那一段拿。
     // Qoder 的探测/一键也走这条"锁外探测"的路：它们要等上游响应（国内版那条探测最坏 25 秒），
     // 持锁跑就是"点了没反应、别的动作全被挡"——2026-10-20 实测复现过。
-    if act.starts_with("chatgpt_") || act.starts_with("zcproxy_") || app_id == "zcode" || matches!(
+    if crate::antigravity::onboarding_action(payload) || act.starts_with("chatgpt_") || act.starts_with("zcproxy_") || app_id == "zcode" || matches!(
         act.as_str(),
         "key_test" | "key_probe_models" | "key_models" | "key_chat"
             | "qproxy_probe" | "qproxy_oneclick"
