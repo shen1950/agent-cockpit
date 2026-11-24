@@ -16,6 +16,7 @@ use std::{
 
 static START: Mutex<()> = Mutex::new(());
 const SCRIPT: &str = include_str!("../scripts/agentfind.py");
+const WORDCLOUD: &str = include_str!("../scripts/wordcloud_core.py");
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -31,7 +32,11 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// Python side. A live service reporting a different value is another build.
 fn script_fingerprint() -> &'static str {
     static FINGERPRINT: OnceLock<String> = OnceLock::new();
-    FINGERPRINT.get_or_init(|| format!("{:016x}", fnv1a(SCRIPT.as_bytes())))
+    FINGERPRINT.get_or_init(|| {
+        let mut bytes = SCRIPT.as_bytes().to_vec();
+        bytes.extend_from_slice(WORDCLOUD.as_bytes());
+        format!("{:016x}", fnv1a(&bytes))
+    })
 }
 
 fn absolute(path: PathBuf) -> PathBuf {
@@ -69,11 +74,17 @@ fn script_file_at(dir: &Path) -> Result<PathBuf, String> {
         return Err("内置会话索引目录包含链接，已停止启动。".into());
     }
     fs::create_dir_all(dir).map_err(|_| "无法创建会话索引目录，请检查磁盘空间和权限。".to_string())?;
-    let path = dir.join("agentfind.py");
+    // Python runs with -I, so the service explicitly loads this sibling by path.
+    // Repair the core before returning even if the main script is unchanged.
+    write_component(dir, "wordcloud_core.py", WORDCLOUD.as_bytes())?;
+    write_component(dir, "agentfind.py", SCRIPT.as_bytes())
+}
+
+fn write_component(dir: &Path, name: &str, expected: &[u8]) -> Result<PathBuf, String> {
+    let path = dir.join(name);
     if crate::registry::is_reparse_point(&path) {
         return Err("内置会话索引文件包含链接，已停止启动。".into());
     }
-    let expected = SCRIPT.as_bytes();
     if fs::read(&path).ok().as_deref() == Some(expected) {
         return Ok(path);
     }
@@ -114,8 +125,16 @@ fn port_open(port: u16) -> bool {
     TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_ok()
 }
 
-/// Returns the current service port and whether an older build (no
-/// `/api/agentfind`) still owns one of the candidate ports. Closed ports are
+/// Some(true) means our current build; Some(false) is a positively identified
+/// older AgentFind. Only an unrecognized endpoint needs the expensive meta probe.
+fn classify_identity(identity: &Value, expected: &str) -> Option<bool> {
+    (identity["service"] == "AgentFind").then(|| {
+        identity["sessions_ui"] == 1 && identity["script"] == expected
+    })
+}
+
+/// Returns the current service port and whether an older build still owns one
+/// of the candidate ports. A known stale identity must not depend on /api/meta. Closed ports are
 /// rejected by TCP first: a firewall that drops loopback SYNs would otherwise
 /// make each HTTP connect wait far longer than its timeout.
 fn probe_ports(dir: &Path, default: u16) -> (Option<u16>, bool) {
@@ -134,12 +153,16 @@ fn probe_ports(dir: &Path, default: u16) -> (Option<u16>, bool) {
             .call()
             .ok()
             .and_then(|r| r.into_json::<Value>().ok());
-        if identity.is_some_and(|id| {
-            id["service"] == "AgentFind"
-                && id["sessions_ui"] == 1
-                && id["script"] == script_fingerprint()
-        }) {
-            return (Some(port), legacy);
+        match identity.as_ref().and_then(|id| classify_identity(id, script_fingerprint())) {
+            Some(true) => return (Some(port), legacy),
+            Some(false) => {
+                // /api/meta scans a large index and can exceed our 600ms probe
+                // timeout. We already KNOW this is stale: do not discard that
+                // evidence and let serve() refresh running.port for the old PID.
+                legacy = true;
+                continue;
+            }
+            None => {}
         }
         let meta = http
             .get(&format!("http://127.0.0.1:{port}/api/meta"))
@@ -359,6 +382,68 @@ mod tests {
     }
 
     #[test]
+    fn identity_distinguishes_current_stale_and_foreign_services() {
+        use serde_json::json;
+        assert_eq!(classify_identity(&json!({"service":"AgentFind", "sessions_ui":1, "script":"new"}), "new"), Some(true));
+        assert_eq!(classify_identity(&json!({"service":"AgentFind", "sessions_ui":1, "script":"old"}), "new"), Some(false));
+        assert_eq!(classify_identity(&json!({"service":"AgentFind"}), "new"), Some(false));
+        assert_eq!(classify_identity(&json!({"service":"Other"}), "new"), None);
+    }
+
+    #[test]
+    fn stale_identity_is_recognized_without_the_slow_meta_endpoint() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = std::thread::spawn(move || {
+            // One connect-only port probe, followed by the identity HTTP request.
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut bytes = [0u8; 4096];
+                let n = stream.read(&mut bytes).unwrap_or(0);
+                if n == 0 { continue; }
+                assert!(String::from_utf8_lossy(&bytes[..n]).starts_with("GET /api/agentfind "));
+                let body = r#"{"service":"AgentFind","sessions_ui":1,"script":"old-build"}"#;
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+            // No /api/meta server exists: relying on it would lose the stale ID.
+        });
+        let dir = std::env::temp_dir().join(format!("agentfind-probe-{}-{port}", std::process::id()));
+        assert_eq!(probe_ports(&dir, port), (None, true));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn wordcloud_frontend_and_usage_links_regressions() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let output = Command::new("node")
+            .arg("--test")
+            .arg(root.join("tests/wordcloud-link.test.cjs"))
+            .arg(root.join("tests/usage-dashboard.test.cjs"))
+            .output()
+            .expect("Node.js is required to verify local vocabulary links");
+        assert!(output.status.success(), "vocabulary UI regression failure:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn wordcloud_regressions_use_only_synthetic_local_data() {
+        let python = std::env::var_os("AGENTCOCKPIT_TEST_PYTHON")
+            .unwrap_or_else(|| "python".into());
+        let test = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/agentfind-wordcloud.test.py");
+        let output = Command::new(python)
+            .args(["-B", "-X", "utf8"])
+            .arg(test)
+            .output()
+            .expect("Python is required to verify the embedded statistics engine");
+        assert!(output.status.success(), "wordcloud regression failure:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
     fn embedded_script_is_written_once_and_repaired() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -374,6 +459,11 @@ mod tests {
         fs::write(&first, b"stale").unwrap();
         let repaired = script_file_at(&temp.0).expect("repair embedded AgentFind");
         assert_eq!(fs::read(&repaired).unwrap(), SCRIPT.as_bytes());
+        let core = temp.0.join("wordcloud_core.py");
+        assert_eq!(fs::read(&core).unwrap(), WORDCLOUD.as_bytes());
+        fs::write(&core, b"stale core").unwrap();
+        script_file_at(&temp.0).expect("repair statistics core independently");
+        assert_eq!(fs::read(&core).unwrap(), WORDCLOUD.as_bytes());
     }
 
     #[test]
