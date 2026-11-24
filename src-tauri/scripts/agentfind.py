@@ -88,6 +88,7 @@ def _script_fingerprint():
 
 
 SCRIPT_FINGERPRINT = _script_fingerprint()
+SESSIONS_CONTRACT = 2 if Path(__file__).with_name("wordcloud_core.py").is_file() else 0
 _WORDCLOUD_MODULE = None
 _WORDCLOUD_IMPORT_LOCK = threading.Lock()
 
@@ -447,7 +448,7 @@ AGENT_REGISTRY = [
     ("kiro", "Kiro"), ("windsurf", "Windsurf"), ("github-copilot", "GitHub Copilot"),
     ("zed", "Zed"), ("grok", "Grok Bot"), ("codebuddy", "CodeBuddy"),
     ("codebuddy-cn", "CodeBuddy CN"), ("trae", "Trae"), ("trae-solo", "TRAE SOLO"),
-    ("trae-solo-cn", "TRAE SOLO CN"),
+    ("trae-solo-cn", "TRAE SOLO CN"), ("raccoon", "商汤小浣熊"),
 ]
 
 # registry id → AgentFind 的 source id。已有本地数据的沿用现成 source（含 DB 里的计数），
@@ -464,8 +465,10 @@ REGISTRY_MAP = {
     "kiro": "kiro", "windsurf": "windsurf", "github-copilot": "vscode-copilot",
     "zed": "zed", "grok": "grok", "codebuddy": ".codebuddy",
     "codebuddy-cn": "codebuddy-cn", "trae": "trae", "trae-solo": "trae-solo",
-    "trae-solo-cn": "trae-solo-cn",
+    "trae-solo-cn": "trae-solo-cn", "raccoon": "raccoon",
 }
+
+WAL_AWARE_FILES = {"local-chat.sqlite3"}
 
 SKIP_DIRS = {"node_modules", ".git", "vendor_imports", "backups_state", "skills", "plugins"}
 SCAN_SKIP = {".agents", ".cache", ".config", ".local", ".npm", ".cargo", ".conda", ".android"}
@@ -476,12 +479,40 @@ def pretty(dirname: str) -> str:
     return re.sub(r"[-_]+", " ", name).strip().title() or name
 
 
+def _profile_override(app_id: str):
+    """档案被搬到别处时（走 `--client-profile` 启动的产品，如商汤小浣熊），驾驶舱在
+    `profile-overrides.json` 里记着当前真实位置。这里必须跟着读——否则数据源还指着
+    已经搬走的旧目录，这个 Agent 会从界面上直接消失，而且不报错。"""
+    root = Path(os.environ.get("AGENT_COCKPIT_HOME") or (HOME / ".agent-cockpit"))
+    try:
+        table = json.loads((root / "profile-overrides.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = table.get(app_id) if isinstance(table, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    p = Path(raw.strip())
+    # 相对路径不认；目录不存在的覆盖值是过期配置，也别跟着走
+    return p if p.is_absolute() and p.is_dir() else None
+
+
+def _raccoon_databases():
+    profile = _profile_override("raccoon")
+    if profile:
+        return [profile / "user-data/local-chat.sqlite3"]
+    roaming = Path(os.environ.get("APPDATA", "")) / "office-raccoon"
+    candidates = (HOME / ".office-raccoon/user-data/local-chat.sqlite3",
+                  roaming / "user-data/local-chat.sqlite3", roaming / "local-chat.sqlite3")
+    return next(([db] for db in candidates if db.is_file()), [])
+
+
 def discover_sources():
     """[(source_id, label, kind, [root, ...])]，kind ∈ claude_jsonl | codex_jsonl | opencode_db | trae_memory | copilot_db"""
     out, known = [], set()
 
     def add(sid, label, kind, roots):
-        roots = [r for r in roots if Path(r).exists()]
+        if kind != "raccoon_sqlite":
+            roots = [r for r in roots if Path(r).exists()]
         if roots and sid not in known:
             known.add(sid)
             out.append((sid, label, kind, roots))
@@ -565,8 +596,10 @@ def discover_sources():
         "trae": [APPDATA / "Trae"],
         "trae-solo": [APPDATA / "TRAE SOLO"],
         "trae-solo-cn": [APPDATA / "TRAE SOLO CN"],
+        "raccoon": _raccoon_databases(),
     }
     agent_kind = {
+        "raccoon": "raccoon_sqlite",
         "astudio": "astudio_rollout",
         "antigravity": "gemini_db",
         "zcode": "opencode_db", "opencode": "opencode_db",
@@ -597,7 +630,8 @@ def discover_sources():
 
 KIND_PATTERN = {"opencode_db": "*.db", "copilot_db": "session-store.db",
                 "dsh_jsonl_zst": "*", "trae_memory": "*",
-                "astudio_rollout": "*.jsonl", "gemini_db": "*.db"}
+                "astudio_rollout": "*.jsonl", "gemini_db": "*.db",
+                "raccoon_sqlite": "local-chat.sqlite3"}
 
 # 像 Agent 数据目录的名字特征；命中才去嗅探，避免把 Adobe/Ansys 那些也扫一遍
 AGENTISH = re.compile(
@@ -1123,6 +1157,98 @@ def parse_opencode_db(path: Path, sid="opencode", label="opencode"):
     return out
 
 
+_RACCOON_SKIP_TYPES = {
+    "reasoning", "thinking", "tool", "tool_call", "tool_result", "tool-call",
+    "system", "notice", "error", "plan", "file", "artifact", "suggestion", "event",
+}
+
+
+def _raccoon_text(value, depth=0):
+    """从 payload 的 content 里取正文。content 可能是字符串、块列表，或助手侧的对象
+    （content.stages[].content 才是真正的分段正文），逐层收敛到纯文本。"""
+    if value is None or depth > 16 or isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        return ""
+    if isinstance(value, list):
+        return "\n".join(t for t in (_raccoon_text(v, depth + 1) for v in value) if t)
+    if isinstance(value, dict):
+        if value.get("type") not in (None, "generate", "text", "markdown", "input_text", "output_text"):
+            return ""
+        if "stages" in value:
+            stages = value["stages"]
+            if not isinstance(stages, list):
+                return ""
+            return "\n".join(text for stage in stages if isinstance(stage, dict)
+                             and stage.get("type") in (None, "generate", "text", "markdown")
+                             and (text := _raccoon_text(stage.get("content"), depth + 1)))
+        for key in ("text", "markdown", "content", "parts", "value", "answer", "body"):
+            if key in value:
+                got = _raccoon_text(value[key], depth + 1)
+                if got.strip():
+                    return got
+        return ""
+    return ""
+
+
+def parse_raccoon_db(path: Path, sid="raccoon", label="商汤小浣熊"):
+    """商汤小浣熊（@raccoon/office-desktop）：本地会话库
+    `<档案>/user-data/local-chat.sqlite3`，sessions + messages 两张表，
+    正文在 messages.payload_json 的 content 字段（会话标题/工作区直接取列）。
+
+    只读事务从同一个 SQLite 快照读取两张表，包含已提交的 WAL。
+    读取错误交给刷新器重试；成功读取的空库才代表索引应清空。
+    """
+    msgs = {}
+    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("begin")
+        rows = list(con.execute(
+            "select id, title, workspace_dir, created_at_ms, updated_at_ms, "
+            "last_chatted_at_ms from sessions order by created_at_ms"))
+        for r in con.execute(
+                "select session_id, seq, role, type, created_at_ms, payload_json "
+                "from messages where active = 1 and visible = 1 "
+                "order by session_id, seq"):
+            msgs.setdefault(r["session_id"], []).append(r)
+    finally:
+        con.close()
+
+    out = []
+    for sr in rows:
+        sid_ = str(sr["id"])
+        p = Parsed(sid=sid_, source=sid, label=label, src_file=str(path))
+        p.project = sr["workspace_dir"] or ""
+        p.title = (sr["title"] or "").strip()
+        p.started = to_epoch(sr["created_at_ms"])
+        p.ended = (to_epoch(sr["last_chatted_at_ms"])
+                   or to_epoch(sr["updated_at_ms"]) or p.started)
+        for mr in msgs.get(sid_, []):
+            role = (mr["role"] or "").strip().lower()
+            if role not in ("user", "assistant"):
+                continue
+            if (mr["type"] or "").strip().lower() in _RACCOON_SKIP_TYPES:
+                continue
+            try:
+                payload = json.loads(mr["payload_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            text = _raccoon_text(payload.get("content"))
+            if not text.strip():
+                continue
+            ts = to_epoch(mr["created_at_ms"])
+            paths_in_text(text, p.artifacts)
+            p.add(ts, role, text)
+        if p.messages:
+            out.append(p.finish())
+    return out
+
+
 def _zstd_decompress(raw: bytes):
     """DSH 的会话是 zstd 压缩的 JSONL；3.14+ 用标准库，否则退回可选的 zstandard。"""
     try:
@@ -1506,7 +1632,17 @@ def read_con():
 
 def file_sig(path: Path):
     st = path.stat()
-    return f"{int(st.st_mtime)}:{st.st_size}"
+    sig = f"{int(st.st_mtime)}:{st.st_size}"
+    if path.name in WAL_AWARE_FILES:
+        # 解析规则升级时自动重读此来源，并替换旧的全文内容。
+        sig = f"raccoon-v2:{st.st_mtime_ns}:{st.st_size}"
+        wal = path.with_name(path.name + "-wal")
+        try:
+            ws = wal.stat()
+            sig += f":{ws.st_mtime_ns}:{ws.st_size}"
+        except FileNotFoundError:
+            pass
+    return sig
 
 
 def project_name(p):
@@ -1519,6 +1655,14 @@ def drop_session(con, sid):
     con.execute("delete from msg_fts where sid=?", (sid,))
     con.execute("delete from session where sid=?", (sid,))
     con.execute("delete from desktop_signal where sid=?", (sid,))
+
+
+def drop_inactive_raccoon_profiles(con, active):
+    others = con.execute("select sid from session where source='raccoon' and src_file<>?",
+                         (str(active),)).fetchall()
+    for row in others:
+        drop_session(con, row["sid"])
+    con.execute("delete from file where source='raccoon' and path<>?", (str(active),))
 
 
 def store_session(con, p: Parsed):
@@ -1545,18 +1689,11 @@ def refresh(con, sources, force=False, log=None):
     t0 = time.time()
     with IDX_LOCK:
         seen, n_new, n_upd, n_skip = set(), 0, 0, 0
-        existing = {} if force else {r["path"]: r["sig"]
-                                    for r in con.execute("select path,sig from file")}
-        if force:
-            con.execute("delete from file")
+        existing = {r["path"]: r["sig"] for r in con.execute("select path,sig from file")}
 
-        def handle(path, parsed_list, source):
-            nonlocal n_new, n_upd, n_skip
+        def handle(path, parsed_list, source, sig):
+            nonlocal n_new, n_upd
             sp = str(path)
-            sig = file_sig(path)
-            if not force and existing.get(sp) == sig:
-                n_skip += 1
-                return
             if sp in existing:
                 n_upd += 1
             else:
@@ -1575,35 +1712,54 @@ def refresh(con, sources, force=False, log=None):
         try:
             for sid, label, kind, roots in sources:
                 b_new, b_upd = n_new, n_upd
-                for f in iter_files(roots, KIND_PATTERN.get(kind, "*.jsonl")):
+                files = roots if kind == "raccoon_sqlite" else iter_files(roots, KIND_PATTERN.get(kind, "*.jsonl"))
+                for f in files:
                     seen.add(str(f))
                     try:
                         # 真增量：sig 没变就只 stat 不解析。以前先 parse 再在
                         # handle 里查 sig，等于每轮把全部会话文件重读一遍。
-                        if not force and existing.get(str(f)) == file_sig(f):
+                        try:
+                            sig = file_sig(f)
+                        except FileNotFoundError:
+                            if kind == "raccoon_sqlite" and f.parent.parent.is_dir():
+                                drop_inactive_raccoon_profiles(con, f)
+                            raise
+                        if not force and existing.get(str(f)) == sig:
                             n_skip += 1
                             continue
                         if kind == "opencode_db":
-                            handle(f, parse_opencode_db(f, sid, label), sid)
+                            handle(f, parse_opencode_db(f, sid, label), sid, sig)
                         elif kind == "copilot_db":
-                            handle(f, parse_copilot_db(f, sid, label), sid)
+                            handle(f, parse_copilot_db(f, sid, label), sid, sig)
                         elif kind == "dsh_jsonl_zst":
                             if DSH_FILE.match(f.name):
-                                handle(f, parse_dsh_file(f, sid, label), sid)
+                                handle(f, parse_dsh_file(f, sid, label), sid, sig)
                         elif kind == "trae_memory":
-                            handle(f, parse_trae_memory(f), sid)
+                            handle(f, parse_trae_memory(f), sid, sig)
                         elif kind == "astudio_rollout":
-                            handle(f, parse_astudio_rollout(f, sid, label), sid)
+                            handle(f, parse_astudio_rollout(f, sid, label), sid, sig)
                         elif kind == "gemini_db":
-                            handle(f, parse_gemini_antigravity(f, sid, label), sid)
+                            handle(f, parse_gemini_antigravity(f, sid, label), sid, sig)
+                        elif kind == "raccoon_sqlite":
+                            # 记录读取前的签名；快照之后提交的写入留给下一轮。
+                            parsed = parse_raccoon_db(f, sid, label)
+                            con.execute("savepoint raccoon_source")
+                            try:
+                                handle(f, parsed, sid, sig)
+                                drop_inactive_raccoon_profiles(con, f)
+                            except Exception:
+                                con.execute("rollback to raccoon_source")
+                                raise
+                            finally:
+                                con.execute("release raccoon_source")
                         else:
-                            handle(f, parse_transcript_file(f, sid, label), sid)
+                            handle(f, parse_transcript_file(f, sid, label), sid, sig)
                     except Exception as e:
                         say(f"  ! {f.name}: {type(e).__name__}: {e}")
                 touched = (n_new - b_new) + (n_upd - b_upd)
                 say(f"  {label}: " + (f"索引 {touched} 个记录文件" if touched else "无变化"))
 
-            for r in list(con.execute("select path from file")):
+            for r in list(con.execute("select path,source from file")):
                 if r["path"] not in seen and not Path(r["path"]).exists():
                     for s in list(con.execute("select sid from session where src_file=?",
                                               (r["path"],))):
@@ -1622,10 +1778,17 @@ def refresh(con, sources, force=False, log=None):
 
 def rebuild(con, sources, log=None):
     with IDX_LOCK:
-        con.execute("delete from session")
-        con.execute("delete from msg_fts")
-        con.execute("delete from file")
-    return refresh(con, sources, force=True, log=log)
+        # 其他来源维持原全量重建语义；小浣熊读到完整快照后再替换旧数据。
+        con.execute("begin")
+        try:
+            con.execute("delete from msg_fts where sid not in (select sid from session where source='raccoon')")
+            con.execute("delete from session where source<>'raccoon'")
+            con.execute("delete from file where source<>'raccoon'")
+            con.execute("commit")
+        except Exception:
+            con.execute("rollback")
+            raise
+        return refresh(con, sources, force=True, log=log)
 
 
 # 标题规则升级后的一次性回填：老索引里 Codex 系会话的标题全是注入包装的抬头
@@ -2243,7 +2406,7 @@ def serve(port, open_browser, initial_query):
         url += "?q=" + quote(initial_query)
     if already_running(port):
         print(f"已有 AgentFind 服务在运行 → {url}")
-        write_port_file(port)
+        # Only the listening process publishes readiness for a new launcher.
         if open_browser:
             webbrowser.open(url)
         return
@@ -2300,7 +2463,8 @@ def serve(port, open_browser, initial_query):
                     self._json(desktop_feed(read_con()))
                 elif u.path == "/api/agentfind":
                     self._json({"service": "AgentFind", "sessions_ui": 1,
-                                "script": SCRIPT_FINGERPRINT, "pid": os.getpid()})
+                                "script": SCRIPT_FINGERPRINT, "sessions_contract": SESSIONS_CONTRACT,
+                                "pid": os.getpid()})
                 elif u.path == "/api/meta":
                     ov = overview(read_con())
                     ov.update(progress=STATE["progress"], ready=STATE["ready"], pid=os.getpid(),
@@ -2770,7 +2934,7 @@ document.addEventListener('scroll',event=>{
  if(searchPinned || searchScrollSettling)return;
  if(searchCollapsed){
   // 滚回页面初始位置时，把滚动自动收起的筛选区还回来；手动收起的不强行展开。
-  if(searchAutoCollapsed && target===document && position<=0)setSearchCollapsed(false);
+  if(searchAutoCollapsed && position<=0 && previous>0)setSearchCollapsed(false);
   return;
  }
  const delta=position-previous;
@@ -3031,7 +3195,7 @@ function closeWordcloud(reload=true){
 }
 function restoreBar(){
  // 从词云恢复搜索栏：直接退出词云回到看板，而不是只把搜索栏叠在词云上。
- if(WC_OPEN)closeWordcloud(false);
+ if(WC_OPEN)closeWordcloud();
 }
 function wcUsage(){
  if(!embedded)return;
@@ -3356,18 +3520,11 @@ setInterval(()=>{if(ALL&&!$('q').value.trim())loadIdx().catch(()=>{})},120000); 
  // 选中该 app 指向的全部来源，避免只看其中一个（常见为空）导致统计落空。
  const apps=u.getAll('app').filter(Boolean);
  if(apps.length){
-  for(const app of apps){
-   const target=registry[app]||app;
-   sel.add(target);
-   for(const [other,source] of Object.entries(registry)) if(source===target)sel.add(source);
-  }
- }
- else if(agent){
-  const target=registry[agent]||agent;
-  sel.add(target);
-  for(const [other,source] of Object.entries(registry)) if(source===target)sel.add(source);
- }
- else for(const source of u.getAll('source'))sel.add(source);
+  for(const app of apps)sel.add(registry[app]||app);
+ }else if(agent){
+  sel.add(registry[agent]||agent);
+  if(agent==='codex-desktop')sel.add(registry.codex||'codex');
+ }else for(const source of u.getAll('source'))sel.add(source);
  syncSource();$('chips').innerHTML=chipHtml(META.sources);
  await loadIdx();
  for(const id of ['from','to','proj'])if(u.get(id))$(id).value=u.get(id);

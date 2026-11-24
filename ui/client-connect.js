@@ -1,6 +1,12 @@
 /* Loaded before app.js. Event handlers use the initialized desktop bridge. */
 const cockpitSessions = (() => {
-  let origin = 'home', agent = '', session = '', request = 0;
+  let origin = 'home', agent = '', session = '', request = 0, vocabulary = null;
+  const validDay = value => {
+    if (!value) return true;
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(value + 'T12:00:00');
+    return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}` === value;
+  };
   async function connect() {
     const seq = ++request;
     const frame = $('sessions-frame'), status = $('sessions-notice');
@@ -15,13 +21,41 @@ const cockpitSessions = (() => {
       url.searchParams.set('theme', document.documentElement.dataset.theme || 'light');
       if (agent) url.searchParams.set('agent', agent);
       if (session) url.searchParams.set('sid', session);
+      if (vocabulary) {
+        url.searchParams.set('view', 'wordcloud');
+        url.searchParams.set('wc_range', vocabulary.from || vocabulary.to ? 'custom' : 'all');
+        if (vocabulary.from) url.searchParams.set('from', vocabulary.from);
+        if (vocabulary.to) url.searchParams.set('to', vocabulary.to);
+        // One Agent can span several conversation sources; name them all so the
+        // word cloud covers the same scope the usage page was showing.
+        for (const app of vocabulary.apps || []) url.searchParams.append('app', app);
+      }
       frame.src = url.href; frame.hidden = false; status.hidden = true;
     } catch (error) { if (seq === request) status.textContent = String(error); }
   }
-  function open(scope = '', sid = '') {
+  function open(scope = '', sid = '', wordScope = null) {
     if (S.view !== 'sessions') origin = S.view;
-    agent = scope; session = sid; S.view = 'sessions'; render(); connect();
+    agent = scope; session = sid; vocabulary = wordScope; S.view = 'sessions'; render(); connect();
   }
+  window.addEventListener('cockpit-open-wordcloud', event => {
+    const scope = event.detail || {};
+    if (!validDay(scope.from) || !validDay(scope.to)) return;
+    const apps = Array.isArray(scope.apps) ? scope.apps.map(String).filter(Boolean)
+      : (scope.app ? [String(scope.app)] : []);
+    open(String(scope.app || apps[0] || ''), '', { from: scope.from || '', to: scope.to || '', apps });
+  });
+  window.addEventListener('message', event => {
+    const frame = $('sessions-frame'), data = event.data;
+    if (!frame?.src || event.source !== frame.contentWindow || event.origin !== new URL(frame.src).origin) return;
+    if (data?.type !== 'cockpit-wordcloud-usage' || !validDay(data.from) || !validDay(data.to)) return;
+    // An Agent can span several conversation sources (ChatGPT is codex-desktop
+    // plus codex). Carry the whole app list back so the scope does not widen
+    // to every Agent after one round trip.
+    const apps = Array.isArray(data.apps) ? data.apps.map(String).filter(Boolean)
+      : (data.app ? [String(data.app)] : []);
+    request++; S.view = 'usage'; render();
+    globalThis.UsageDashboard?.selectWindow({ from: data.from || '', to: data.to || '', app: apps.length === 1 ? apps[0] : '', apps });
+  });
   return {open, bind() {
     $('btn-agent-sessions').onclick = () => open(S.cur);
     $('sessions-retry').onclick = connect;

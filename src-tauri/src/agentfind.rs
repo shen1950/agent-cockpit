@@ -129,7 +129,8 @@ fn port_open(port: u16) -> bool {
 /// older AgentFind. Only an unrecognized endpoint needs the expensive meta probe.
 fn classify_identity(identity: &Value, expected: &str) -> Option<bool> {
     (identity["service"] == "AgentFind").then(|| {
-        identity["sessions_ui"] == 1 && identity["script"] == expected
+        identity["sessions_ui"] == 1
+            && (identity["script"] == expected || identity["sessions_contract"] == 2)
     })
 }
 
@@ -180,10 +181,7 @@ fn running(dir: &Path, default: u16) -> Option<u16> {
     probe_ports(dir, default).0
 }
 
-/// A service we must stop before spawning: either an older build with no
-/// `/api/agentfind` identity, or one whose script fingerprint is not ours. Both
-/// would make a fresh child exit immediately with "already running", and the
-/// latter would keep serving its own outdated page.
+/// Whether a recognized but incompatible service already owns the endpoint.
 fn legacy_running(dir: &Path, default: u16) -> bool {
     probe_ports(dir, default).1
 }
@@ -217,28 +215,6 @@ fn python_command(python: &Path) -> Command {
     command
 }
 
-fn stop_legacy(python: &Path, script: &Path, dir: &Path, default: u16) {
-    let mut child = match python_command(python)
-        .arg(script)
-        .arg("--stop")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return,
-    };
-    let deadline = Instant::now() + Duration::from_secs(25);
-    while legacy_running(dir, default) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    if child.try_wait().ok().flatten().is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
 fn service_log(dir: &Path) -> (Stdio, Stdio) {
     let _ = fs::create_dir_all(dir);
     match OpenOptions::new()
@@ -268,21 +244,14 @@ pub async fn agentfind_port() -> Result<u16, String> {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(8790);
-        if let Some(port) = running(&dir, default) {
-            return Ok(port);
+        match probe_ports(&dir, default) {
+            (Some(port), _) => return Ok(port),
+            (None, true) => return Err("运行中的 AgentFind 与会话看板不兼容。请在方便时更新并重启该服务，再重新连接。".into()),
+            _ => {}
         }
         let script = script_file()?;
         let python = crate::usage::bundled_python()
             .map_err(|e| format!("内置运行环境不可用：{e}"))?;
-        if legacy_running(&dir, default) {
-            stop_legacy(&python, &script, &dir, default);
-            if let Some(port) = running(&dir, default) {
-                return Ok(port);
-            }
-            if legacy_running(&dir, default) {
-                return Err("检测到旧版 AgentFind 仍在运行，请先关闭它再重新连接。".into());
-            }
-        }
         let (stdout, stderr) = service_log(&dir);
         let started = SystemTime::now();
         let mut cmd = python_command(&python);
@@ -387,11 +356,22 @@ mod tests {
         assert_eq!(classify_identity(&json!({"service":"AgentFind", "sessions_ui":1, "script":"new"}), "new"), Some(true));
         assert_eq!(classify_identity(&json!({"service":"AgentFind", "sessions_ui":1, "script":"old"}), "new"), Some(false));
         assert_eq!(classify_identity(&json!({"service":"AgentFind"}), "new"), Some(false));
+        assert_eq!(classify_identity(&json!({"service":"AgentFind", "sessions_ui":1, "sessions_contract":2, "script":"standalone"}), "embedded"), Some(true));
+        assert_eq!(classify_identity(&json!({"service":"AgentFind", "sessions_ui":1, "sessions_contract":1, "script":"standalone"}), "embedded"), Some(false));
         assert_eq!(classify_identity(&json!({"service":"Other"}), "new"), None);
     }
 
     #[test]
     fn stale_identity_is_recognized_without_the_slow_meta_endpoint() {
+        check_identity_probe(r#"{"service":"AgentFind","sessions_ui":1,"script":"old-build"}"#, false);
+    }
+
+    #[test]
+    fn compatible_standalone_is_reused_without_a_meta_probe() {
+        check_identity_probe(r#"{"service":"AgentFind","sessions_ui":1,"sessions_contract":2,"script":"standalone"}"#, true);
+    }
+
+    fn check_identity_probe(body: &'static str, compatible: bool) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -404,14 +384,13 @@ mod tests {
                 let n = stream.read(&mut bytes).unwrap_or(0);
                 if n == 0 { continue; }
                 assert!(String::from_utf8_lossy(&bytes[..n]).starts_with("GET /api/agentfind "));
-                let body = r#"{"service":"AgentFind","sessions_ui":1,"script":"old-build"}"#;
                 let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                 stream.write_all(reply.as_bytes()).unwrap();
             }
             // No /api/meta server exists: relying on it would lose the stale ID.
         });
         let dir = std::env::temp_dir().join(format!("agentfind-probe-{}-{port}", std::process::id()));
-        assert_eq!(probe_ports(&dir, port), (None, true));
+        assert_eq!(probe_ports(&dir, port), (compatible.then_some(port), !compatible));
         worker.join().unwrap();
     }
 

@@ -5,6 +5,9 @@
   const labels = { in_progress: '来源记录中', completed: '完成', failed: '失败', cancelled: '已取消', interrupted: '已中断', recorded: '状态未记录', unfinished: '结束未记录', unverified: '响应结束·未核验' };
   const number = n => known(n) ? n.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '未记录';
   const seconds = ms => known(ms) ? `${(ms / 1000).toFixed(2)} 秒` : '未记录';
+  function matchesApp(filter, app) {
+    return !filter || (Array.isArray(filter) ? !filter.length || filter.includes(app) : filter === app);
+  }
   function selectRows(snapshot, options = {}) {
     const mode = options.mode || 'machine';
     const data = mode === 'gateway' ? snapshot?.gateway || (snapshot?.scope !== 'machine' ? snapshot : null) : snapshot;
@@ -17,10 +20,12 @@
       const source = snapshot?.coverage?.find(row => row.id === options.sourceId);
       if (!source || source.channel !== 'gateway_ledger') return { active: [], recent: [], gatewayActive: [] };
       app = source.app_id;
+    } else if (Array.isArray(app) && app.length && mode !== 'gateway' && data.by_app) {
+      rows = [...new Set(app)].flatMap(id => data.by_app[id] || []);
     } else if (app && mode !== 'gateway' && Array.isArray(data.by_app?.[app])) rows = data.by_app[app];
     const now = known(snapshot?.generated_at) ? snapshot.generated_at : Date.now() / 1000;
     const window = options.window === 0 ? 0 : options.window || 900;
-    const match = row => row && (!app || row.app_id === app)
+    const match = row => row && matchesApp(app, row.app_id)
       && (!options.model || String(row.model || '').toLowerCase() === options.model.toLowerCase())
       && (!options.status || row.outcome === options.status)
       && (mode !== 'local' || row.channel !== 'gateway_ledger');
@@ -68,7 +73,7 @@
     const wrap = el('div', 'ud-table-scroll urm-table-scroll'), table = el('table', 'ud-table urm-coverage-table'), head = el('tr');
     for (const title of ['Agent / 来源', '读取情况', '全源记录', 'usage样本', '耗时 / 首内容样本', '覆盖说明']) head.append(el('th', '', title)); table.append(head);
     for (const source of state.data?.coverage || []) {
-      if (state.options.app && source.app_id !== state.options.app) continue;
+      if (!matchesApp(state.options.app, source.app_id)) continue;
       const row = el('tr'), name = el('td'); name.append(el('strong', '', source.app_name || source.app_id), el('small', '', source.source_name || source.instance_name || '本机数据目录'));
       const availability = source.readable ? '已读记录' : source.status === 'cached' ? '仅账单汇总' : '无逐次记录';
       row.append(name, el('td', '', availability), el('td', '', known(source.record_count) ? `${number(source.record_count)} 条` : source.readable ? `索引 ${number(source.retained_records)} 条` : '未提供'),

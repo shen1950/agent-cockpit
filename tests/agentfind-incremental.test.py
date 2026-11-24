@@ -72,6 +72,24 @@ class IncrementalRefresh(unittest.TestCase):
         self.assertEqual(self.calls, 0, "mtime+size 未变的文件不许重新解析")
         self.assertEqual(self.sessions(), 1)
 
+    def test_append_after_read_is_indexed_on_next_scan(self):
+        parse = agentfind.parse_transcript_file
+
+        def append_after_read(path, source, label):
+            result = parse(path, source, label)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"type": "user", "message": {
+                    "role": "user", "content": "tail after read"}}) + "\n")
+            return result
+
+        agentfind.parse_transcript_file = append_after_read
+        agentfind.refresh(self.con, self.sources)
+        agentfind.parse_transcript_file = parse
+        agentfind.refresh(self.con, self.sources)
+        bodies = [r[0] for r in self.con.execute("select body from msg_fts")]
+        self.assertIn("tail after read", bodies)
+        self.assertEqual(self.calls, 2)
+
     def test_changed_file_is_reparsed(self):
         agentfind.refresh(self.con, self.sources)
         self.calls = 0

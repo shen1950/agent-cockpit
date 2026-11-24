@@ -133,3 +133,48 @@ test('invalid incoming dates do not navigate', async () => {
   assert.equal(fixture.frame.src, '');
   assert.equal(fixture.state.view, 'usage');
 });
+
+test('ChatGPT account sessions include CLI history; explicit usage filters stay exact', () => {
+  const locate = page.slice(page.indexOf(" const agent=u.get('agent')"), page.indexOf(" syncSource();$('chips').innerHTML", page.indexOf(" const agent=u.get('agent')")));
+  function sources(query) {
+    const sel = new Set();
+    vm.runInNewContext(locate, {sel, u: new URLSearchParams(query), META: { registry_sources: {codex: 'codex', 'codex-desktop': 'codex-desktop'} }});
+    return [...sel];
+  }
+  assert.deepEqual(sources('agent=codex-desktop'), ['codex-desktop', 'codex']);
+  assert.deepEqual(sources('app=codex-desktop&agent=codex-desktop'), ['codex-desktop']);
+  assert.deepEqual(sources('app=codex-desktop&app=codex'), ['codex-desktop', 'codex']);
+});
+
+test('inner table and page scroll back to top restore only auto-collapsed filters', () => {
+  const listener = page.slice(page.indexOf("document.addEventListener('scroll',event=>"), page.indexOf('const esc=s=>'));
+  let onscroll;
+  const document = {addEventListener: (_, fn) => { onscroll = fn; }};
+  const table = {classList: {contains: name => name === 'twrap'}, scrollTop: 0};
+  const context = { document, window: {scrollY:0}, searchScrollPositions: new WeakMap(),
+    searchScrollDistance:0, searchScrollSettling:false, searchCollapsed:false, searchAutoCollapsed:false, searchPinned:false };
+  context.setSearchCollapsed = flag => { context.searchCollapsed=flag; if (!flag) context.searchAutoCollapsed=false; };
+  vm.runInNewContext(listener, context);
+  for (const target of [table, document]) {
+    const scroll = pos => { if (target === table) table.scrollTop = pos; else context.window.scrollY = pos; onscroll({target}); };
+    scroll(100); assert.equal(context.searchCollapsed, true);
+    scroll(0); assert.equal(context.searchCollapsed, false);
+    context.searchCollapsed = true; context.searchAutoCollapsed = false;
+    scroll(100); scroll(0); assert.equal(context.searchCollapsed, true);
+    context.searchCollapsed = false;
+  }
+});
+
+test('restoring the search bar from a direct wordcloud entry reapplies board filters', () => {
+  const code = page.slice(page.indexOf('function closeWordcloud('), page.indexOf('function wcUsage('));
+  const nodes = new Map(); let applied = 0;
+  const context = { WC_OPEN:true, WC_REQ:0, REQ:0, WC_BAR_HIDDEN:true, apply(){ applied++; }, $(id) {
+    if (!nodes.has(id)) nodes.set(id, {setAttribute() {}});
+    return nodes.get(id);
+  }};
+  vm.runInNewContext(code + ';restoreBar()', context);
+  assert.equal(applied, 1);
+  assert.equal(context.WC_OPEN, false);
+  assert.equal(nodes.get('out').hidden, false);
+  assert.equal(nodes.get('search-panel').hidden, false);
+});
