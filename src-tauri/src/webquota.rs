@@ -915,11 +915,12 @@ fn fetch_catpaw(host: &str, hdr: &str, referer: &str, slot: &str) -> Value {
     let mut errs: Vec<String> = Vec::new();
     // 三个页签都要取：早先只取了消耗/过期（还传错了字符串），漏了到账流水
     let http = CatpawHttp { base: &base, hdr: &hdr, referer: &referer };
-    let (grants, grant_notes) = catpaw_pages(&http, 2);
+    let today = chrono::Local::now().date_naive();
+    let (grants, grant_notes) = catpaw_pages(&http, 2, today);
     errs.extend(grant_notes.iter().map(|e| format!("到账流水: {e}")));
-    let (consumes, consume_notes) = catpaw_pages(&http, 1);
+    let (consumes, consume_notes) = catpaw_pages(&http, 1, today);
     errs.extend(consume_notes.iter().map(|e| format!("消耗流水: {e}")));
-    let (expireds, expire_notes) = catpaw_pages(&http, 3);
+    let (expireds, expire_notes) = catpaw_pages(&http, 3, today);
     errs.extend(expire_notes.iter().map(|e| format!("过期流水: {e}")));
     if grants.is_empty() && !errs.is_empty() {
         return json!({ "ok": false, "need_login": errs.iter().any(|e| e.contains("没登录")),
@@ -1132,8 +1133,8 @@ fn catpaw_window(
 fn catpaw_pages(
     fetcher: &dyn CatpawFetch,
     tab: u8,
+    today: chrono::NaiveDate,
 ) -> (Vec<Value>, Vec<String>) {
-    let today = chrono::Local::now().date_naive();
     let floor = today - chrono::Duration::days(400);
     let mut out: Vec<Value> = vec![];
     let mut notes: Vec<String> = vec![];
@@ -2246,9 +2247,6 @@ mod tests {
     /// ① 最近的窗口没有记录 → 不能整轮中止，要继续往更早走；
     /// ② 更早的窗口里有记录 → 必须读到，一笔都不许丢。
     struct FakeCatpaw {
-        /// 有记录的那段区间（含）的起止毫秒
-        hit_start_ms: i64,
-        hit_end_ms: i64,
         hits: Vec<Value>,
         calls: std::cell::RefCell<Vec<(i64, i64)>>,
     }
@@ -2256,36 +2254,39 @@ mod tests {
     impl CatpawFetch for FakeCatpaw {
         fn fetch(&self, _tab: u8, _page: i64, start_ms: i64, end_ms: i64) -> Result<(Vec<Value>, i64), String> {
             self.calls.borrow_mut().push((start_ms, end_ms));
-            if start_ms <= self.hit_start_ms && end_ms >= self.hit_end_ms {
-                Ok((self.hits.clone(), self.hits.len() as i64))
-            } else {
+            let hits: Vec<_> = self.hits.iter()
+                .filter(|row| (start_ms..=end_ms).contains(&row["ctime"].as_i64().unwrap()))
+                .cloned()
+                .collect();
+            if hits.is_empty() {
                 Err("流水接口返回 code 1001".to_string())
+            } else {
+                let total = hits.len() as i64;
+                Ok((hits, total))
             }
         }
     }
 
     #[test]
     fn catpaw_pages_reads_older_records_despite_empty_recent_windows() {
-        // 「注册奖励」那一笔落在 2026-07-28 前后
-        let hit_start = chrono::Local
-            .with_ymd_and_hms(2026, 7, 27, 0, 0, 0)
-            .single()
-            .unwrap()
-            .timestamp_millis();
-        let hit_end = chrono::Local
-            .with_ymd_and_hms(2026, 7, 29, 23, 59, 59)
+        // 从 11 月 24 日回查，7 月 28 日零点恰好分隔两个 30 天窗口。
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
+        let boundary = chrono::Local
+            .with_ymd_and_hms(2026, 7, 28, 0, 0, 0)
             .single()
             .unwrap()
             .timestamp_millis();
         let fake = FakeCatpaw {
-            hit_start_ms: hit_start,
-            hit_end_ms: hit_end,
-            hits: vec![json!({"logBizId": "biz-old", "realCredit": 1000, "logType": 33})],
+            hits: vec![
+                json!({"logBizId": "before", "ctime": boundary - 1}),
+                json!({"logBizId": "at", "ctime": boundary}),
+            ],
             calls: std::cell::RefCell::new(Vec::new()),
         };
-        let (rows, notes) = catpaw_pages(&fake, 2);
-        assert_eq!(rows.len(), 1, "更早那段有记录就必须读到：notes={notes:?}");
-        assert_eq!(rows[0]["logBizId"], "biz-old");
+        let (rows, notes) = catpaw_pages(&fake, 2, today);
+        let mut ids: Vec<_> = rows.iter().map(|row| row["logBizId"].as_str().unwrap()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["at", "before"], "边界两侧的记录都应恰好读到一次");
         assert!(notes.is_empty(), "不该报错：{notes:?}");
         assert!(
             fake.calls.borrow().len() >= 2,
@@ -2298,12 +2299,11 @@ mod tests {
     fn catpaw_pages_stops_when_a_range_is_entirely_empty() {
         // 全区间都没有记录 → 不许无限循环，也不许报错刷屏
         let fake = FakeCatpaw {
-            hit_start_ms: i64::MAX,
-            hit_end_ms: i64::MAX,
             hits: Vec::new(),
             calls: std::cell::RefCell::new(Vec::new()),
         };
-        let (rows, notes) = catpaw_pages(&fake, 2);
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
+        let (rows, notes) = catpaw_pages(&fake, 2, today);
         assert!(rows.is_empty());
         assert!(notes.is_empty(), "整段没记录不算错误：{notes:?}");
         assert!(fake.calls.borrow().len() <= 80, "窗口数要有上限，实际 {}", fake.calls.borrow().len());
