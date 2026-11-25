@@ -39,3 +39,12 @@ test('拉宽侧栏时菜单留在旧位置，窄侧栏、图标条及缩放下�
   assert.match(app, /anchor\.setAttribute\('aria-expanded', 'true'\);\s*positionSidePopup\(\)/);
   assert.match(app, /addEventListener\('resize', positionSidePopup\)/);
 });
+
+test('侧栏始终先显示账号名，余下的能力标签可换行', () => {
+  const nav = app.slice(app.indexOf('function renderNav('), app.indexOf('function bindNavSort('));
+  assert.match(nav, /class: .nav-badges.[\s\S]*?class: .badge swap[\s\S]*?(?:capabilityBadges\(a, .cap.\)|class: .cap \$\{)/);
+  assert.match(css, /\.applist \.nav-badges\s*\{[^}]*flex-wrap:\s*wrap\b/);
+  for (const [, selector, declarations] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (selector.includes('.nav-badges')) assert.doesNotMatch(declarations, /\border\s*:/);
+  }
+});

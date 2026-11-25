@@ -517,7 +517,7 @@ html.rail .layout.full { grid-template-columns: minmax(0, 1fr) }
   text-align: center; background: var(--bg-raised);
 }
 .applist .nav-badges {
-  display: flex; align-items: center; gap: 5px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
   margin-top: 3px; min-width: 0; overflow: hidden;
 }
 .applist .nav-badges > * { min-width: 0 }
