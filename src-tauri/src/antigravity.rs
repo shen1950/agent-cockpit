@@ -1075,7 +1075,7 @@ fn oauth_status(id: &str, cancel: bool) -> Value {
     json!({ "status": "cancelled", "detail": "这次登录已结束，可以重新登录。" })
 }
 
-fn open_browser(url: &str) -> Result<(), String> {
+pub(crate) fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         #[link(name = "shell32")]

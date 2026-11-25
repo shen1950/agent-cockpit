@@ -75,6 +75,7 @@ fn pack_identity(app_id: &str, files: &serde_json::Map<String, Value>) -> Option
 /// **认得出就一律以包体为准**（Qoder 系能解）：调用方给的账号名可能是"被改绑污染过的卡片身份"，
 /// 拿它记账就等于把 A 的登录态记到 B 名下，之后点「切换到此账号」写回去的还是原来那个号。
 pub fn capture(app_id: &str, name: &str, account: &str, user_id: &str) -> Result<Value, String> {
+    if crate::qoder_account::supports(app_id) { crate::qoder_account::validate_pack(app_id,name,user_id)?; }
     if app_id == crate::zcode::APP { return crate::zcode::capture(name, ""); }
     let mut pack = read_pack(app_id)?;
     let files = pack["files"]
@@ -235,6 +236,9 @@ pub fn recover_from_backups(app_id: &str, name: &str) -> Result<Value, String> {
             ))
         }
     };
+    if crate::qoder_account::supports(app_id) {
+        crate::qoder_account::validate_pack(app_id,name,&user_id)?;
+    }
     let mut files = serde_json::Map::new();
     for f in auth_pack_files(app_id) {
         let b = fs::read(path.join(slot_name(f))).map_err(|e| format!("读 {f} 失败：{e}"))?;
@@ -270,7 +274,7 @@ pub fn recover_from_backups(app_id: &str, name: &str) -> Result<Value, String> {
     if let Some(mut m) = registry::find_instance(app_id, name) {
         let changed = m["quota_user_id"].as_str().unwrap_or("").trim() != user_id
             || m["quota_account"].as_str().unwrap_or("") != account;
-        if changed {
+        if changed && !crate::qoder_account::supports(app_id) {
             m["quota_user_id"] = json!(user_id);
             m["quota_account"] = json!(account);
             registry::save_instance(app_id, &m);
@@ -304,6 +308,7 @@ pub fn restore(app_id: &str, name: &str) -> Result<Value, String> {
          登进来驾驶舱会自动收下这份登录态，之后就能一键切回来了"
     ))?;
     let pack: Value = serde_json::from_str(&raw).map_err(|e| format!("存的登录包读坏了：{e}"))?;
+    if crate::qoder_account::supports(app_id) { crate::qoder_account::validate_pack(app_id,name,pack["user_id"].as_str().unwrap_or(""))?; }
     let app = registry::app_def(app_id).ok_or("未知 Agent")?;
     let snap = crate::procs::snapshot_fresh();
     let live = crate::procs::program_pids(&registry::exe_name(&app).to_lowercase(), &snap);

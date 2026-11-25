@@ -361,7 +361,10 @@ pub fn spawn_refresh_all(app: &tauri::AppHandle) -> bool {
             // 直接复用卡片上那颗「↻ 刷新额度」的同一条路（官网逐包 → 退本机汇总），
             // 免得两条路各写一遍、说法还不一样。这里**不拿** CMD_LOCK：
             // 整轮是分钟级的，拿着它界面上的其它动作全得排队。
-            let r = run_action("quota_refresh", aid, nm, &json!({}), &st);
+            let r = if crate::qoder_account::supports(aid) {
+                reg::find_instance(aid,nm).map(|card|crate::qoder_account::refresh(aid,&card,false))
+                    .unwrap_or_else(||err("账号卡已删除"))
+            } else { run_action("quota_refresh", aid, nm, &json!({}), &st) };
             let good = r["ok"].as_bool() == Some(true);
             if good {
                 ok += 1;
@@ -402,7 +405,7 @@ pub async fn action(
     handle: tauri::AppHandle,
     payload: Value,
 ) -> Result<Value, String> {
-    if crate::antigravity::onboarding_action(&payload) {
+    if crate::qoder_account::supports(payload["app"].as_str().unwrap_or("")) || crate::antigravity::onboarding_action(&payload) {
         return tauri::async_runtime::spawn_blocking(move || service_action(&handle, &payload))
             .await
             .map_err(|_| "账号任务异常结束".to_string())?;
@@ -427,6 +430,21 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
     }
     let app_id = payload["app"].as_str().unwrap_or("").to_string();
     let name = payload["name"].as_str().unwrap_or("").to_string();
+    if crate::qoder_account::supports(&app_id) {
+        if let Some(result) = crate::qoder_account::action(&act,&app_id,&name,payload) { return Ok(result); }
+        if act=="web_session" {
+            return Ok(match reg::find_instance(&app_id,&name) {
+                Some(card)=>crate::webquota::qoder_session(&app_id,&card),
+                None=>json!({"closed":true}),
+            });
+        }
+        if matches!(act.as_str(),"quota_refresh"|"pull_local"|"web_fetch") {
+            return Ok(match reg::find_instance(&app_id,&name) {
+                Some(card) => crate::qoder_account::refresh(&app_id,&card,act=="web_fetch"),
+                None => err("请先创建账号卡，再读取这张卡的额度"),
+            });
+        }
+    }
     // 网络型动作：等响应的那几秒**不持全局锁**。以前整个 action 都持锁跑，
     // 站点不通时一次 key_test 能把加载、建卡、保存全部挡在门外——
     // 她测完 B.ai（连接超时）想录云知声，站点就是存不进去（2026-10-17 实测）。
@@ -565,6 +583,9 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
         }
 
         "new_instance" => {
+            if crate::qoder_account::supports(app_id) {
+                if let Err(e)=crate::qoder_account::validate_draft(app_id,payload) {return err(e);}
+            }
             if reg::registered_app_id(app_id).is_some() {
                 return err("Claude 桌面版的登录由官方客户端管理，请使用“打开客户端”");
             }
@@ -712,6 +733,9 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             // 单窗口换号的产品这台机器上只有一份档案：新卡认领它时，原来那张必须让位，
             // 否则两张卡抢同一个目录，"当前账号是谁"又含混了。
             // 让位只是打个标记（那张卡的历史额度还留着能看），不碰任何档案文件。
+            if crate::qoder_account::supports(app_id) {
+                if let Err(e)=crate::qoder_account::attach_draft(app_id,payload,&mut meta) {return err(e);}
+            }
             if let Some(old) = payload["take_over"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 if old != nm {
                     if let Some(mut o) = reg::find_instance(app_id, old) {
@@ -724,10 +748,16 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             // 写盘失败必须当场说清楚：以前这里被 let _ = 吞掉，前端照到"已新建"，
             // 磁盘上却没有文件，下一步换号才报"实例不存在"（DSH 2026-10-17 实测）
             if let Err(e) = reg::save_instance_checked(app_id, &meta) {
+                if crate::qoder_account::supports(app_id) {
+                    let _=crate::qoder_account::discard_secret(app_id,meta["qoder_card_id"].as_str().unwrap_or(""));
+                }
                 return err(format!(
                     "建卡失败：{}。账号名字里可能有这个系统不允许的字符，换个名字再试",
                     e
                 ));
+            }
+            if crate::qoder_account::supports(app_id) {
+                crate::qoder_account::forget(payload["qoder_request"].as_str().unwrap_or(""));
             }
             let extra = if plain_card {
                 "这个程序不支持独立数据目录，卡只作登记用；打开它会连本机这份档案".to_string()
@@ -961,6 +991,10 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
                 None => return err("实例不存在"),
             };
             let data_dir = Path::new(meta["data_dir"].as_str().unwrap_or(""));
+            let device_key = meta["qoder_card_id"].as_str().unwrap_or("");
+            if crate::qoder_account::supports(app_id) && !device_key.is_empty() && !secrets::available() {
+                return err("请先解锁保管箱，以便随卡清除这张卡的设备授权。");
+            }
             // 只删驾驶舱自己落盘范围内的目录：账号目录在 instances/ 下，归位或迁移之后
             // 留底会落在数据根的 backups/ 下，那种卡也得能删掉，不然成了删不掉的僵尸记录。
             // 数据根之外一律拒绝，防手改 config 后越界删盘。
@@ -1032,6 +1066,10 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             if let Some(f) = meta["_file"].as_str() {
                 let _ = std::fs::remove_file(f);
             }
+            if crate::qoder_account::supports(app_id) && !device_key.is_empty() {
+                if reg::find_instance(app_id,name).is_some(){return err("账号记录删除失败，已保留授权");}
+                if let Err(e)=crate::qoder_account::discard_secret(app_id,device_key){return err(e);}
+            }
             // 兜底：万一上面判断被绕过（例如账号目录刚被别处改名），删完发现默认入口
             // 成了断链，就地摘掉这个链接。留着它，程序连"新建一份档案"的机会都没有。
             let healed = swap::repair_dangling(app_id);
@@ -1101,6 +1139,9 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
         // 本机这份档案换登成另一个号了：把这张卡改绑到当前登录的号，而不是再建一张重复卡。
         // 账号名与 userId 一律以后端现读的为准，界面只负责说"我要改绑"。
         "rebind_instance" => {
+            if crate::qoder_account::supports(app_id) {
+                return err("请在这张卡的账号设置中使用浏览器授权确认身份");
+            }
             let _meta = match meta {
                 Some(m) => m,
                 None => return err("实例不存在"),
@@ -1118,13 +1159,10 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             let mut note = String::new();
             if !want.is_empty() && want != name {
                 let (o, m) = space::rename_instance(app_id, name, &want);
-                note = if o {
-                    format!("卡片同时改名成「{}」。", want)
-                } else {
-                    format!("（没改名：{}）", m)
-                };
+                if !o { return err(format!("改名失败：{m}")); }
+                note = format!("卡片同时改名成「{}」。", want);
             }
-            let cur = reg::find_instance(app_id, &want).or_else(|| reg::find_instance(app_id, name));
+            let cur = reg::find_instance(app_id, if want.is_empty() { name } else { &want });
             let mut m = match cur {
                 Some(x) => x.clone(),
                 None => return err("改绑中途找不到这张卡了，请刷新后重试"),
@@ -3346,6 +3384,15 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
 
         "web_login" => {
             let aid = payload["app"].as_str().unwrap_or("").to_string();
+            if crate::qoder_account::supports(&aid) {
+                let nm = payload["name"].as_str().unwrap_or("");
+                let Some(card) = reg::find_instance(&aid,nm) else { return Some(err("找不到这张卡")); };
+                if card["quota_user_id"].as_str().unwrap_or("").is_empty() {return Some(err("请先在默认浏览器授权此卡"));}
+                if let Err(e)=crate::qoder_account::validate_pack(&aid,nm,card["quota_user_id"].as_str().unwrap_or("")) {
+                    return Some(err(e));
+                }
+                return Some(match crate::webquota::open_login(&aid,&card) {Ok(m)=>ok(m),Err(e)=>err(e)});
+            }
             // 每个号一份会话：开的是「这张卡自己的」窗口，不是全产品共用那一个
             match crate::webquota::open_login(&aid, &slot_meta_for(&aid, payload)) {
                 Ok(m) => ok(m),

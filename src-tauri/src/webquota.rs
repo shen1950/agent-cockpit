@@ -211,8 +211,12 @@ fn slot_of(meta: &Value) -> String {
     }
 }
 
-/// 登录态存放处：数据根下的独立 WebView2 档案目录，和驾驶舱主窗口分开。
-/// 一个账号一格，删掉某一格就等于只在这个号上退出登录。
+/// 是否已有可复用的官网会话目录。检查时不会创建目录。
+pub fn has_profile(app_id: &str, meta: &Value) -> bool {
+    store_of(app_id).ok().is_some_and(|store| crate::registry::base_dir()
+        .join("webprofile").join(store).join(slot_of(meta)).is_dir())
+}
+
 fn web_profile(store: &str, slot: &str) -> PathBuf {
     let p = crate::registry::base_dir()
         .join("webprofile")
@@ -457,6 +461,24 @@ pub fn has_session(app_id: &str, meta: &Value) -> bool {
     }
 }
 
+/// 逐包登录窗口的轮询只使用已打开的窗口。服务端确认身份后才通知前端取数。
+pub fn qoder_session(app_id:&str,meta:&Value)->Value {
+    let Ok(store)=store_of(app_id) else {return json!({"closed":true})};
+    let slot=slot_of(meta);
+    let label=label_for(store,&slot);
+    if app_handle().ok().and_then(|a|a.get_webview_window(&label)).is_none(){
+        return json!({"closed":true});
+    }
+    let Ok((host,cookie))=cookie_of(store,&slot,false) else {return json!({"signed_in":false})};
+    let Some(site)=site_for(store) else {return json!({"signed_in":false})};
+    let hdr=format!("{}={}",site.session_cookie,cookie);
+    // The usage endpoint carries the same immutable ID checked again at write time.
+    let detail=get_json(&format!("https://{host}/api/v2/me/usages/big_model_credits"),&hdr,&site.usage_page(&host));
+    let expected=meta["quota_user_id"].as_str().unwrap_or("");
+    let found=detail.ok().and_then(|v|v["user_id"].as_str().map(str::to_owned)).unwrap_or_default();
+    json!({"signed_in":!expected.is_empty() && found==expected,"wrong_account":!found.is_empty() && found!=expected})
+}
+
 /// 妙手用：读这个号窗口里**整罐** cookie（不猜单枚名字），拼成 Cookie 头。
 /// 生产站点 withCredentials 发请求，会话落在哪枚 cookie 上由站点自己定，
 /// 预先猜名字（早先猜的 `token`）会把已经登录的会话判成未登录。
@@ -633,16 +655,18 @@ unsafe fn start_cookie_read(
     Err("只有 Windows 上的 WebView2 能读登录窗口".to_string())
 }
 
-fn get_json(url: &str, cookie: &str, referer: &str) -> Result<Value, String> {
-    let resp = ureq::get(url)
+fn get_response(url: &str, cookie: &str, referer: &str) -> Result<ureq::Response, ureq::Error> {
+    ureq::get(url)
         .set("Cookie", cookie)
         .set("Accept", "application/json, text/plain, */*")
         .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .set("Referer", referer)
         .set("X-Requested-With", "XMLHttpRequest")
         .timeout(Duration::from_secs(20))
-        .call();
-    match resp {
+        .call()
+}
+fn get_json(url: &str, cookie: &str, referer: &str) -> Result<Value, String> {
+    match get_response(url, cookie, referer) {
         Ok(r) => r
             .into_json::<Value>()
             .map_err(|e| format!("{url} 返回的不是 JSON：{e}")),
@@ -791,7 +815,7 @@ fn fetch_inner(app_id: &str, meta: &Value) -> Value {
         _ => match session_cookie(store, &slot) {
             Ok((h, c)) => (h, format!("{}={}", site.session_cookie, c)),
             Err(e) => {
-                return json!({ "ok": false, "need_login": true, "slot": slot, "msg": e });
+                return json!({ "ok": false, "need_login": e.contains("还没登录"), "slot": slot, "msg": e });
             }
         },
     };
@@ -805,14 +829,21 @@ fn fetch_inner(app_id: &str, meta: &Value) -> Value {
 
 /// Qoder：三节 quota_detail + histories 补过期笔。
 fn fetch_qoder(host: &str, hdr: &str, referer: &str, slot: &str) -> Value {
-    let mut usage = match get_json(
-        &format!("https://{}/api/v2/me/usages/big_model_credits", host),
-        hdr,
-        referer,
-    ) {
-        Ok(v) => v,
-        Err(e) => return json!({ "ok": false, "msg": e }),
+    let endpoint = format!("https://{host}/api/v2/me/usages/big_model_credits");
+    let mut usage = match get_response(&endpoint, hdr, referer) {
+        Ok(r) => match r.into_json::<Value>() {
+            Ok(data) => data,
+            Err(_) => return json!({"ok":false,"msg":"官网额度响应格式无效"}),
+        },
+        Err(ureq::Error::Status(401,_)) => return json!({"ok":false,"need_login":true,"msg":"这张卡的官网会话已过期"}),
+        Err(ureq::Error::Status(code,_)) => return json!({"ok":false,"msg":format!("官网额度 HTTP {code}")}),
+        Err(_) => return json!({"ok":false,"msg":"无法连接 Qoder 官网，请重试"}),
     };
+    if usage["user_id"].as_str().unwrap_or("").trim().is_empty() ||
+        num_of(&usage["total_quota"]["quota_summary"]["remaining_value"]).is_none() ||
+        num_of(&usage["total_quota"]["quota_summary"]["limit_value"]).is_none() {
+        return json!({"ok":false,"msg":"官网未返回完整身份和额度，已保留原记录"});
+    }
     // 身份与套餐读不到不影响额度，单独降级成空
     let me = get_json(&format!("https://{}/api/v1/me", host), hdr, referer)
         .unwrap_or_else(|_| json!({}));

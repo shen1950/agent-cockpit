@@ -6946,13 +6946,21 @@ function renderDetail() {
       usageRow,
       ...sub('额度更新'),
       ...(a.local_quota || a.web_quota ? [row(a.web_quota ? '官网账号' : '本机客户端',
-        a.web_quota
+        isQoderAccount(app) ? '默认浏览器授权用于查汇总。积分包和到期日可用这张卡的官网窗口单独补读。' : a.web_quota
           ? '每个号一份独立会话（数据根 webprofile/<产品>/<账号>/），读出来的就是这个号的真数，跟本机客户端登的是谁无关；登一次即可。'
           : '直接解本机客户端自己存的积分（不联网、不改产品文件）；首次读绑定 userId 并校验，号不符就拒绝写入。',
         el('div', { class: 'ctlrow' },
           el('span', { class: 'kv' }, meta.quota_account ? `已绑定 ${meta.quota_account}` : '未绑定'),
           btn('↻ 刷新额度', 'sm', () => refreshQuota(app, name)),
-          ...(a.web_quota ? [btn('登录官网', 'sm', () => webLogin(app, name),
+          ...(isQoderAccount(app) ? [
+            btn('默认浏览器授权', 'sm', () => qoderLogin(app,name)),
+            btn('取消待处理授权', 'sm', () => cancelQoderLogin(app,name)),
+            ...(meta.quota_user_id && S.data.instances.some(c => c.app===app && c.name!==name && c.quota?.user_id===meta.quota_user_id)
+              ? [btn('修复重复绑定','sm',async () => {
+                  if (await askConfirm('请选择这张卡实际所属的账号。确认新身份后会清除这张卡原有的额度缓存，保留档案目录。')) await qoderLogin(app,name,null,true);
+                })] : []),
+            ...(meta.quota_user_id ? [btn('补读官网逐包明细','sm',()=>webLogin(app,name))] : [])
+          ] : a.web_quota ? [btn('登录官网', 'sm', () => webLogin(app, name),
             '只开这个号自己的官网窗口；登一次，之后刷新额度就带着这份会话去读')] : [])))] : []),
       row('截图识别', '官网才显示数的产品：截图识别成逐笔积分，核对后保存。浮窗开着时 Ctrl+V 直接贴，或用右边的「选图片…」',
         pasteHint('quota')),
@@ -7876,7 +7884,9 @@ const METHODS_SOON = [
   { t: 'OAuth 授权', d: '走浏览器授权回调自动取凭据' },
   { t: 'Token / JSON', d: '直接粘贴 token 或凭据 JSON 落盘' },
 ];
+const isQoderAccount = (app) => app === 'qoder-cn' || app === 'qoder';
 function methodsFor(app) {
+  if (isQoderAccount(app.id)) return ['official','apikey'];
   return app.kind === 'cli' ? ['official', 'apikey', 'import'] : ['official', 'import', 'apikey'];
 }
 // 上游预设：只预填我确信的地址，其它留空让你自己贴（填错了比不填更烦）
@@ -7934,7 +7944,7 @@ function openWizard() {
   if (!app.installed) { toast('未找到该程序的可执行文件，无法新建账号', false); return; }
   const existing = S.data.instances.filter((i) => i.app === app.id).length;
   S.wizard = {
-    step: 0, app,
+    step: 0, app, qoderDraft: isQoderAccount(app.id) ? crypto.randomUUID() : null,
     m: methodsFor(app)[0],
     name: `账号${existing + 1}`,
     workdir: S.data.instances.find((i) => i.app === app.id)?.workdir || '',
@@ -7953,7 +7963,7 @@ function openWizard() {
   $('wizard').hidden = false;
   $('wz-title').textContent = `添加 ${app.name} 账号`;
   renderWizard();
-  loadSeedSources();
+  if (!S.wizard.qoderDraft) loadSeedSources();
 }
 // 「本机有哪些档案可带过来」要现算体积（可能上 GB）+ 探是谁在用，只在打开向导时点一次
 async function loadSeedSources() {
@@ -8073,6 +8083,19 @@ function renderWizard() {
         ? (w.login && w.login.ok && w.login.account ? '继续' : '读取登录状态')
         : '继续'));
 
+  if (isQoderAccount(w.app.id) && w.m !== 'apikey') {
+    if (sid === 'login') {
+      next.textContent = '继续';
+      body.append(el('p', {}, w.login?.account ? `已授权「${w.login.account}」` : '请在默认浏览器中选择这张卡的 Qoder 账号。'),
+        btn('打开默认浏览器授权', 'primary', () => qoderLogin(w.app.id, '', w)),
+        btn('稍后授权', 'sm', () => { cancelQoderLogin(w.app.id, '', w); w.login = null; w.step++; renderWizard(); }));
+      return;
+    }
+    if (sid === 'quota') {
+      body.append(el('p', {}, w.login ? '创建卡片后会自动读取这个账号的汇总额度。' : '可在建卡后授权并读取额度。'));
+      return;
+    }
+  }
   /* ---- ① 登录方式 ---- */
   if (sid === 'method') {
     const tabs = el('div', { class: 'mtabs' });
@@ -8081,13 +8104,13 @@ function renderWizard() {
       b.addEventListener('click', () => { w.m = key; renderWizard(); });
       tabs.appendChild(b);
     }
-    for (const s of METHODS_SOON) {
+    for (const s of METHODS_SOON.filter(s => !isQoderAccount(w.app.id) || !s.t.includes('OAuth'))) {
       tabs.appendChild(el('button', {
         type: 'button', class: 'mtab soon', disabled: '',
         title: `${s.d}（还没接通）`,
       }, s.t));
     }
-    body.append(tabs, el('div', { class: 'mdesc' }, METHODS[w.m].d));
+    body.append(tabs, el('div', { class: 'mdesc' }, w.qoderDraft && w.m === 'official' ? '在系统默认浏览器中授权当前卡片的账号。' : METHODS[w.m].d));
   }
 
   /* ---- ③ 基本信息（上一步已经认出登的是谁，这里默认填好） ---- */
@@ -8117,7 +8140,10 @@ function renderWizard() {
 
   /* ---- ④ 数据来源 + 怎么管 ---- */
   if (sid === 'data') {
-    if (w.m === 'apikey') {
+    if (isQoderAccount(w.app.id) && w.m !== 'apikey') {
+      w.origin = 'fresh'; w.claimer = ''; w.plan = 'new';
+      body.append(el('p', {}, '为这个账号创建独立卡片。浏览器授权只用于查询额度，客户端档案可在卡片上单独管理。'));
+    } else if (w.m === 'apikey') {
       body.append(
         el('p', {}, 'API Key 账号＝一个上游 + 一把 key：登录态不在本地，没有对话可继承，从空档开始。'));
     } else {
@@ -8490,6 +8516,13 @@ async function wzCreate() {
       quota_source: L.source, quota_live_error: L.live_error || '',
     });
   }
+  if (w.qoderDraft) {
+    for (const key of ['credits','credits_left','credits_total','quota_user_id','quota_account','quota_plan','quota_source','quota_groups','quota_plan_name','take_over']) delete payload[key];
+    if (w.m !== 'apikey' && w.qoderRequest) {
+      payload.qoder_request = w.qoderRequest;
+      payload.qoder_draft = w.qoderDraft;
+    }
+  }
   let r = await run('new_instance', payload);
   if (r.need_confirm === 'adopt') {
     const go = await askConfirm(
@@ -8509,6 +8542,12 @@ async function wzCreate() {
     return;
   }
   stopWzPoll();
+  if (w.qoderDraft && w.m !== 'apikey') {
+    const authorized = !!w.qoderRequest;
+    closeWizard();
+    if (authorized) await refreshQuota(w.app.id, nm);
+    return;
+  }
   // 建卡之后的"打开"按模式分流，且每一步都看返回值：以前不管启动成不成都弹
   // "已建好"，客户端明明没起来也照样报喜（Marvis 打开无反应就是这么来的）。
   let opened = true;
@@ -8554,6 +8593,8 @@ async function wizardNext() {
         },
       });
       if (!r.ok) return;
+    } else if (isQoderAccount(w.app.id) && !w.login?.ok) {
+      await qoderLogin(w.app.id, '', w); return;
     } else if (!(w.login && w.login.ok && w.login.account)) {
       const L = await wzReadLogin(false);
       if (!(L && L.ok && L.account)) {
@@ -8576,6 +8617,8 @@ async function wizardNext() {
   renderWizard();
 }
 function closeWizard() {
+  const w = S.wizard;
+  if (w?.qoderDraft) cancelQoderLogin(w.app.id, '', w);
   stopWzPoll();
   $('wizard').hidden = true;
   S.wizard = null;
@@ -9767,6 +9810,13 @@ async function refreshQuota(app, name) {
   toast(`正在读「${name}」的额度…`, true);
   const r = await invoke('action', { payload: { action: 'quota_refresh', app, name } })
     .catch((e) => ({ ok: false, msg: `读取失败：${e}` }));
+  if (isQoderAccount(app)) {
+    if (r.need_login) {
+      const go = await askConfirm(`请在默认浏览器中授权「${name}」所属的 Qoder 账号。`, {okText:'打开默认浏览器'});
+      if (go) await qoderLogin(app,name);
+    } else readDone(app,name,r);
+    return r;
+  }
   if (r.mismatch || r.already_bound) return rebindAndRetry(app, name, r, 'quota_refresh');
   if (r.wrong_account) {
     const go = await askConfirm(r.msg, { title: '这个号的官网会话登错了人', okText: '打开它的登录窗口' });
@@ -9787,6 +9837,51 @@ async function refreshQuota(app, name) {
    本机接口只给两个汇总数，每个资源包各自的到期日只有官网用量页有。
    登录走驾驶舱自己的 WebView2 窗口（会话按账号存在数据根 webprofile/<产品>/<这个号>/），
    取数由 Rust 侧带着那份会话直接调接口。 */
+const qoderLogins = new Map();
+const qoderLoginKey = (app,name,w) => JSON.stringify([app,name,w?.qoderDraft || '']);
+const qoderAction = (action,fields) => invoke('action',{payload:{action,...fields}});
+function cancelQoderLogin(app,name,w=null) {
+  const key = qoderLoginKey(app,name,w);
+  const request = qoderLogins.get(key)?.id || w?.qoderRequest;
+  qoderLogins.delete(key);
+  if (w) { w.qoderRequest = null; w.login = null; }
+  if (request) return qoderAction('qoder_auth_cancel',{app,request}).catch(() => {});
+}
+async function qoderLogin(app,name,w=null,repair=false) {
+  const key = qoderLoginKey(app,name,w);
+  await cancelQoderLogin(app,name,w);
+  const op = {};
+  qoderLogins.set(key,op);
+  const active = () => qoderLogins.get(key)===op && (!w || S.wizard===w);
+  try {
+    const started = await qoderAction('qoder_auth_start',{app,name,draft:w?.qoderDraft || '',repair});
+    if (!started.ok) throw Error(started.msg);
+    op.id = started.request;
+    if (active()) toast(started.msg,true);
+    while (active()) {
+      await new Promise(resolve=>setTimeout(resolve,2500));
+      if (!active()) return;
+      const result = await qoderAction('qoder_auth_poll',{app,request:op.id});
+      if (!active()) return;
+      if (!result.ok) throw Error(result.msg);
+      if (result.pending) continue;
+      if (w) {
+        w.qoderRequest=op.id; w.login=result;
+        if (!w.nameTouched) w.name=safeCardName(result.account) || w.name;
+        renderWizard();
+      } else {
+        const done=await qoderAction('qoder_auth_finish',{app,name,request:op.id});
+        if (!done.ok) throw Error(done.msg);
+        if (active()) { await load(); await refreshQuota(app,name); }
+      }
+      return;
+    }
+  } catch(e) { if (active()) toast(String(e.message || e),false); }
+  finally {
+    if (qoderLogins.get(key)===op) qoderLogins.delete(key);
+    if (op.id && (!w || w.qoderRequest!==op.id)) await qoderAction('qoder_auth_cancel',{app,request:op.id}).catch(()=>{});
+  }
+}
 async function webLogin(app, name, uid) {
   const r = await invoke('action', { payload: { action: 'web_login', app, name: name || '', user_id: uid || '' } })
     .catch((e) => ({ ok: false, msg: String(e) }));
@@ -9796,26 +9891,36 @@ async function webLogin(app, name, uid) {
 /* 官网窗口里一登录成功就自动补一次取数。她的预期是"我登进去了，积分、用量、到期时间
    就该都在"，不该还要再点第二个按钮——早先 wzWebLogin 只设了个 webWaiting 标记，没人读它。
    轮询走 web_session：只翻那个窗口自己的 cookie 罐、不发请求，认到会话才真去取数。 */
-let webPoll = null;
+const webPolls = new Map();
 async function afterWebLogin(app, name, uid) {
-  if (webPoll) return;
-  if (!name && !S.wizard) return;
-  webPoll = true;
+  const wizard = name ? null : S.wizard;
+  if (!name && !wizard) return;
+  const key = name ? JSON.stringify([app,name]) : wizard;
+  const request = {};
+  webPolls.set(key,request);
   const t0 = Date.now();
   try {
     while (Date.now() - t0 < 6 * 60 * 1000) {
       await new Promise((r) => setTimeout(r, 4000));
       const s = await invoke('action', { payload: { action: 'web_session', app, name: name || '', user_id: uid || '' } })
         .catch(() => null);
+      if (webPolls.get(key)!==request || (wizard && S.wizard!==wizard)) return;
+      if (s?.closed) return;
+      if (s?.wrong_account && !request.warned) {
+        request.warned=true; toast(`这个窗口登的是另一个号，请切换到「${name}」。`,false);
+      }
       if (!s || !s.signed_in) continue;
       toast('官网登录上了，正在自动读逐包额度…', true);
-      if (name) await refreshQuota(app, name);
+      if (isQoderAccount(app) && name) {
+        const r = await invoke('action',{payload:{action:'web_fetch',app,name}});
+        readDone(app,name,r);
+      } else if (name) await refreshQuota(app, name);
       else await wzLoadQuota(true);
       return;
     }
     toast('官网窗口里一直没检测到登录会话：登好了再点一次卡片上的「刷新额度」。', false);
   } finally {
-    webPoll = null;
+    if (webPolls.get(key)===request) webPolls.delete(key);
   }
 }
 async function copyText(t) {

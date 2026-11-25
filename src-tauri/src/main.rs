@@ -65,6 +65,7 @@ mod usage;
 mod usage_dashboard;
 mod wbproxy;
 mod webquota;
+mod qoder_account;
 mod zcode;
 mod zcproxy;
 
@@ -558,6 +559,10 @@ fn autofetch_once() {
             for meta in registry::load_instances(&app_def.id) {
                 // 只有"累计已用"的产品不进后台自动刷：它是全机共享的，自动写会把
                 // 同一个累计数灌进每个账号档案，多账号用户会被误导。要点就点。
+                if qoder_account::supports(&app_def.id) {
+                    let _ = qoder_account::refresh(&app_def.id, &meta, false);
+                    continue;
+                }
                 let data_dir = meta["data_dir"].as_str().unwrap_or("");
                 let bound = auto_quota_bound(&app_def.id, &meta);
                 // 没绑定过的档案不自动写：否则本机当前登录的那个号会被灌进所有空档案，
