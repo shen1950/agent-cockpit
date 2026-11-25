@@ -1,0 +1,54 @@
+.account-status:has(#cur-hint[hidden]) { display: none }
+
+.account-status > button {
+  anchor-name: --account-status-button;
+}
+.account-status > button::after {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin: 0 2px 3px 7px;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: rotate(45deg);
+}
+.account-status:has(:popover-open) > button {
+  background: var(--bg-sunken);
+  color: var(--text);
+}
+/* Installation and profile repair warnings stay visible while collapsed. */
+.toolbar:has(#btn-new:disabled) .account-status > button,
+.account-status:has(.danger) > button { color: var(--danger) }
+
+#account-status-panel {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(360px, calc(100vw - 24px));
+  height: fit-content;
+  max-height: min(55vh, 420px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: var(--sp-4);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-raised);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  line-height: 1.6;
+}
+@supports (position-area: bottom span-right) {
+  #account-status-panel {
+    position-anchor: --account-status-button;
+    position-area: bottom span-right;
+    position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
+    inset: auto;
+    margin: 6px 0;
+    justify-self: start;
+  }
+}
+#cur-hint > * + * { margin-top: var(--sp-3) }
+#cur-hint .orphan { display: block }
+#cur-hint .cpt-actions > .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere }

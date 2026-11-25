@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Agent 驾驶舱</title>
 <link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="account-status.css">
 <link rel="stylesheet" href="home-agent-sort.css">
 <link rel="stylesheet" href="usage-dashboard.css">
 <link rel="stylesheet" href="settings-ui.css">
@@ -137,6 +138,12 @@
         <h1 id="cur-title">—</h1>
         <span class="count" id="cur-count"></span>
         <span class="pill" id="cur-cap"></span>
+        <div class="account-status">
+          <button type="button" class="btn plain sm" popovertarget="account-status-panel">本机状态</button>
+          <section id="account-status-panel" popover aria-label="本机状态">
+            <div id="cur-hint" hidden></div>
+          </section>
+        </div>
         <span class="sp"></span>
         <button class="btn" id="btn-agent-sessions">查看会话</button>
         <button class="btn primary" id="btn-new">＋ 添加账号</button>
@@ -146,7 +153,6 @@
       </div>
       <div class="pagebody">
       <section class="panel" id="claude-runtime" aria-label="Claude 运行环境" hidden></section>
-      <div class="hintline" id="cur-hint" hidden></div>
       <div class="cards" id="cards"></div>
 
       <section class="panel gateway-client" id="gateway-client" aria-label="接入本地网关"></section>
@@ -674,6 +680,7 @@
 <div class="toasts" id="toast" aria-live="polite"></div>
 
 <script src="instance-presentation.js"></script>
+<script src="account-status.js"></script>
 <script src="chatgpt.js"></script>
 <script src="zcode.js"></script>
 <script src="antigravity.js"></script>
