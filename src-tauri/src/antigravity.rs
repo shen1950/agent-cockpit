@@ -57,7 +57,7 @@ const CODE_ASSIST_HOSTS: &[&str] = &[
     "https://cloudcode-pa.googleapis.com",
     "https://daily-cloudcode-pa.googleapis.com",
 ];
-const IDE_VERSION: &str = "1.20.5";
+const IDE_VERSION: &str = "2.35.1";
 // 四档额度（对应 Cockpit Tools 截图里的 Gemini 每周/5小时、Claude/GPT 每周/5小时）
 const QUOTA_BUCKETS: &[(&str, &str)] = &[
     ("gemini-5h", "Gemini 模型 · 5 小时额度"),
@@ -697,51 +697,33 @@ fn agent() -> ureq::Agent {
     builder.build()
 }
 
-/// 读本机 Antigravity 真实版本号（User-Agent 要用）。版本号旧会被 Google omit Gemini 组：
-/// 实测 1.20.5 只出 3p 两档、2.11.0 四档全出。从安装目录 resources/app.asar 的
-/// package.json 里读 version 字段，读不到回退 IDE_VERSION。
+/// Read the root manifest via its ASAR index entry. Dependencies have their own versions.
 fn detect_ide_version() -> String {
-    let asar = reg::app_def(APP)
+    reg::app_def(APP)
         .and_then(|app| reg::resolve_exe(&app))
-        .and_then(|exe| exe.parent().map(|d| d.join("resources").join("app.asar")))
-        .filter(|p| p.is_file());
-    if let Some(asar) = asar {
-        if let Ok(bytes) = fs::read(&asar) {
-            let head = &bytes[..bytes.len().min(512 * 1024)];
-            if let Some(v) = first_version_in(head) {
-                return v;
-            }
-        }
-    }
-    IDE_VERSION.to_string()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("resources").join("app.asar")))
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| asar_app_version(&bytes))
+        .unwrap_or_else(|| IDE_VERSION.to_owned())
 }
 
-/// 在 app.asar 头部找第一个 `"version": "x.y.z"`（主 package.json 的 version 字段）。
-fn first_version_in(bytes: &[u8]) -> Option<String> {
-    let needle = b"\"version\"";
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let mut j = i + needle.len();
-            while j < bytes.len() && matches!(bytes[j], b' ' | b':' | b'\t' | b'\n' | b'\r') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' {
-                j += 1;
-                let start = j;
-                while j < bytes.len() && bytes[j] != b'"' {
-                    j += 1;
-                }
-                let v = String::from_utf8_lossy(&bytes[start..j]);
-                let dots = v.chars().filter(|c| *c == '.').count();
-                if dots >= 2 && !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                    return Some(v.to_string());
-                }
-            }
-        }
-        i += 1;
+fn asar_app_version(bytes: &[u8]) -> Option<String> {
+    // ASAR starts with a size pickle, then a pickle containing the JSON index.
+    let data_start = 8usize.checked_add(u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize)?;
+    let index_len = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) as usize;
+    let index_end = 16usize.checked_add(index_len)?;
+    if index_end > data_start {
+        return None;
     }
-    None
+    let index: Value = serde_json::from_slice(bytes.get(16..index_end)?).ok()?;
+    let entry = index.pointer("/files/package.json")?;
+    let start = data_start.checked_add(entry["offset"].as_str()?.parse().ok()?)?;
+    let end = start.checked_add(usize::try_from(entry["size"].as_u64()?).ok()?)?;
+    let manifest: Value = serde_json::from_slice(bytes.get(start..end)?).ok()?;
+    let version = manifest["version"].as_str()?;
+    let valid = version.starts_with(|c: char| c.is_ascii_digit())
+        && version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b));
+    valid.then(|| version.to_owned())
 }
 
 /// Google 端点走本地代理时，首次连接偶尔被掐断 TLS（2026-11-04 实测：
@@ -749,9 +731,9 @@ fn first_version_in(bytes: &[u8]) -> Option<String> {
 /// 传输层错误重试一次；服务端明确回了状态码就不重试。
 const NETWORK_ATTEMPTS: usize = 2;
 
-fn http_post_json(url: &str, access_token: &str, body: &Value) -> Result<Value, String> {
+fn http_post_json(url: &str, access_token: &str, body: &Value, version: &str) -> Result<Value, String> {
     // User-Agent 必须带 `antigravity/` 前缀，否则 retrieveUserQuotaSummary 直接 403。
-    let ua = format!("antigravity/{} windows/amd64", detect_ide_version());
+    let ua = format!("antigravity/{version} (aidev_client; os_type=windows; arch=amd64)");
     let payload = body.to_string();
     let mut last_transport = String::new();
     for attempt in 0..NETWORK_ATTEMPTS {
@@ -838,19 +820,19 @@ fn refresh_access_token(refresh_token: &str) -> Result<(String, Option<String>, 
     Err(last_transport)
 }
 
-fn load_code_assist(host: &str, access_token: &str) -> Result<Value, String> {
+fn load_code_assist(host: &str, access_token: &str, version: &str) -> Result<Value, String> {
     // 实测（2026-10-28）：旧版 FULL_ELIGIBILITY_CHECK 请求体返回 allowedTiers/ineligibleTiers、
     // 且 free-tier 标 UNSUPPORTED_CLIENT；正确的请求体是只带 metadata.ideType=ANTIGRAVITY，
     // 响应里的 paidTier/currentTier 才是套餐名（Google AI Pro / Free 等）。
     let body = json!({
         "metadata": {
             "ideType": "ANTIGRAVITY",
-            "ideVersion": IDE_VERSION,
+            "ideVersion": version,
             "platform": "WINDOWS_AMD64",
             "pluginType": "GEMINI"
         }
     });
-    http_post_json(&format!("{host}/v1internal:loadCodeAssist"), access_token, &body)
+    http_post_json(&format!("{host}/v1internal:loadCodeAssist"), access_token, &body, version)
 }
 
 fn collect_buckets(v: &Value, out: &mut Vec<Value>) {
@@ -900,8 +882,8 @@ fn fraction_percent(v: &Value) -> Option<f64> {
     }
 }
 
-fn read_quota_on(host: &str, access_token: &str) -> Result<(String, Vec<Value>), String> {
-    let loaded = load_code_assist(host, access_token)?;
+fn read_quota_on(host: &str, access_token: &str, version: &str) -> Result<(String, Vec<Value>), String> {
+    let loaded = load_code_assist(host, access_token, version)?;
     let tier = ["paidTier", "currentTier"]
         .iter()
         .find_map(|k| loaded[k]["name"].as_str().filter(|s| !s.is_empty()))
@@ -913,6 +895,7 @@ fn read_quota_on(host: &str, access_token: &str) -> Result<(String, Vec<Value>),
         &format!("{host}/v1internal:retrieveUserQuotaSummary"),
         access_token,
         &json!({}),
+        version,
     )?;
     let mut buckets = Vec::new();
     collect_buckets(&summary, &mut buckets);
@@ -947,8 +930,9 @@ fn read_quota(payload: &Payload) -> Result<(String, Vec<Value>), String> {
     }
     let (access, _, _) = refresh_access_token(rt)?;
     let mut last_err = String::new();
+    let version = detect_ide_version();
     for host in CODE_ASSIST_HOSTS {
-        match read_quota_on(host, &access) {
+        match read_quota_on(host, &access, &version) {
             Ok(v) => return Ok(v),
             Err(e) => last_err = e,
         }
@@ -1511,6 +1495,30 @@ mod tests {
         );
         assert!(proxy_address("").is_none());
         assert!(proxy_address("bad address").is_none());
+    }
+
+    #[test]
+    fn asar_version_reads_root_manifest_beyond_the_first_half_megabyte() {
+        let dependency = br#"{"version":"0.1.0"}"#;
+        let offset = 600 * 1024;
+        let manifest = br#"{"version":"2.35.1"}"#;
+        let index = json!({"files":{"package.json":{
+            "offset":offset.to_string(),"size":manifest.len()
+        }}}).to_string();
+        let padded = (index.len() + 3) & !3;
+        let data_start = 16 + padded;
+        let mut archive = vec![0; data_start + offset];
+        archive[0..4].copy_from_slice(&4u32.to_le_bytes());
+        archive[4..8].copy_from_slice(&((8 + padded) as u32).to_le_bytes());
+        archive[8..12].copy_from_slice(&((4 + padded) as u32).to_le_bytes());
+        archive[12..16].copy_from_slice(&(index.len() as u32).to_le_bytes());
+        archive[16..16 + index.len()].copy_from_slice(index.as_bytes());
+        archive[data_start..data_start + dependency.len()].copy_from_slice(dependency);
+        archive.extend_from_slice(manifest);
+        assert_eq!(asar_app_version(&archive).as_deref(), Some("2.35.1"));
+        archive.pop();
+        assert_eq!(asar_app_version(&archive), None);
+        assert_eq!(asar_app_version(&archive[..8]), None);
     }
 
     fn b64url_encode(bytes: &[u8]) -> String {
