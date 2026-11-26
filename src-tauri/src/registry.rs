@@ -770,17 +770,71 @@ pub fn perks_file() -> PathBuf {
 }
 
 pub fn load_perks() -> Vec<Value> {
-    std::fs::read_to_string(perks_file())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+    read_perks(&perks_file()).unwrap_or_default()
 }
 
-pub fn save_perks(list: &[Value]) {
-    let _ = fs::create_dir_all(base_dir());
-    let v = Value::Array(list.to_vec());
-    let _ = fs::write(perks_file(), serde_json::to_string_pretty(&v).unwrap_or_default());
+fn read_perks(path: &Path) -> Result<Vec<Value>, String> {
+    match fs::File::open(path) {
+        Ok(file) => serde_json::from_reader(file).map_err(|e| format!("福利与邀请数据读取失败：{e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("福利与邀请文件打不开：{e}")),
+    }
+}
+
+// 两个写入动作由 commands 的 CMD_LOCK 串行执行。读取失败时保留原文件。
+pub(super) fn change_perks(change: impl FnOnce(&mut Vec<Value>) -> Result<(), String>) -> Result<(), String> {
+    let path = perks_file();
+    let mut list = read_perks(&path)?;
+    change(&mut list)?;
+    fs::create_dir_all(base_dir()).map_err(|e| e.to_string())?;
+    let tmp = tempfile::NamedTempFile::new_in(base_dir()).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(tmp.as_file(), &list).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| format!("福利与邀请保存失败：{}", e.error))?;
+    Ok(())
+}
+
+pub(super) fn put_perk(list: &mut Vec<Value>, p: &Value) -> Result<(), String> {
+    let field = |key: &str| p[key].as_str().unwrap_or("").trim();
+    let id = field("id");
+    let app = field("app");
+    let name = field("name");
+    let invite = field("kind") == "invite";
+    let title = if invite { name } else { field("title") };
+    if invite {
+        if app.is_empty() || name.is_empty() { return Err("邀请链接要绑定程序和账号".into()); }
+        if field("url").is_empty() { return Err("邀请链接不能为空".into()); }
+        if list.iter().any(|row| row["kind"] == "invite" && row["app"] == app
+            && row["name"] == name && (id.is_empty() || row["id"] != id)) {
+            return Err("这个账号已登记邀请链接，请编辑已有记录或选择其他账号".into());
+        }
+    } else if title.is_empty() {
+        return Err("福利内容不能为空".into());
+    }
+    let mut item = json!({
+        "kind": if invite { "invite" } else { "perk" }, "app": app, "name": name,
+        "title": title, "detail": field("detail"), "url": field("url"),
+        "ends_on": field("ends_on"), "daily": p["daily"].as_bool().unwrap_or(false),
+    });
+    if id.is_empty() {
+        let mut n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos();
+        loop {
+            let candidate = format!("p{n}");
+            if !list.iter().any(|row| row["id"].as_str() == Some(&candidate)) {
+                item["id"] = candidate.into();
+                break;
+            }
+            n += 1;
+        }
+        list.push(item);
+    } else {
+        let existing = list.iter_mut().find(|row| row["id"] == id)
+            .ok_or("这条记录已经删除，请重新添加")?;
+        item["id"] = id.into();
+        *existing = item;
+    }
+    Ok(())
 }
 
 pub fn hidden() -> Vec<String> {
@@ -1983,6 +2037,31 @@ pub fn swaps_of(cfg: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invite_binding_is_unique_per_app_and_rebinding_preserves_the_record() {
+        let old_perk = json!({"id":"p1","app":"a","title":"原福利"});
+        let mut rows = vec![old_perk.clone()];
+        let mut invite = json!({"kind":"invite","app":"a","name":"甲","title":"旧名","url":" https://example.test/1 "});
+        put_perk(&mut rows, &invite).unwrap();
+        assert_eq!(rows[1]["title"], "甲");
+        assert_eq!(rows[1]["url"], "https://example.test/1");
+        assert!(put_perk(&mut rows, &invite).is_err());
+        invite["app"] = "b".into();
+        put_perk(&mut rows, &invite).unwrap();
+        assert_ne!(rows[1]["id"], rows[2]["id"]);
+        let mut editing = rows[1].clone();
+        editing["app"] = "b".into();
+        let before = rows.clone();
+        assert!(put_perk(&mut rows, &editing).is_err());
+        assert_eq!(rows, before);
+        editing["name"] = "乙".into();
+        put_perk(&mut rows, &editing).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["id"], editing["id"]);
+        assert_eq!(rows[1]["title"], "乙");
+        assert_eq!(rows[0], old_perk);
+    }
 
     fn fake_app(id: &str, name: &str, exe: &str, discovered: bool) -> AppDef {
         AppDef {

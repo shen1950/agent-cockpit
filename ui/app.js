@@ -3887,6 +3887,10 @@ function card(i, app) {
   const detail = btn('账号设置', 'sm', () => openDetail(i.app, i.name), i.app === 'codex-desktop'
     ? '概览 / 额度与用量 / 运行管理 / 对话与项目 / 文件位置 / 登录管理'
     : '账号信息 / 额度与用量 / 运行与换号 / 目录与数据 / 凭据与反代 / 删除账号');
+  // 邀请链接只在这个账号登记过才出现——没登记就完全不占卡片位置。
+  // 只复制、不做登记：登记要选程序选账号，是面板里那一次的事。
+  const invP = inviteOf(i.app, i.name);
+  const invBtn = invP ? iconBtn('copy', () => copyText(invP.url), '复制这个账号的邀请链接') : null;
   const usageDetail = btn('用量趋势', 'sm', () => openDetail(i.app, i.name, 'quota'),
     '查看这个实例可读取的用量趋势；没有记录时会说明原因');
   // 额度那一块单独可点：它讲的是"还剩多少、什么时候作废"，点它就该直接落到额度页，
@@ -3933,7 +3937,7 @@ function card(i, app) {
           : (i.resident ? `后台驻留 ×${i.procs}` : '未运行'))),
     qbox,
     el('div', { class: 'acts' },
-      el('div', { class: 'acts-main' }, primary, jumpBtn, swapBtn, reap, i.app === 'codex-desktop' ? null : pull, usageDetail, detail)));
+      el('div', { class: 'acts-main' }, primary, jumpBtn, swapBtn, reap, i.app === 'codex-desktop' ? null : pull, usageDetail, detail, invBtn)));
   // 卡片表头/空白处 = 账号设置首页；只有额度那块跳到额度页。
   // 刚拖完卡片的那一下不算点击——否则拖到一半松手就弹开账号设置
   node.addEventListener('click', (e) => {
@@ -3964,26 +3968,84 @@ async function renameAccount(app, name) {
   }
 }
 
-/* ---------------- 福利活动：各家限时免费 / 每日赠送 ----------------
-   这类信息官方既没接口也没日历，全靠手动记一条；到期日一过就收进"已过期"不再提示。 */
-function perkForm(item) {
+/* ---------------- 福利活动 + 邀请链接 ----------------
+   两类都是「官方没接口、只能手动记一条」的同构东西，所以共用一个面板、一份 perks.json：
+   - kind=perk　＝限时免费 / 每日赠送，有到期日，过期收进「已过期的记录」
+   - kind=invite＝邀请链接，按账号存（链接里带各自的推荐码），没有到期概念，长期有效
+   邀请是账号级的，因此账号卡上另给一颗只读的快捷复制按钮；登记仍然只在面板做。 */
+function inviteOf(app, name) {
+  if (!app || !name) return null;
+  const hit = (S.data?.perks || []).filter((p) => p.kind === 'invite'
+    && p.app === app && p.name === name && p.url);
+  // 同一账号正常只该有一条；真有多条时取最后登记的那条（数组顺序＝写入顺序）
+  return hit.length ? hit[hit.length - 1] : null;
+}
+
+function perkFormKind(form) {
+  return form?.kind || form?.item?.kind || 'perk';
+}
+
+function perkForm(item, kind) {
   const d = S.data;
-  const f = { ...(item || { app: S.cur || '', title: '', detail: '', ends_on: '', daily: false, url: '' }) };
-  const opts = [{ id: '', name: '（不绑定某个程序）' }, ...d.apps.map((a) => ({ id: a.id, name: a.name }))];
+  kind = kind || (item && item.kind) || 'perk';
+  const f = { ...(item || { app: S.cur || '', name: '', title: '', detail: '', url: '', ends_on: '', daily: false }), kind };
+  const opts = [{ id: '', name: kind === 'invite' ? '（选程序）' : '（不绑定某个程序）' },
+    ...d.apps.map((a) => ({ id: a.id, name: a.name }))];
   const sel = el('select', {}, ...opts.map((o) => el('option', { value: o.id }, o.name)));
   sel.value = f.app || '';
-  sel.addEventListener('change', () => { f.app = sel.value; });
+  sel.addEventListener('change', () => { f.app = sel.value; f.name = ''; fillAccs(); });
+  // 账号下拉跟着程序走：换程序就清空已选账号，选项只列这个程序的账号卡。
+  // 只重建这一个 select 的选项、不重绘整个表单——否则刚输了一半的标题就没了。
+  const accSel = el('select', {});
+  const fillAccs = () => {
+    clear(accSel);
+    const list = (d.instances || []).filter((x) => x.app === f.app);
+    accSel.append(el('option', { value: '' }, list.length ? '（选账号）' : '（这个程序还没有账号卡）'));
+    for (const x of list) accSel.append(el('option', { value: x.name }, x.name));
+    accSel.value = f.name || '';
+  };
+  accSel.addEventListener('change', () => { f.name = accSel.value; });
+  fillAccs();
   const inp = (key, ph, type) => {
     const i = el('input', { type: type || 'text', placeholder: ph || '', value: f[key] ?? '' });
     i.addEventListener('input', () => { f[key] = i.value; });
     return i;
   };
+  const save = async (event) => {
+    if (kind === 'invite') {
+      if (!f.app || !f.name) { toast('请先选程序和账号', false); return; }
+      if (!f.url.trim()) { toast('邀请链接不能为空', false); return; }
+      f.title = f.name;
+    } else if (!f.title.trim()) { toast('标题不能为空', false); return; }
+    const editing = S.perkForm;
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const result = await run('perk_save', { perk: f });
+      if (result.ok && S.perkForm === editing) {
+        S.perkForm = null;
+        renderPerks(S.data);
+      }
+    } finally {
+      button.disabled = false;
+    }
+  };
+  const cancel = () => { S.perkForm = null; renderPerks(S.data); };
+  const form = el('div', { class: 'perkform' });
+  if (kind === 'invite') {
+    form.append(
+      el('div', { class: 'prow' }, el('label', {}, '程序'), sel, el('label', {}, '账号'), accSel),
+      el('div', { class: 'prow' }, el('label', {}, '链接'), inp('url', 'https://… 好友点开后你我各得的奖励')),
+      el('div', { class: 'prow' }, el('label', {}, '备注'), inp('detail', '可选，如：两人各得 3 天会员')),
+      el('div', { class: 'prow' }, btn('保存', 'primary sm', save), btn('取消', 'sm', cancel)));
+    return form;
+  }
   const daily = el('input', { type: 'checkbox' });
   daily.checked = !!f.daily;
   daily.addEventListener('change', () => { f.daily = daily.checked; });
   const endsInp = inp('ends_on', '2026-10-19', 'text');
   endsInp.title = '这条福利的截止日期；勾了「每天重复」可以不填，列表里直接显示「每天」';
-  return el('div', { class: 'perkform' },
+  form.append(
     el('div', { class: 'prow' }, el('label', {}, '程序'), sel, el('label', {}, '标题'),
       inp('title', '如：每天免费用 Qwen3.8-Max-Preview')),
     el('div', { class: 'prow' }, el('label', {}, '内容'),
@@ -3995,12 +4057,9 @@ function perkForm(item) {
     el('div', { class: 'prow' },
       el('span', { class: 'kv' }, '截图识别：这个表单开着时按 Ctrl+V 贴截图'),
       pasteHint('perk'),
-      btn('保存', 'primary sm', async () => {
-        if (!f.title.trim()) { toast('标题不能为空', false); return; }
-        S.perkForm = null;
-        run('perk_save', { perk: f });
-      }),
-      btn('取消', 'sm', () => { S.perkForm = null; renderPerks(S.data); })));
+      btn('保存', 'primary sm', save),
+      btn('取消', 'sm', cancel)));
+  return form;
 }
 
 function renderPerks(d) {
@@ -4009,18 +4068,23 @@ function renderPerks(d) {
   // 正在填表时 4 秒轮询别重绘，否则输入到一半的字会被吞掉。
   // 但"表单里是哪一条"变了必须重绘——否则开着「添加福利」去点某行的「编辑」，
   // 会被这行护栏直接吃掉，看上去就是"编辑按钮点了没反应"。
+  // kind 必须一起进 sig：邀请和福利共用一个 S.perkForm，只认 id 的话，
+  // 开着邀请表单去点某条福利的「编辑」，一样会被这行护栏吃掉。
+  const fkind = perkFormKind(S.perkForm);
   const formSig = !S.perkForm ? ''
-    : (S.perkForm.item && S.perkForm.item.id ? `p:${S.perkForm.item.id}` : 'new');
+    : (S.perkForm.item && S.perkForm.item.id ? `${fkind}:${S.perkForm.item.id}` : `new:${fkind}`);
   if (S.perkForm && host.dataset.formsig === formSig && host.querySelector('.perkform')) return;
   clear(host);
   host.dataset.formsig = formSig;
-  const addBtn = btn('＋ 添加福利', S.perkForm ? 'sm' : 'primary sm',
-    () => { S.perkForm = { item: null }; renderPerks(S.data); });
   const all = d.perks || [];
-  const live = all.filter((p) => p.live);
-  const dead = all.filter((p) => !p.live);
+  const inv = all.filter((p) => p.kind === 'invite');
+  const perks = all.filter((p) => p.kind !== 'invite');
+  const live = perks.filter((p) => p.live);
+  const dead = perks.filter((p) => !p.live);
   const rank = (p) => (p.app === S.cur ? 0 : 1);
   live.sort((a, b) => rank(a) - rank(b) || (a.days_left ?? 9e9) - (b.days_left ?? 9e9));
+  // 邀请不看"还剩几天"：当前在看的程序排最前，其余稳定按账号名
+  inv.sort((a, b) => rank(a) - rank(b) || String(a.name || '').localeCompare(String(b.name || '')));
   // 每条福利两行：第一行「徽章 + 黑色标题 …… 还剩多久 + 编辑/删除」，
   // 第二行是内容（原「备注」），左边和标题对齐、占满整行宽度，随便换行。
   // 右段整块 flex:none——窗口再窄也不许把"还剩 4 天"压成竖排。
@@ -4056,21 +4120,45 @@ function renderPerks(d) {
           run('perk_delete', { id: p.id });
         })));
   };
-  if (!all.length) {
-    host.append(el('div', { class: 'perk-empty' },
-      el('p', {}, '还没有记录'),
-      addBtn));
-  } else {
-    host.append(el('div', { class: 'perkhead' },
-      el('span', {}, live.length ? `进行中的福利 ${live.length} 条` : '没有进行中的福利'),
-      addBtn));
-    live.forEach((p) => host.append(line(p, false)));
-    if (dead.length) {
-      host.append(el('h3', { class: 'subsec' }, '已过期的记录'));
-      dead.forEach((p) => host.append(line(p, true)));
-    }
+  // 邀请行：主操作是复制，链接整条显示。账号改名/删除后条目还在（链接通常仍有效），
+  // 但要看得出来——灰字标一句，不静默装成正常。
+  const invLine = (p) => {
+    const gone = p.name && !(d.instances || []).some((x) => x.app === p.app && x.name === p.name);
+    return el('div', { class: 'perk inv' },
+      el('div', { class: 'pmain' },
+        el('span', { class: 'pag' }, p.app_name || '通用'),
+        el('b', { title: p.name }, p.name),
+        (p.url || p.detail || gone) ? el('div', { class: 'pbody' },
+          p.url ? el('a', { class: 'plink', href: p.url, target: '_blank', rel: 'noreferrer', title: p.url }, p.url) : null,
+          p.detail ? el('span', { class: 'pd', title: p.detail }, p.detail) : null,
+          gone ? el('span', { class: 'pd', title: '这个账号已经改名或删除了。链接本身通常还能用，可以在这里改绑账号或者直接删掉。' }, '账号已不存在') : null)
+        : null),
+      el('div', { class: 'pright' },
+        el('span', { class: 'exp' }, '长期'),
+        btn('复制', 'sm', () => copyText(p.url), '复制这个账号的邀请链接'),
+        btn('编辑', 'sm', () => { S.perkForm = { item: p, kind: 'invite' }; renderPerks(S.data); }),
+        btn('删除', 'sm', async () => {
+          if (!await askConfirm(`删掉「${p.name}」的邀请链接？`, { danger: true, okText: '删除' })) return;
+          S.perkForm = null;
+          run('perk_delete', { id: p.id });
+        })));
+  };
+  const groupHead = (title, n, label, k) => el('div', { class: 'perkhead' },
+    el('span', {}, `${title} ${n} 条`),
+    btn(label, 'sm', () => { S.perkForm = { item: null, kind: k }; renderPerks(S.data); }));
+  const emptyNote = (t) => el('div', { class: 'perk-empty' }, el('p', {}, t));
+
+  host.append(groupHead('我的邀请链接', inv.length, '＋ 添加邀请', 'invite'));
+  if (inv.length) inv.forEach((p) => host.append(invLine(p)));
+  else host.append(emptyNote('还没登记邀请链接——填一次，账号卡上就能一键复制'));
+  host.append(groupHead('福利活动', live.length, '＋ 添加福利', 'perk'));
+  if (live.length) live.forEach((p) => host.append(line(p, false)));
+  else host.append(emptyNote('没有进行中的福利'));
+  if (dead.length) {
+    host.append(el('h3', { class: 'subsec' }, '已过期的记录'));
+    dead.forEach((p) => host.append(line(p, true)));
   }
-  if (S.perkForm) host.append(perkForm(S.perkForm.prefill || S.perkForm.item));
+  if (S.perkForm) host.append(perkForm(S.perkForm.prefill || S.perkForm.item, S.perkForm.kind));
 }
 
 function renderProcs(d) {
@@ -9950,6 +10038,7 @@ function fileToDataUrl(f) {
 
 async function aiRecognize(kind, dataUrl) {
   if (AI_BUSY.on) { aiBusyRefuse(); return; }
+  const sourceForm = S.perkForm;
   aiProgressShow(kind === 'perk' ? 'AI 读活动截图' : 'AI 读积分截图');
   let r;
   try {
@@ -9966,6 +10055,7 @@ async function aiRecognize(kind, dataUrl) {
   const j = r.json;
   if (!j) { toast('模型没给出 JSON，原样贴在下面自己抄：\n' + r.text, false); return; }
   if (kind === 'perk') {
+    if (S.perkForm !== sourceForm || perkFormKind(S.perkForm) === 'invite') return;
     S.perkForm = { item: null, prefill: {
       app: S.cur || '', title: j.title || '', detail: j.detail || '',
       ends_on: j.ends_on || '', daily: !!j.daily, url: '',
@@ -10081,7 +10171,10 @@ function bindAiPaste() {
     }
     if (!file) return;   // 没有图片就交给原来的文本粘贴逻辑
     let kind = null;
-    if (S.perkForm) kind = 'perk';
+    if (S.view === 'home' && S.perkForm) {
+      if (perkFormKind(S.perkForm) === 'invite') return;
+      kind = 'perk';
+    }
     else if (!$('imodal').hidden && S.detail && S.detail.sec === 'quota') kind = 'quota';
     else if (!$('wizard').hidden && S.wizard && WZ_STEPS[S.wizard.step].id === 'quota') kind = 'quota';
     else if (S.view === 'keys') kind = 'api';   // API 页贴截图 = 登记这个站

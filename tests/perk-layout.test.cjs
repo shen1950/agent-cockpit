@@ -1,6 +1,8 @@
 /* 福利活动列表的行布局与「编辑」切换。
    三条底线：① 右边的时间（还剩 N 天 / 每天）永远是横着的一行、显示全；
-   ② 内容行固定在标题下面一行、左边对齐，不许省略号截断；③ 表单开着时点另一条的「编辑」必须能切过去。 */
+   ② 内容行固定在标题下面一行、左边对齐，不许省略号截断；③ 表单开着时点另一条的「编辑」必须能切过去。
+   邀请链接（kind=invite）与福利共用一套 .perk 行：它另有分组、整条链接和「复制」按钮，
+   且必须能和福利互相切表单——所以下面把两类分开断言（.perk:not(.inv) vs .perk.inv）。 */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -27,14 +29,20 @@ const PERKS = [
   { id: 'p4', app: '', app_name: '通用', title: 'DeepSeek-V4 flash 倍率 0', detail: '按倍率计费的产品里这一档等于免费用', ends_on: '', daily: true, url: '', live: true, days_left: null },
 ];
 
+const INVITES = [
+  { id: 'i1', kind: 'invite', app: 'qoder-cn', app_name: 'Qoder CN', name: '任璐的账号 A', title: '改绑前的旧名', detail: '两人各得 3 天会员', url: 'https://example.test/r/' + 'abcdef0123456789'.repeat(24), ends_on: '', daily: false, days_left: null, live: true },
+];
+
 async function seed(page) {
-  await page.evaluate((perks) => {
+  // S.data 是 init() 里异步 import mock.js → invoke('get_state') 之后才填上的，
+  // 页面 load 事件一到就 seed 会撞上 null（2026-11-26 实测）。等它就绪再铺数据。
+  await page.waitForFunction(() => typeof S !== 'undefined' && !!S.data, null, { timeout: 20000 });
+  await page.evaluate(() => {
     // 福利活动已经统一收到首页（原来在账号页底部），所以这里切首页再渲染
     S.view = 'home';
     S.cur = 'qoder-cn';
-    S.data.perks = perks;
     render();
-  }, PERKS);
+  });
 }
 
 function boxOf(page, sel) {
@@ -48,25 +56,50 @@ function boxOf(page, sel) {
   }), sel);
 }
 
-(async () => {
+async function verify(browser) {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}/index.html`;
-  const browser = await chromium.launch({ channel: 'chrome', headless: true });
-  const page = await browser.newPage({ viewport: { width: 1080, height: 900 } });
+  const context = await browser.newContext({ viewport: { width: 1080, height: 900 } });
+  try {
+    await verifyPage(await context.newPage(), base);
+  } finally {
+    await context.close();
+    server.close();
+  }
+}
+
+async function verifyPage(page, base) {
+  // 从 mock 的状态源播种，让慢机器上恰好发生的轮询也读到相同数据。
+  const mock = fs.readFileSync(path.join(root, 'mock.js'), 'utf8');
+  await page.route('**/mock.js', route => route.fulfill({
+    contentType: mime['.js'],
+    body: mock + '\nDATA.perks = ' + JSON.stringify([...INVITES, ...PERKS])
+      + ';\nDATA.instances.push(' + JSON.stringify({ app: 'qoder-cn', name: INVITES[0].name }) + ');',
+  }));
+  // 新手引导在 init 后 600ms 无条件弹出（除非 localStorage 有 cockpit-toured），
+  // 它的遮罩会拦掉测试里所有点击；mock 自带的跳过逻辑要等 #expiry-modal 出现，
+  // 等不到就永远不跳。这里预设标记，从源头不启动它。
+  await page.addInitScript(() => {
+    localStorage.setItem('cockpit-toured', '1');
+    // 临期提醒当天只弹一次，弹开的 .modal 同样拦点击。按 expiry-alerts 的 localDay 格式预设掉。
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    localStorage.setItem('ac.expiringWarnedOn', `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`);
+  });
   const fails = [];
   const check = (ok, msg) => { if (!ok) fails.push(msg); };
 
-  for (const width of [1080, 860, 720]) {
-    await page.setViewportSize({ width, height: 900 });
+  for (const [width, height] of [[1080, 900], [860, 900], [720, 900], [940, 620], [1320, 860]]) {
+    await page.setViewportSize({ width, height });
     await page.goto(base, { waitUntil: 'load' });
     await seed(page);
-    await page.waitForSelector('#perks-list .perk');
+    await page.waitForSelector('#perks-list .perk:not(.inv)');
 
-    const rows = await boxOf(page, '#perks-list .perk');
+    const rows = await boxOf(page, '#perks-list .perk:not(.inv)');
     check(rows.length === 4, `[${width}px] 应有 4 行，实际 ${rows.length}`);
 
     // ① 时间：单行、不溢出（竖排时宽度只有十几 px、高度会翻倍）
-    const exps = await boxOf(page, '#perks-list .perk .exp');
+    const exps = await boxOf(page, '#perks-list .perk:not(.inv) .exp');
     check(exps.length === 4, `[${width}px] 应有 4 个时间标签，实际 ${exps.length}`);
     for (const e of exps) {
       check(e.h <= 24, `[${width}px] 时间「${e.text}」被压成了 ${e.h}px 高（竖排）`);
@@ -76,13 +109,13 @@ function boxOf(page, sel) {
     }
 
     // ② 内容行：永远在标题下面一行、左边跟标题对齐，换行而不是省略号
-    const pds = await boxOf(page, '#perks-list .perk .pd');
+    const pds = await boxOf(page, '#perks-list .perk:not(.inv) .pd');
     check(pds.length === 2, `[${width}px] 应有 2 条带内容的福利，实际 ${pds.length}`);
     for (const d of pds) {
       check(d.scrollW <= d.clientW + 1, `[${width}px] 内容「${d.text.slice(0, 12)}…」仍被截断`);
       check(d.w >= 70, `[${width}px] 内容「${d.text.slice(0, 12)}…」被压到 ${d.w}px`);
     }
-    const geo = await page.evaluate(() => [...document.querySelectorAll('#perks-list .perk')].map((row) => {
+    const geo = await page.evaluate(() => [...document.querySelectorAll('#perks-list .perk:not(.inv)')].map((row) => {
       const b = row.querySelector('b');
       const pd = row.querySelector('.pd');
       if (!pd) return null;
@@ -100,7 +133,7 @@ function boxOf(page, sel) {
     }
     // 有内容的行必须比只有标题的行高（内容真的占了第二行）
     check(rows[1].h > rows[0].h, `[${width}px] 带内容的行没变高（${rows[1].h} vs ${rows[0].h}）`);
-    const pdWrap = await page.evaluate(() => getComputedStyle(document.querySelector('#perks-list .perk .pd')).textOverflow);
+    const pdWrap = await page.evaluate(() => getComputedStyle(document.querySelector('#perks-list .perk:not(.inv) .pd')).textOverflow);
     check(pdWrap !== 'ellipsis', `[${width}px] 内容还是 text-overflow:ellipsis`);
 
     // ③ 编辑：先开「添加福利」表单，再去点某一条的「编辑」，必须切过去
@@ -109,7 +142,7 @@ function boxOf(page, sel) {
     const emptyTitle = await page.inputValue('.perkform input[placeholder*="Qwen3.8-Max"]');
     check(emptyTitle === '', `[${width}px] 添加表单标题应为空，实际「${emptyTitle}」`);
 
-    await page.locator('#perks-list .perk').nth(1).locator('button', { hasText: '编辑' }).click();
+    await page.locator('#perks-list .perk:not(.inv)').nth(1).locator('button', { hasText: '编辑' }).click();
     await page.waitForSelector('.perkform');
     const t2 = await page.inputValue('.perkform input[placeholder*="Qwen3.8-Max"]');
     check(t2 === '每天免费用 Qwen3.8-Flash', `[${width}px] 点第 2 条「编辑」表单没切过去（标题「${t2}」）`);
@@ -117,7 +150,7 @@ function boxOf(page, sel) {
     check(d2.startsWith('官方公告至今'), `[${width}px] 编辑表单没带上内容（「${d2}」）`);
 
     // 表单开着再点第 4 条：切换 + 程序回到"通用"
-    await page.locator('#perks-list .perk').nth(3).locator('button', { hasText: '编辑' }).click();
+    await page.locator('#perks-list .perk:not(.inv)').nth(3).locator('button', { hasText: '编辑' }).click();
     const t4 = await page.inputValue('.perkform input[placeholder*="Qwen3.8-Max"]');
     check(t4 === 'DeepSeek-V4 flash 倍率 0', `[${width}px] 从第 2 条切到第 4 条失败（标题「${t4}」）`);
     const app4 = await page.inputValue('.perkform select');
@@ -138,14 +171,105 @@ function boxOf(page, sel) {
     });
     check(gap <= 10, `[${width}px] 勾选框与「每天重复」间隔 ${gap}px`);
 
-    await page.evaluate(() => { S.perkForm = null; render(); });
+    // ⑤ 邀请链接：自己的分组、整条链接显示、「复制」按钮，以及和福利互相切表单
+    const inv = await boxOf(page, '#perks-list .perk.inv');
+    check(inv.length === 1, `[${width}px] 应有 1 条邀请链接，实际 ${inv.length}`);
+    if (inv.length === 1) {
+      check(inv[0].text.includes(INVITES[0].url), `[${width}px] 邀请行没显示完整链接`);
+      check(inv[0].text.includes('两人各得 3 天会员'), `[${width}px] 邀请行没显示备注`);
+      check(inv[0].scrollW <= inv[0].clientW + 1, `[${width}px] 邀请行整行被撑出溢出`);
+    }
+    const invBtns = await page.locator('#perks-list .perk.inv button', { hasText: '复制' }).count();
+    check(invBtns === 1, `[${width}px] 邀请行应有「复制」按钮，实际 ${invBtns}`);
+    const inviteRow = page.locator('#perks-list .perk.inv');
+    assert.equal(await inviteRow.locator('b').innerText(), INVITES[0].name);
+    const copy = inviteRow.getByRole('button', { name: '复制', exact: true });
+    const layout = await copy.evaluate(button => {
+      const link = button.closest('.inv').querySelector('.plink');
+      const range = document.createRange();
+      range.selectNodeContents(link);
+      const lines = [...range.getClientRects()];
+      const right = button.closest('.pright').getBoundingClientRect().left;
+      const rect = button.getBoundingClientRect();
+      return { wrapped: lines.length > 1, clear: lines.every(line => line.right <= right + 1),
+        visible: rect.width > 0 && rect.left >= 0 && rect.right <= document.documentElement.clientWidth };
+    });
+    check(layout.wrapped && layout.clear && layout.visible, `[${width}px] 长链接或复制按钮越界：${JSON.stringify(layout)}`);
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true,
+      value: { writeText: async text => { window.copiedInvite = text; } } }));
+    await copy.click();
+    assert.equal(await page.evaluate(() => window.copiedInvite), INVITES[0].url);
+
+    // 开着邀请的「添加」表单去点某条福利的「编辑」：必须能切过去。
+    // formSig 少带 kind 的话这里会被护栏吃掉，表现为「点了没反应」。
+    await page.locator('#perks-list button', { hasText: '添加邀请' }).first().click();
+    await page.waitForSelector('.perkform');
+    const sels = await page.locator('.perkform select').count();
+    check(sels >= 2, `[${width}px] 邀请表单应有「程序 + 账号」两个下拉，实际 ${sels}`);
+    const accOpts = await page.locator('.perkform select').nth(1).locator('option').allTextContents();
+    check(accOpts.some((t) => t.includes('任璐的账号 A')), `[${width}px] 账号下拉没列出这个程序的账号：${accOpts.join('/')}`);
+    const imageHandled = await page.evaluate(() => {
+      const data = new DataTransfer();
+      data.items.add(new File(['test'], 'invite.png', { type: 'image/png' }));
+      const paste = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, 'clipboardData', { value: data });
+      document.querySelector('.perkform input').dispatchEvent(paste);
+      return paste.defaultPrevented;
+    });
+    assert.equal(imageHandled, false, '邀请表单不应接管截图粘贴');
+    if (width === 720) {
+      // 用桥接层的拒绝响应验证真实的保存按钮及重绘路径。唯一性在 Rust 单测中覆盖。
+      await page.evaluate(() => {
+        const original = invoke;
+        invoke = (cmd, args) => {
+          if (cmd === 'action' && args?.payload?.action === 'perk_save') {
+            window.savedInvite = args.payload.perk;
+            return Promise.resolve({ ok: false, msg: '这个账号已登记邀请链接' });
+          }
+          return original(cmd, args);
+        };
+      });
+      const form = page.locator('.perkform');
+      await form.locator('select').nth(1).selectOption(INVITES[0].name);
+      await form.locator('input').first().fill(INVITES[0].url);
+      await form.getByRole('button', { name: '保存' }).click();
+      await page.waitForFunction(() => !!window.savedInvite);
+      assert.equal(await form.locator('input').first().inputValue(), INVITES[0].url);
+      assert.equal(await page.evaluate(() => window.savedInvite.title), INVITES[0].name);
+    }
+
+    await page.locator('#perks-list .perk:not(.inv)').nth(1).locator('button', { hasText: '编辑' }).click();
+    await page.waitForSelector('.perkform');
+    const t5 = await page.inputValue('.perkform input[placeholder*="Qwen3.8-Max"]');
+    check(t5 === '每天免费用 Qwen3.8-Flash', `[${width}px] 从邀请表单切到福利「编辑」失败（标题「${t5}」）`);
+
+    // 空态：把邀请清空后仍要给出可操作的提示，不是静悄悄什么都没有。
+    // page.evaluate 的函数跑在浏览器里，Node 侧的常量必须显式传参，不能闭包引用。
+    await page.locator('.perkform').getByRole('button', { name: '取消' }).click();
+    const emptyTxt = await page.evaluate((perks) => {
+      S.data.perks = perks;
+      render();
+      return document.querySelector('#perks-list').textContent;
+    }, PERKS);
+    check(emptyTxt.includes('还没登记邀请链接'), `[${width}px] 邀请空态没提示文案`);
+
   }
 
-  await browser.close();
-  server.close();
-  if (fails.length) {
-    console.error('perk layout FAIL\n' + fails.map((f) => '  - ' + f).join('\n'));
-    process.exit(1);
+  assert.deepEqual(fails, []);
+  console.log('perk layout OK（720 / 860 / 940 / 1080 / 1320：长链接换行、复制、邀请粘贴、保存失败保留草稿、编辑与空态）');
+}
+
+(async () => {
+  // Windows 仅连接已经运行的任务专用浏览器，避免隐式创建新的浏览器配置。
+  const endpoint = process.env.PERK_LAYOUT_CDP;
+  if (process.platform === 'win32' && !endpoint) {
+    throw new Error('请设置 PERK_LAYOUT_CDP 连接已有的任务专用浏览器，或在 Linux 中运行布局测试。');
   }
-  console.log('perk layout OK（1080 / 860 / 720 三档宽度 × 时间不竖排 × 备注换行 × 编辑可切换 × 勾选框尺寸）');
-})();
+  const browser = endpoint ? await chromium.connectOverCDP(endpoint)
+    : await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+  try {
+    await verify(browser);
+  } finally {
+    await browser.close();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });

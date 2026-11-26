@@ -286,6 +286,16 @@ input:focus, select:focus { border-color: var(--accent) }
 }
 .perkform .chk { display: flex; align-items: center; gap: 5px; cursor: pointer; white-space: nowrap }
 .perkform .chk input { flex: none; min-width: 0 }
+/* 邀请链接与福利共用同一套 .perk 行结构，只多出「分组」这一层：
+   每组一个 .perkhead（标题 + 条数 + 添加按钮），第一组顶到面板边，之后的组留一道间距 */
+#perks-list > .perkhead { margin-top: var(--sp-3) }
+#perks-list > .perkhead:first-child { margin-top: 0 }
+/* 邀请行的第二行是完整链接（不是福利那种「出处」小字）：允许任意位置断行，
+   否则 https:// 一长条就把右段的「复制」挤出可视区 */
+.perk .plink { flex: 0 1 auto; min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; line-height: 1.5 }
+.perk .plink:hover { text-decoration: underline }
+/* 账号卡上的快捷复制：比 sm 按钮矮半档，跟旁边的文字按钮齐平，不抢主按钮的位置 */
+.card .acts .iconbtn { width: 26px; height: 26px }
 
 /* ---------------- 福利活动面板结束 ---------------- */
 

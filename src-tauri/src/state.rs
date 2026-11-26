@@ -868,25 +868,37 @@ pub fn build_state(proxy: &Proxy) -> Value {
             .unwrap_or("")
             .to_string()
     };
+    // kind：perk＝限时 / 每日福利（默认，老数据没这个键）；invite＝邀请链接。
+    // invite 的 name 是账号名，账号卡上的快捷复制按 (app, name) 反查这一条。
     let perks: Vec<Value> = crate::registry::load_perks()
         .into_iter()
         .map(|p| {
             let aid = p["app"].as_str().unwrap_or("").to_string();
             let e = p["ends_on"].as_str().unwrap_or("");
             let d = days_left(e);
+            let kind = if p["kind"].as_str() == Some("invite") { "invite" } else { "perk" };
+            // 邀请链接没有「这活动到某天为止」的概念：live 恒真，days_left 留空，
+            // 列表显示「长期」，也不该被福利的「已过期」分组收走
+            let live = kind == "invite" || d.map(|x| x >= 0).unwrap_or(true);
             json!({
                 "id": p["id"], "app": aid, "app_name": perk_name(&aid),
+                "kind": kind,
+                "name": p["name"].as_str().unwrap_or("").to_string(),
                 "title": p["title"], "detail": p["detail"], "ends_on": e,
                 "daily": p["daily"].as_bool().unwrap_or(false),
                 "url": p["url"].as_str().unwrap_or("").to_string(),
                 "days_left": d,
-                "live": d.map(|x| x >= 0).unwrap_or(true),
+                "live": live,
             })
         })
         .collect();
     let perks_live = perks
         .iter()
         .filter(|p| p["live"].as_bool().unwrap_or(false))
+        .count();
+    let invites_live = perks
+        .iter()
+        .filter(|p| p["kind"] == "invite")
         .count();
 
     // 被屏蔽的程序：只在设置里露出，可一键恢复
@@ -928,6 +940,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
             "agents": apps_out.len(), "auto": discovered().len(),
             "removed": n_removed,
             "perks_live": perks_live,
+            "invites_live": invites_live,
         },
         "proxy": {
             "running": proxy.is_running(),

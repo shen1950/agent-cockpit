@@ -3247,51 +3247,25 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
             json!({ "ok": true, "text": text })
         }
 
-        // 各家 Agent 的限时/每日福利活动（官方没接口，手动记一条）
+        // 福利活动与邀请链接共用一份 perks.json，靠 kind 区分（官方都没接口，手动记一条）
         "perk_save" => {
             let p = &payload["perk"];
-            let title = p["title"].as_str().unwrap_or("").trim().to_string();
-            if title.is_empty() {
-                return Some(err("福利内容不能为空"));
+            match reg::change_perks(|rows| reg::put_perk(rows, p)) {
+                Ok(()) => ok(if p["kind"] == "invite" { "已记下邀请链接" } else { "已记下这条福利" }),
+                Err(message) => err(message),
             }
-            let mut list = reg::load_perks();
-            let id = match p["id"].as_str().filter(|s| !s.is_empty()) {
-                Some(s) => s.to_string(),
-                None => format!(
-                    "p{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)
-                ),
-            };
-            let item = json!({
-                "id": id,
-                "app": p["app"].as_str().unwrap_or(""),
-                "title": title,
-                "detail": p["detail"].as_str().unwrap_or("").trim(),
-                "ends_on": p["ends_on"].as_str().unwrap_or("").trim(),
-                "daily": p["daily"].as_bool().unwrap_or(false),
-                "url": p["url"].as_str().unwrap_or("").trim(),
-            });
-            match list.iter().position(|x| x["id"].as_str() == Some(id.as_str())) {
-                Some(i) => list[i] = item,
-                None => list.push(item),
-            }
-            reg::save_perks(&list);
-            ok("已记下这条福利")
         }
 
         "perk_delete" => {
             let id = payload["id"].as_str().unwrap_or("");
-            let mut list = reg::load_perks();
-            let before = list.len();
-            list.retain(|x| x["id"].as_str() != Some(id));
-            if list.len() == before {
-                return Some(err("没找到这条记录"));
+            match reg::change_perks(|rows| {
+                let index = rows.iter().position(|row| row["id"] == id).ok_or("没找到这条记录")?;
+                rows.remove(index);
+                Ok(())
+            }) {
+                Ok(()) => ok("已删除"),
+                Err(message) => err(message),
             }
-            reg::save_perks(&list);
-            ok("已删除")
         }
 
         // 拖动排序：前端把整份新次序一次交回来。次序表必须和当前可见列表一一对应
