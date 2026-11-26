@@ -2650,7 +2650,7 @@ function quotaBox(i) {
   const box = el('div', { class: `quota${q.stale ? ' stale' : ''}` });
   const note = staleNote(q);
   if (note) box.appendChild(note);
-  const wn = webNote(q);
+  const wn = isQoderAccount(i.app) ? null : webNote(q);
   if (wn) box.appendChild(wn);
   const groups = quotaRows(i);
   if (!groups.length) {
@@ -3314,7 +3314,7 @@ function quotaPanel(i) {
   // 到期时间未给出"，而完全不知道是被哪一份粗读数盖掉的、该点哪个按钮补回来
   const dq = detailStamp(q);
   if (dq) wrap.appendChild(el('div', { class: q.detail_stale ? 'qnote warn' : 'qnote' }, dq));
-  if (String(q.web_error || '').trim()) {
+  if (String(q.web_error || '').trim() && !isQoderAccount(i.app)) {
     wrap.appendChild(el('div', { class: 'qnote warn' },
       `官网那次读数没成：${q.web_error}。逐笔到期只有官网给，`
       + '点「打开官网登录窗口」重新登一次，登上的话驾驶舱会自己把明细补回来。'));
@@ -3863,7 +3863,7 @@ function card(i, app) {
   // 读不到才退回本机/服务端汇总。以前两条路各摆一颗按钮，她的预期是"点一次就都该有"
   const pull = app && (app.local_quota || app.web_quota)
     ? btn('↻ 刷新额度', 'sm', () => refreshQuota(i.app, i.name),
-      '一次读全这个号的额度：每个积分包各剩多少、各自什么时候作废、已用多少、每日消耗。\n'
+      isQoderAccount(i.app) ? '读取这张卡授权账号的最新汇总额度。' : '一次读全这个号的额度：每个积分包各剩多少、各自什么时候作废、已用多少、每日消耗。\n'
       + '读这个号自己的官网会话（只需登一次）；官网读不到时退回本机/服务端汇总。')
     : null;
   // 能多开的产品（ZCode 这类）主按钮留给「启动」，一键切号作为次按钮放在旁边：
@@ -6945,8 +6945,8 @@ function renderDetail() {
       quotaPanel(i),
       usageRow,
       ...sub('额度更新'),
-      ...(a.local_quota || a.web_quota ? [row(a.web_quota ? '官网账号' : '本机客户端',
-        isQoderAccount(app) ? '默认浏览器授权用于查汇总。积分包和到期日可用这张卡的官网窗口单独补读。' : a.web_quota
+      ...(a.local_quota || a.web_quota ? [row(isQoderAccount(app) ? 'Qoder 账号' : a.web_quota ? '官网账号' : '本机客户端',
+        isQoderAccount(app) ? '在默认浏览器授权后，这张卡可刷新汇总额度。逐包明细和到期日在官网查看，请核对网页当前登录的账号。' : a.web_quota
           ? '每个号一份独立会话（数据根 webprofile/<产品>/<账号>/），读出来的就是这个号的真数，跟本机客户端登的是谁无关；登一次即可。'
           : '直接解本机客户端自己存的积分（不联网、不改产品文件）；首次读绑定 userId 并校验，号不符就拒绝写入。',
         el('div', { class: 'ctlrow' },
@@ -6959,7 +6959,7 @@ function renderDetail() {
               ? [btn('修复重复绑定','sm',async () => {
                   if (await askConfirm('请选择这张卡实际所属的账号。确认新身份后会清除这张卡原有的额度缓存，保留档案目录。')) await qoderLogin(app,name,null,true);
                 })] : []),
-            ...(meta.quota_user_id ? [btn('补读官网逐包明细','sm',()=>webLogin(app,name))] : [])
+            btn('在默认浏览器查看官网明细', 'sm', () => run('qoder_open_usage', {app}))
           ] : a.web_quota ? [btn('登录官网', 'sm', () => webLogin(app, name),
             '只开这个号自己的官网窗口；登一次，之后刷新额度就带着这份会话去读')] : [])))] : []),
       row('截图识别', '官网才显示数的产品：截图识别成逐笔积分，核对后保存。浮窗开着时 Ctrl+V 直接贴，或用右边的「选图片…」',
@@ -9883,6 +9883,7 @@ async function qoderLogin(app,name,w=null,repair=false) {
   }
 }
 async function webLogin(app, name, uid) {
+  if (isQoderAccount(app)) return qoderLogin(app, name || '', name ? null : S.wizard);
   const r = await invoke('action', { payload: { action: 'web_login', app, name: name || '', user_id: uid || '' } })
     .catch((e) => ({ ok: false, msg: String(e) }));
   toast((r && r.msg) || '打不开官网登录窗口', !!(r && r.ok));
@@ -9911,10 +9912,7 @@ async function afterWebLogin(app, name, uid) {
       }
       if (!s || !s.signed_in) continue;
       toast('官网登录上了，正在自动读逐包额度…', true);
-      if (isQoderAccount(app) && name) {
-        const r = await invoke('action',{payload:{action:'web_fetch',app,name}});
-        readDone(app,name,r);
-      } else if (name) await refreshQuota(app, name);
+      if (name) await refreshQuota(app, name);
       else await wzLoadQuota(true);
       return;
     }

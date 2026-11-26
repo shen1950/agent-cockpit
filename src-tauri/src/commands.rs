@@ -362,7 +362,7 @@ pub fn spawn_refresh_all(app: &tauri::AppHandle) -> bool {
             // 免得两条路各写一遍、说法还不一样。这里**不拿** CMD_LOCK：
             // 整轮是分钟级的，拿着它界面上的其它动作全得排队。
             let r = if crate::qoder_account::supports(aid) {
-                reg::find_instance(aid,nm).map(|card|crate::qoder_account::refresh(aid,&card,false))
+                reg::find_instance(aid,nm).map(|card|crate::qoder_account::refresh(aid,&card))
                     .unwrap_or_else(||err("账号卡已删除"))
             } else { run_action("quota_refresh", aid, nm, &json!({}), &st) };
             let good = r["ok"].as_bool() == Some(true);
@@ -432,15 +432,9 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
     let name = payload["name"].as_str().unwrap_or("").to_string();
     if crate::qoder_account::supports(&app_id) {
         if let Some(result) = crate::qoder_account::action(&act,&app_id,&name,payload) { return Ok(result); }
-        if act=="web_session" {
+        if matches!(act.as_str(),"quota_refresh"|"pull_local") {
             return Ok(match reg::find_instance(&app_id,&name) {
-                Some(card)=>crate::webquota::qoder_session(&app_id,&card),
-                None=>json!({"closed":true}),
-            });
-        }
-        if matches!(act.as_str(),"quota_refresh"|"pull_local"|"web_fetch") {
-            return Ok(match reg::find_instance(&app_id,&name) {
-                Some(card) => crate::qoder_account::refresh(&app_id,&card,act=="web_fetch"),
+                Some(card) => crate::qoder_account::refresh(&app_id,&card),
                 None => err("请先创建账号卡，再读取这张卡的额度"),
             });
         }
@@ -3384,15 +3378,6 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
 
         "web_login" => {
             let aid = payload["app"].as_str().unwrap_or("").to_string();
-            if crate::qoder_account::supports(&aid) {
-                let nm = payload["name"].as_str().unwrap_or("");
-                let Some(card) = reg::find_instance(&aid,nm) else { return Some(err("找不到这张卡")); };
-                if card["quota_user_id"].as_str().unwrap_or("").is_empty() {return Some(err("请先在默认浏览器授权此卡"));}
-                if let Err(e)=crate::qoder_account::validate_pack(&aid,nm,card["quota_user_id"].as_str().unwrap_or("")) {
-                    return Some(err(e));
-                }
-                return Some(match crate::webquota::open_login(&aid,&card) {Ok(m)=>ok(m),Err(e)=>err(e)});
-            }
             // 每个号一份会话：开的是「这张卡自己的」窗口，不是全产品共用那一个
             match crate::webquota::open_login(&aid, &slot_meta_for(&aid, payload)) {
                 Ok(m) => ok(m),

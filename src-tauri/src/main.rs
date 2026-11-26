@@ -560,7 +560,7 @@ fn autofetch_once() {
                 // 只有"累计已用"的产品不进后台自动刷：它是全机共享的，自动写会把
                 // 同一个累计数灌进每个账号档案，多账号用户会被误导。要点就点。
                 if qoder_account::supports(&app_def.id) {
-                    let _ = qoder_account::refresh(&app_def.id, &meta, false);
+                    let _ = qoder_account::refresh(&app_def.id, &meta);
                     continue;
                 }
                 let data_dir = meta["data_dir"].as_str().unwrap_or("");

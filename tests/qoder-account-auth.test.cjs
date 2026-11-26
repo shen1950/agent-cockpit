@@ -64,3 +64,29 @@ test('identity mismatch from backend never reaches finish', async()=>{
   assert.ok(!f.calls.some(p=>p.action==='qoder_auth_finish'));
   assert.deepEqual(f.refreshed,[]);
 });
+
+const refreshSource = source.slice(source.indexOf('async function refreshQuota('), source.indexOf('const qoderLogins ='));
+for (const app of ['qoder', 'qoder-cn']) {
+  test(app + ' legacy card prompts for default browser only on confirmation', async () => {
+    for (const consent of [false, true]) {
+      const calls = [];
+      const context = {
+        isQoderAccount: id => id === app,
+        toast() {},
+        invoke: async (_, {payload}) => {
+          calls.push(payload.action);
+          return {ok: false, need_login: true};
+        },
+        askConfirm: async (message, options) => {
+          assert.match(message, /默认浏览器/);
+          assert.equal(options.okText, '打开默认浏览器');
+          return consent;
+        },
+        qoderLogin: async (id, name) => calls.push([id, name])
+      };
+      vm.runInNewContext(refreshSource, context);
+      await context.refreshQuota(app, '旧卡');
+      assert.deepEqual(calls, consent ? ['quota_refresh', [app, '旧卡']] : ['quota_refresh']);
+    }
+  });
+}

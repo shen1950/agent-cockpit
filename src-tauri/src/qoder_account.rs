@@ -1,5 +1,5 @@
 //! Qoder quota credentials belong to an account card, independently of the desktop client.
-use crate::{commands::cmd_guard, registry as reg, secrets, webquota};
+use crate::{commands::cmd_guard, registry as reg, secrets};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -423,6 +423,12 @@ pub fn action(act: &str, app: &str, name: &str, p: &Value) -> Option<Value> {
     }
     let id = s(p, "request");
     let r = match act {
+        "qoder_open_usage" => site(app).and_then(|(web, _, _)| {
+            crate::antigravity::open_browser(&format!("{web}/account/usage"))?;
+            Ok(json!({"ok":true,"msg":"已在默认浏览器打开官网用量页，请核对网页上的账号。"}))
+        }),
+        "web_login" | "web_fetch" => return Some(login()),
+        "web_session" => return Some(json!({"closed":true})),
         "qoder_auth_start" => start(app, name, s(p, "draft"), p["repair"] == true),
         "qoder_auth_poll" => poll(app, id),
         "qoder_auth_cancel" => {
@@ -556,14 +562,12 @@ impl Drop for Reading {
         reading().remove(&self.0);
     }
 }
-pub fn refresh(app: &str, meta: &Value, detail_only: bool) -> Value {
-    refresh_with(app, meta, detail_only, webquota::fetch, read_summary)
+pub fn refresh(app: &str, meta: &Value) -> Value {
+    refresh_with(app, meta, read_summary)
 }
 fn refresh_with(
     app: &str,
     meta: &Value,
-    detail_only: bool,
-    fetch_web: impl FnOnce(&str, &Value) -> Value,
     fetch_summary: impl FnOnce(&Target) -> Result<Value, Value>,
 ) -> Value {
     let name = s(meta, "name");
@@ -579,33 +583,15 @@ fn refresh_with(
     if let Err(e) = check_uid(&reg::load_instances(app), name, &target.uid, &target.uid) {
         return error(e);
     }
-    let try_web = detail_only || (target.key.is_empty() && webquota::has_profile(app, meta));
-    let mut detail = None;
-    if try_web {
-        let data = fetch_web(app, meta);
-        if data["ok"] != true {
-            return data;
-        }
-        if s(&data, "user_id") != target.uid {
-            return json!({"ok":false,"need_login":!detail_only,"msg":"官网窗口的账号与卡片不同，请重新授权这张卡。"});
-        }
-        detail = Some(data);
+    if target.key.is_empty() {
+        return login();
     }
-    let summary = if detail.is_none() {
-        if target.key.is_empty() {
-            return login();
-        }
-        match fetch_summary(&target) {
-            Ok(x) => Some(x),
-            Err(e) => return e,
-        }
-    } else {
-        None
+    let data = match fetch_summary(&target) {
+        Ok(data) => data,
+        Err(e) => return e,
     };
-    if let Some(data) = &summary {
-        if s(data, "user_id") != target.uid {
-            return error("汇总数据身份不符，保留原记录。");
-        }
+    if s(&data, "user_id") != target.uid {
+        return error("汇总数据身份不符，保留原记录。");
     }
     let _guard = cmd_guard();
     let mut latest = match target.current() {
@@ -615,25 +601,18 @@ fn refresh_with(
     if let Err(e) = check_uid(&reg::load_instances(app), name, &target.uid, &target.uid) {
         return error(e);
     }
-    let msg = if let Some(data) = detail {
-        latest = webquota::apply(&latest, &data);
-        format!("已更新「{name}」的额度及官网逐包明细")
-    } else if let Some(data) = summary {
-        latest["credits_left"] = data["left"].clone();
-        latest["credits_total"] = data["total"].clone();
-        latest["quota_fetched_at"] = json!(chrono::Utc::now().timestamp());
-        latest["quota_local"] = json!(true);
-        latest["quota_source"] = json!("server");
-        latest["quota_live_error"] = json!("");
-        if latest["quota_detail_source"] == "web" {
-            latest["expires_on"] = json!("");
-        }
-        latest["quota_detail_stale"] = json!(true);
-        latest["quota_web_error"] = json!("逐包明细可在账号设置中补读");
-        format!("已更新「{name}」的汇总额度，逐包明细保留上次结果。")
-    } else {
-        return error("没有取得额度");
-    };
+    latest["credits_left"] = data["left"].clone();
+    latest["credits_total"] = data["total"].clone();
+    latest["quota_fetched_at"] = json!(chrono::Utc::now().timestamp());
+    latest["quota_local"] = json!(true);
+    latest["quota_source"] = json!("server");
+    latest["quota_live_error"] = json!("");
+    if latest["quota_detail_source"] == "web" {
+        latest["expires_on"] = json!("");
+    }
+    latest["quota_detail_stale"] = json!(true);
+    latest["quota_web_error"] = json!("");
+    let msg = format!("已更新「{name}」的汇总额度。");
     match reg::save_instance_checked(app, &latest) {
         Ok(()) => json!({"ok":true,"msg":msg}),
         Err(e) => error(e),
@@ -685,20 +664,23 @@ mod tests {
             json!({"ok":true,"user_id":"b"}),
             json!({"ok":true}),
         ] {
-            let r = refresh_with(app, &a, true, |_, _| bad, |_| panic!("unexpected fallback"));
+            let r = refresh_with(app, &a, |_| if bad["ok"] == true { Ok(bad) } else { Err(bad) });
             assert_eq!(r["ok"], false);
             assert_eq!((stored("A"), stored("B")), initial);
         }
+        let profile = reg::base_dir().join("webprofile").join(app).join("b");
+        std::fs::create_dir_all(&profile).unwrap();
+        let r = refresh_with(app, &b, |_| panic!("legacy card requested quota before authorization"));
+        assert_eq!(r["need_login"], true);
+        assert_eq!((stored("A"), stored("B")), initial);
         let empty = json!({"name":"new","created":3});
         reg::save_instance_checked(app, &empty).unwrap();
-        let r = refresh_with(app, &empty, false, |_, _| panic!(), |_| panic!());
+        let r = refresh_with(app, &empty, |_| panic!());
         assert_eq!(r["need_login"], true);
         assert!(stored("new")["quota_user_id"].is_null());
         let r = refresh_with(
             app,
             &a,
-            false,
-            |_, _| panic!("device refresh opened WebView"),
             |_| Ok(json!({"user_id":"a","left":12,"total":20})),
         );
         let updated = stored("A");
@@ -713,7 +695,7 @@ mod tests {
         duplicate["quota_user_id"] = json!("a");
         reg::save_instance_checked(app, &duplicate).unwrap();
         assert_eq!(
-            refresh_with(app, &updated, false, |_, _| panic!(), |_| panic!())["ok"],
+            refresh_with(app, &updated, |_| panic!())["ok"],
             false
         );
         assert_eq!(stored("A"), updated);
@@ -721,8 +703,6 @@ mod tests {
         let r = refresh_with(
             app,
             &updated,
-            false,
-            |_, _| panic!(),
             |_| {
                 let mut replacement = updated.clone();
                 replacement["created"] = json!(999);

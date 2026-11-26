@@ -137,10 +137,13 @@ pub fn trae_group_alias(old: &str) -> Option<&'static str> {
 
 /// 支持官网取数的驾驶舱产品 id（界面据此决定摆不摆这个按钮）
 pub fn supports(app_id: &str) -> bool {
-    crate::local_quota::store_for(app_id).and_then(|s| site_for(s)).is_some()
+    store_of(app_id).ok().and_then(site_for).is_some()
 }
 
 fn store_of(app_id: &str) -> Result<&'static str, String> {
+    if crate::qoder_account::supports(app_id) {
+        return Err("请使用默认浏览器授权 Qoder 账号。".into());
+    }
     crate::local_quota::store_for(app_id)
         .ok_or_else(|| "这个程序还没有本机直读通道，也就没有对应的官网接口".to_string())
 }
@@ -209,12 +212,6 @@ fn slot_of(meta: &Value) -> String {
         }
         format!("{}-{:08x}", clean.trim_matches('-'), (h >> 32) as u32)
     }
-}
-
-/// 是否已有可复用的官网会话目录。检查时不会创建目录。
-pub fn has_profile(app_id: &str, meta: &Value) -> bool {
-    store_of(app_id).ok().is_some_and(|store| crate::registry::base_dir()
-        .join("webprofile").join(store).join(slot_of(meta)).is_dir())
 }
 
 fn web_profile(store: &str, slot: &str) -> PathBuf {
@@ -459,24 +456,6 @@ pub fn has_session(app_id: &str, meta: &Value) -> bool {
             .map(|(_, c)| !c.trim().is_empty())
             .unwrap_or(false),
     }
-}
-
-/// 逐包登录窗口的轮询只使用已打开的窗口。服务端确认身份后才通知前端取数。
-pub fn qoder_session(app_id:&str,meta:&Value)->Value {
-    let Ok(store)=store_of(app_id) else {return json!({"closed":true})};
-    let slot=slot_of(meta);
-    let label=label_for(store,&slot);
-    if app_handle().ok().and_then(|a|a.get_webview_window(&label)).is_none(){
-        return json!({"closed":true});
-    }
-    let Ok((host,cookie))=cookie_of(store,&slot,false) else {return json!({"signed_in":false})};
-    let Some(site)=site_for(store) else {return json!({"signed_in":false})};
-    let hdr=format!("{}={}",site.session_cookie,cookie);
-    // The usage endpoint carries the same immutable ID checked again at write time.
-    let detail=get_json(&format!("https://{host}/api/v2/me/usages/big_model_credits"),&hdr,&site.usage_page(&host));
-    let expected=meta["quota_user_id"].as_str().unwrap_or("");
-    let found=detail.ok().and_then(|v|v["user_id"].as_str().map(str::to_owned)).unwrap_or_default();
-    json!({"signed_in":!expected.is_empty() && found==expected,"wrong_account":!found.is_empty() && found!=expected})
 }
 
 /// 妙手用：读这个号窗口里**整罐** cookie（不猜单枚名字），拼成 Cookie 头。
@@ -1982,7 +1961,13 @@ mod tests {
         assert!(site_for("workbuddy").is_none());
         assert!(!supports("workbuddy"));
         assert!(!supports("workbuddy-intl"));
-        assert!(supports("qoder-cn"));
+        for app in ["qoder-cn", "qoder"] {
+            assert!(!supports(app));
+            assert!(store_of(app).is_err());
+            assert!(!has_session(app, &json!({})));
+            assert!(open_login(app, &json!({})).unwrap_err().contains("默认浏览器"));
+        }
+        assert!(supports("catpaw"));
     }
 
     /// 妙手会话存档：存 → 读 → 过期 → 删除，四条路径都要对。
