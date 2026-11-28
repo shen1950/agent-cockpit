@@ -30,7 +30,7 @@ const PERKS = [
 ];
 
 const INVITES = [
-  { id: 'i1', kind: 'invite', app: 'qoder-cn', app_name: 'Qoder CN', name: '任璐的账号 A', title: '改绑前的旧名', detail: '两人各得 3 天会员', url: 'https://example.test/r/' + 'abcdef0123456789'.repeat(24), ends_on: '', daily: false, days_left: null, live: true },
+  { id: 'i1', kind: 'invite', app: 'qoder-cn', app_name: 'Qoder CN', name: '任璐的账号 A', title: '改绑前的旧名', detail: '两人各得 3 天会员', url: 'https://example.test/r/' + 'abcdef0123456789'.repeat(24) + '?inviteCode=A%2BB&utm_source=copy_link#join', ends_on: '', daily: false, days_left: null, live: true },
 ];
 
 async function seed(page) {
@@ -199,6 +199,25 @@ async function verifyPage(page, base) {
       value: { writeText: async text => { window.copiedInvite = text; } } }));
     await copy.click();
     assert.equal(await page.evaluate(() => window.copiedInvite), INVITES[0].url);
+    if (width === 720) {
+      const expected = INVITES[0].url;
+      await page.evaluate(() => {
+        window.__TAURI_INTERNALS__ = {};
+        const original = invoke;
+        window.inviteCalls = [];
+        invoke = (cmd, args) => {
+          if (args?.payload?.action !== 'open_invite_link') return original(cmd, args);
+          window.inviteCalls.push([cmd, args.payload.url]);
+          return Promise.resolve({ ok: true });
+        };
+      });
+      const link = inviteRow.getByRole('link');
+      await link.click();
+      await link.click({ modifiers: ['Control'] });
+      assert.deepEqual(await page.evaluate(() => window.inviteCalls), [['action', expected], ['action', expected]]);
+      assert.equal(page.context().pages().length, 1, '桌面模式不应额外打开 WebView 页面');
+      await page.evaluate(() => { delete window.__TAURI_INTERNALS__; });
+    }
 
     // 开着邀请的「添加」表单去点某条福利的「编辑」：必须能切过去。
     // formSig 少带 kind 的话这里会被护栏吃掉，表现为「点了没反应」。

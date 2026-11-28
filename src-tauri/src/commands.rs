@@ -3248,6 +3248,17 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
         }
 
         // 福利活动与邀请链接共用一份 perks.json，靠 kind 区分（官方都没接口，手动记一条）
+        "open_invite_link" => {
+            let url = payload["url"].as_str().and_then(|s| tauri::Url::parse(s).ok());
+            match url.filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) {
+                Some(u) => match crate::antigravity::open_browser(u.as_str()) {
+                    Ok(()) => ok("已在默认浏览器打开邀请链接"),
+                    Err(message) => err(message),
+                },
+                None => err("邀请链接需要完整的 HTTP 或 HTTPS 网页地址"),
+            }
+        }
+
         "perk_save" => {
             let p = &payload["perk"];
             match reg::change_perks(|rows| reg::put_perk(rows, p)) {
@@ -3751,7 +3762,7 @@ mod tests {
         for act in [
             "storage_report", "vault_state", "storage_rollback", "ai_list_models",
             "key_upsert", "key_delete", "key_test", "key_models", "key_fetch_quota",
-            "key_probe_models", "key_dedup_scan", "perk_save", "proxy_members", "proxy_providers",
+            "key_probe_models", "key_dedup_scan", "perk_save", "open_invite_link", "proxy_members", "proxy_providers",
             "proxy_provider_upsert", "proxy_provider_delete", "proxy_provider_set_enabled",
             "proxy_models_list",
             "delete_backup", "kill_pids",
@@ -3771,6 +3782,9 @@ mod tests {
         let p = json!({ "action": "key_delete_batch", "ids": [] });
         assert_eq!(app_free("key_delete_batch", &p, &st).unwrap()["ok"], json!(false));
         assert!(app_free("launch", &json!({}), &st).is_none(), "产品动作要交回主分发");
+        for url in ["file:///C:/demo.txt", "mailto:test@example.test", "/invite", "邀请码"] {
+            assert_eq!(app_free("open_invite_link", &json!({"url":url}), &st).unwrap()["ok"], false);
+        }
     }
 
     #[test]

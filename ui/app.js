@@ -4062,6 +4062,26 @@ function perkForm(item, kind) {
   return form;
 }
 
+function inviteLink(url) {
+  let href;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') href = parsed.href;
+  } catch { /* 旧记录中可能只有邀请码，保留文字供复制。 */ }
+  if (!href) return el('span', { class: 'plink', title: '请编辑为完整的网页地址后再打开' }, url);
+  const link = el('a', { class: 'plink', href, target: '_blank', rel: 'noopener noreferrer',
+    title: '在默认浏览器中打开邀请链接' }, url);
+  link.addEventListener('click', async (event) => {
+    if (!window.__TAURI_INTERNALS__) return;
+    event.preventDefault();
+    try {
+      const r = await invoke('action', { payload: { action: 'open_invite_link', url: href } });
+      if (!r.ok) toast(r.msg, false);
+    } catch (error) { toast(`打开邀请链接失败：${error}`, false); }
+  });
+  return link;
+}
+
 function renderPerks(d) {
   const host = $('perks-list');
   if (!host) return;
@@ -4129,7 +4149,7 @@ function renderPerks(d) {
         el('span', { class: 'pag' }, p.app_name || '通用'),
         el('b', { title: p.name }, p.name),
         (p.url || p.detail || gone) ? el('div', { class: 'pbody' },
-          p.url ? el('a', { class: 'plink', href: p.url, target: '_blank', rel: 'noreferrer', title: p.url }, p.url) : null,
+          p.url ? inviteLink(p.url) : null,
           p.detail ? el('span', { class: 'pd', title: p.detail }, p.detail) : null,
           gone ? el('span', { class: 'pd', title: '这个账号已经改名或删除了。链接本身通常还能用，可以在这里改绑账号或者直接删掉。' }, '账号已不存在') : null)
         : null),
