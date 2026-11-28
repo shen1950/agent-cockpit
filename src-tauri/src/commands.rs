@@ -432,7 +432,7 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
     let name = payload["name"].as_str().unwrap_or("").to_string();
     if crate::qoder_account::supports(&app_id) {
         if let Some(result) = crate::qoder_account::action(&act,&app_id,&name,payload) { return Ok(result); }
-        if matches!(act.as_str(),"quota_refresh"|"pull_local") {
+        if matches!(act.as_str(),"quota_refresh"|"pull_local"|"web_fetch") {
             return Ok(match reg::find_instance(&app_id,&name) {
                 Some(card) => crate::qoder_account::refresh(&app_id,&card),
                 None => err("请先创建账号卡，再读取这张卡的额度"),

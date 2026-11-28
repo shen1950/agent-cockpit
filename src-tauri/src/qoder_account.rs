@@ -1,5 +1,5 @@
 //! Qoder quota credentials belong to an account card, independently of the desktop client.
-use crate::{commands::cmd_guard, registry as reg, secrets};
+use crate::{commands::cmd_guard, registry as reg, secrets, webquota};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -11,21 +11,6 @@ pub fn supports(app: &str) -> bool {
     matches!(app, "qoder" | "qoder-cn")
 }
 
-fn site(app: &str) -> Result<(&'static str, &'static str, &'static str), String> {
-    match app {
-        "qoder" => Ok((
-            "https://qoder.com",
-            "https://openapi.qoder.sh",
-            "732aef47-9cf2-46a2-95fe-4cebb5d0d1fa",
-        )),
-        "qoder-cn" => Ok((
-            "https://qoder.cn",
-            "https://openapi.qoder.com.cn",
-            "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
-        )),
-        _ => Err("此产品不支持 Qoder 授权".into()),
-    }
-}
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("").trim()
 }
@@ -33,7 +18,7 @@ fn error(msg: impl Into<String>) -> Value {
     json!({"ok":false,"msg":msg.into()})
 }
 fn login() -> Value {
-    json!({"ok":false,"need_login":true,"msg":"请在默认浏览器中授权这张卡的 Qoder 账号。"})
+    json!({"ok":false,"need_login":true,"msg":"请在这张卡的官网窗口登录 Qoder。"})
 }
 
 fn check_uid(cards: &[Value], name: &str, expected: &str, uid: &str) -> Result<(), String> {
@@ -90,6 +75,7 @@ struct Target {
     name: String,
     created: Value,
     key: String,
+    slot: String,
     uid: String,
     draft: String,
 }
@@ -101,6 +87,7 @@ impl Target {
             name: name.into(),
             created: card["created"].clone(),
             key: s(card, "qoder_card_id").into(),
+            slot: s(card, "quota_web_slot").into(),
             uid: s(card, "quota_user_id").into(),
             draft: draft.into(),
         }
@@ -119,19 +106,17 @@ impl Target {
 #[derive(Clone)]
 struct Flow {
     target: Target,
-    verifier: String,
+    window: Value,
     expires: Instant,
     repair: bool,
     grant: Option<Value>,
-    issued: Option<Value>,
 }
 fn flows() -> std::sync::MutexGuard<'static, HashMap<String, Flow>> {
     static FLOWS: OnceLock<Mutex<HashMap<String, Flow>>> = OnceLock::new();
-    let mut map = FLOWS
+    let map = FLOWS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    map.retain(|_, f| f.expires > Instant::now());
     map
 }
 fn uuid() -> Result<String, String> {
@@ -146,10 +131,6 @@ fn uuid() -> Result<String, String> {
     ))
 }
 fn start(app: &str, name: &str, draft: &str, repair: bool) -> Result<Value, String> {
-    let (web, _, client) = site(app)?;
-    if !secrets::available() {
-        return Err("请先解锁凭据保管箱".into());
-    }
     let _guard = cmd_guard();
     let target = if name.is_empty() {
         if draft.is_empty() || draft.len() > 100 {
@@ -173,135 +154,88 @@ fn start(app: &str, name: &str, draft: &str, repair: bool) -> Result<Value, Stri
         }
         Target::new(app, name, &card, "")
     };
-    let verifier = crate::remote::random_hex(48)?;
-    let challenge = secrets::b64_encode(&crate::wbproxy::sha256(verifier.as_bytes()))
-        .trim_end_matches('=')
-        .replace('+', "-")
-        .replace('/', "_");
-    let nonce = uuid()?;
-    let url=format!("{web}/device/selectAccounts?challenge={challenge}&challenge_method=S256&nonce={nonce}&machine_id={}&client_id={client}",uuid()?);
+    let expired: Vec<_> = flows()
+        .iter()
+        .filter(|(_, f)| f.expires <= Instant::now())
+        .map(|(id, _)| id.clone())
+        .collect();
+    for old in expired {
+        forget(&old);
+    }
+    let id = uuid()?;
+    let mut window = if name.is_empty() {
+        json!({})
+    } else {
+        target.current()?
+    };
+    if name.is_empty() || repair {
+        let seed = json!([app, name, draft, target.created, target.uid, repair]).to_string();
+        let digest = crate::wbproxy::sha256(seed.as_bytes());
+        let suffix: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        window["quota_web_slot"] = json!(format!("login-{suffix}"));
+    } else {
+        check_window(app, &window)?;
+    }
+    let window = json!({"name":name,"quota_account":s(&window,"quota_account"),"quota_web_host":s(&window,"quota_web_host"),"quota_web_slot":webquota::slot_of(&window)});
+    let msg = webquota::open_login(app, &window)?;
     let mut sessions = flows();
     sessions.retain(|_, f| f.target != target);
-    crate::antigravity::open_browser(&url)?;
     sessions.insert(
-        nonce.clone(),
+        id.clone(),
         Flow {
             target,
-            verifier,
+            window,
             expires: Instant::now() + Duration::from_secs(300),
             repair,
             grant: None,
-            issued: None,
         },
     );
-    Ok(json!({"ok":true,"request":nonce,"msg":"请在默认浏览器中选择并授权账号。"}))
+    Ok(json!({"ok":true,"request":id,"msg":msg}))
 }
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
-            .build()
-    })
-}
-fn api(url: &str) -> ureq::Request {
-    agent()
-        .get(url)
-        .set("Accept", "application/json")
-        .set("User-Agent", "Qoder")
-}
-fn decode(r: ureq::Response) -> Result<Value, String> {
-    r.into_json()
-        .map_err(|_| "Qoder 返回了无法解析的响应".into())
-}
-fn http_error(e: ureq::Error) -> String {
-    match e {
-        ureq::Error::Status(n, _) => format!("Qoder 服务返回 HTTP {n}"),
-        _ => "无法连接 Qoder 服务，请重试。".into(),
+
+fn check_window(app: &str, card: &Value) -> Result<(), String> {
+    let slot = webquota::slot_of(card);
+    if reg::load_instances(app).iter().any(|other| {
+        s(other, "name") != s(card, "name") && webquota::slot_of(other).eq_ignore_ascii_case(&slot)
+    }) {
+        return Err("这张卡的官网会话目录与另一张卡重复，请先修复绑定。".into());
     }
+    Ok(())
 }
-fn transient(e: &ureq::Error) -> bool {
-    matches!(
-        e,
-        ureq::Error::Transport(_) | ureq::Error::Status(429 | 500..=599, _)
-    )
-}
-fn user_info(host: &str, token: &str) -> Result<Value, ureq::Error> {
-    let r = api(&format!("{host}/api/v1/userinfo"))
-        .set("Authorization", &format!("Bearer {token}"))
-        .call()?;
-    Ok(r.into_json().unwrap_or(Value::Null))
-}
-fn confirmed_uid(user: &Value, issued: &Value) -> Result<String, String> {
-    fn id(v: &Value) -> Option<String> {
-        match v {
-            Value::String(x) if !x.trim().is_empty() => Some(x.trim().into()),
-            Value::Number(n) => Some(n.to_string()),
-            _ => None,
-        }
-    }
-    if !user.is_object() {
-        return Err("Qoder 未返回身份信息".into());
-    }
-    let me = ["id", "user_id", "uid"].iter().find_map(|k| id(&user[k]));
-    let token_uid = id(&issued["user_id"]);
-    if me.is_some() && token_uid.is_some() && me != token_uid {
-        return Err("Qoder 返回了不一致的账号身份".into());
-    }
-    me.or(token_uid).ok_or_else(|| "Qoder 未确认账号 ID".into())
-}
+
 fn poll(app: &str, id: &str) -> Result<Value, String> {
-    let flow = flows()
+    let f = flows()
         .get(id)
         .filter(|f| f.target.app == app)
         .cloned()
-        .ok_or("授权已取消或过期")?;
-    if let Some(g) = flow.grant {
-        return Ok(json!({"ok":true,"account":g["account"],"user_id":g["uid"]}));
+        .ok_or("登录已取消或超时")?;
+    if f.expires <= Instant::now() {
+        forget(id);
+        return Err("官网登录已超时".into());
     }
-    let (_, host, _) = site(app)?;
-    let pending = || Ok(json!({"ok":true,"pending":true}));
-    let dt = if let Some(dt) = flow.issued {
-        dt
-    } else {
-        let response = api(&format!("{host}/api/v1/deviceToken/poll"))
-            .query("nonce", id)
-            .query("verifier", &flow.verifier)
-            .query("challenge_method", "S256")
-            .call();
-        let data = match response {
-            Ok(r) if matches!(r.status(), 202 | 204) => return pending(),
-            Ok(r) => decode(r)?,
-            Err(ureq::Error::Status(404, _)) => return pending(),
-            Err(e) if transient(&e) => return pending(),
-            Err(e) => return Err(http_error(e)),
-        };
-        if s(&data, "token").is_empty() {
-            return pending();
+    let data = match f.grant {
+        Some(data) => data,
+        None => {
+            let data = webquota::qoder_login_result(app, &f.window);
+            if data["need_login"] == true {
+                return Ok(json!({"ok":true,"pending":true}));
+            }
+            if data["ok"] != true {
+                return Err(s(&data, "msg").to_owned());
+            }
+            if let Err(msg) = validate_candidate(
+                app,
+                &f.target.name,
+                if f.repair { "" } else { &f.target.uid },
+                s(&data, "user_id"),
+            ) {
+                return Ok(json!({"ok":true,"pending":true,"msg":msg}));
+            }
+            flows().get_mut(id).ok_or("登录已取消")?.grant = Some(data.clone());
+            data
         }
-        flows().get_mut(id).ok_or("授权已取消")?.issued = Some(data.clone());
-        data
     };
-    let token = s(&dt, "token");
-    let user = match user_info(host, token) {
-        Ok(u) => u,
-        Err(e) if transient(&e) => return pending(),
-        Err(e) => return Err(http_error(e)),
-    };
-    let uid = confirmed_uid(&user, &dt)?;
-    let account = user["name"]
-        .as_str()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or(&uid);
-    let grant =
-        json!({"token":token,"refresh_token":dt["refresh_token"],"uid":uid,"account":account});
-    let mut sessions = flows();
-    let live = sessions.get_mut(id).ok_or("授权已取消或过期")?;
-    let expected = if live.repair { "" } else { &live.target.uid };
-    validate_candidate(app, &live.target.name, expected, &uid)?;
-    live.grant = Some(grant);
-    Ok(json!({"ok":true,"user_id":uid,"account":account}))
+    Ok(json!({"ok":true,"user_id":data["user_id"],"account":data["account"]}))
 }
 fn access_key(app: &str, key: &str) -> String {
     format!("qoder-device/{app}/{key}")
@@ -313,25 +247,12 @@ pub fn discard_secret(app: &str, id: &str) -> Result<(), String> {
     secrets::remove(&access_key(app, id));
     secrets::flush()
 }
-fn save_secret(app: &str, id: &str, g: &Value) -> Result<(), String> {
-    let key = access_key(app, id);
-    let previous = secrets::get(&key);
-    if !secrets::put(&key, &g.to_string()) {
-        return Err("请先解锁凭据保管箱".into());
-    }
-    if let Err(e) = secrets::flush() {
-        if let Some(old) = previous {
-            secrets::put(&key, &old);
-        } else {
-            secrets::remove(&key);
-        }
-        return Err(e);
-    }
-    Ok(())
-}
 // Called under CMD_LOCK, including draft validation immediately before creating a card.
 fn verified(app: &str, id: &str, name: &str, draft: &str) -> Result<(Flow, Value), String> {
     let f = flows().get(id).cloned().ok_or("授权已过期，请重新登录")?;
+    if f.expires <= Instant::now() {
+        return Err("请重新登录官网".into());
+    }
     if f.target.app != app
         || f.target.root != reg::base_dir()
         || f.target.name != name
@@ -344,7 +265,7 @@ fn verified(app: &str, id: &str, name: &str, draft: &str) -> Result<(Flow, Value
         app,
         name,
         if f.repair { "" } else { &f.target.uid },
-        s(&g, "uid"),
+        s(&g, "user_id"),
     )?;
     Ok((f, g))
 }
@@ -368,27 +289,9 @@ pub fn validate_draft(app: &str, p: &Value) -> Result<(), String> {
     }
     Ok(())
 }
-fn attach(app: &str, meta: &mut Value, id: &str, g: &Value) -> Result<(), String> {
-    let old = s(meta, "quota_user_id").to_owned();
-    if !old.is_empty() && old != s(g, "uid") {
-        let obj = meta.as_object_mut().ok_or("账号卡无效")?;
-        obj.retain(|k, _| {
-            matches!(
-                k.as_str(),
-                "quota_url" | "quota_path" | "quota_adapter" | "quota_headers"
-            ) || !k.starts_with("quota_")
-                && !matches!(
-                    k.as_str(),
-                    "credits" | "credits_left" | "credits_total" | "expires_on"
-                )
-        });
-        meta["quota_web_slot"] = json!(id);
-    }
-    save_secret(app, id, g)?;
-    meta["qoder_card_id"] = json!(id);
-    meta["quota_user_id"] = g["uid"].clone();
-    meta["quota_account"] = g["account"].clone();
-    Ok(())
+fn attach(meta: &mut Value, data: &Value) {
+    *meta = webquota::apply(meta, data);
+    meta["quota_web_host"] = data["host"].clone();
 }
 pub fn attach_draft(app: &str, p: &Value, meta: &mut Value) -> Result<(), String> {
     let id = s(p, "qoder_request");
@@ -396,25 +299,36 @@ pub fn attach_draft(app: &str, p: &Value, meta: &mut Value) -> Result<(), String
         return Ok(());
     }
     let (_, g) = verified(app, id, "", s(p, "qoder_draft"))?;
-    attach(app, meta, id, &g)
+    attach(meta, &g);
+    Ok(())
 }
 pub fn forget(id: &str) {
-    flows().remove(id);
+    let flow = flows().remove(id);
+    if let Some(f) = flow {
+        webquota::close_qoder_window(&f.target.app, &f.window);
+    }
 }
 fn finish(app: &str, name: &str, id: &str) -> Result<Value, String> {
     let _guard = cmd_guard();
     let (f, g) = verified(app, id, name, "")?;
     let mut meta = f.target.current()?;
-    attach(app, &mut meta, id, &g)?;
-    if let Err(e) = reg::save_instance_checked(app, &meta) {
-        discard_secret(app, id)?;
-        return Err(e);
+    if f.repair && !f.target.uid.is_empty() && f.target.uid != s(&g, "user_id") {
+        if let Some(o) = meta.as_object_mut() {
+            o.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "quota_url" | "quota_path" | "quota_adapter" | "quota_headers"
+                ) || (!k.starts_with("quota_")
+                    && !matches!(
+                        k.as_str(),
+                        "credits" | "credits_left" | "credits_total" | "expires_on"
+                    ))
+            });
+        }
     }
+    attach(&mut meta, &g);
+    reg::save_instance_checked(app, &meta)?;
     forget(id);
-    if !f.target.key.is_empty() && f.target.key != id {
-        secrets::remove(&access_key(app, &f.target.key));
-        secrets::flush()?;
-    }
     Ok(json!({"ok":true,"msg":"账号授权已保存"}))
 }
 pub fn action(act: &str, app: &str, name: &str, p: &Value) -> Option<Value> {
@@ -423,11 +337,7 @@ pub fn action(act: &str, app: &str, name: &str, p: &Value) -> Option<Value> {
     }
     let id = s(p, "request");
     let r = match act {
-        "qoder_open_usage" => site(app).and_then(|(web, _, _)| {
-            crate::antigravity::open_browser(&format!("{web}/account/usage"))?;
-            Ok(json!({"ok":true,"msg":"已在默认浏览器打开官网用量页，请核对网页上的账号。"}))
-        }),
-        "web_login" | "web_fetch" => return Some(login()),
+        "web_login" => start(app, name, "", false),
         "web_session" => return Some(json!({"closed":true})),
         "qoder_auth_start" => start(app, name, s(p, "draft"), p["repair"] == true),
         "qoder_auth_poll" => poll(app, id),
@@ -442,114 +352,6 @@ pub fn action(act: &str, app: &str, name: &str, p: &Value) -> Option<Value> {
     Some(r.unwrap_or_else(error))
 }
 
-fn totals(env: &Value) -> Result<(f64, f64), String> {
-    if env["displayMode"] != "qoder" {
-        return Err("此账号的接口没有个人积分汇总".into());
-    }
-    let u = &env["qoderUsage"];
-    let mut total = 0.;
-    let mut left = 0.;
-    let mut seen = false;
-    for (key, alias) in [
-        ("userQuota", "user_quota"),
-        ("addOnQuota", "add_on_quota"),
-        ("orgResourcePackage", "org_resource_package"),
-    ] {
-        let Some(p) = u.get(key).or_else(|| u.get(alias)).filter(|v| !v.is_null()) else {
-            continue;
-        };
-        let cap = p["total"]
-            .as_f64()
-            .or_else(|| p["cap"].as_f64())
-            .ok_or("缺少积分上限")?;
-        let rem = p["remaining"]
-            .as_f64()
-            .or_else(|| p["used"].as_f64().map(|used| cap - used))
-            .or_else(|| (cap == 0.).then_some(0.))
-            .ok_or("缺少剩余积分")?;
-        if cap < 0. || rem < 0. || rem > cap {
-            return Err("Qoder 返回的额度超出范围".into());
-        }
-        seen = true;
-        total += cap;
-        left += rem;
-    }
-    if !seen {
-        return Err("Qoder 未返回可识别的积分池".into());
-    }
-    Ok((left, total))
-}
-fn usage(host: &str, token: &str) -> Result<ureq::Response, ureq::Error> {
-    api(&format!("{host}/sash/api/v2/me/usage"))
-        .set("Cosy-ClientType", "10")
-        .set("Authorization", &format!("Bearer {token}"))
-        .call()
-}
-fn read_summary(target: &Target) -> Result<Value, Value> {
-    let (_, host, _) = site(&target.app).map_err(error)?;
-    if !secrets::available() {
-        return Err(error("请先解锁凭据保管箱"));
-    }
-    let raw = secrets::get(&access_key(&target.app, &target.key)).ok_or_else(login)?;
-    let mut grant: Value = serde_json::from_str(&raw).map_err(|_| error("授权记录无法读取"))?;
-    if s(&grant, "uid") != target.uid {
-        return Err(error("保存的授权与卡片身份不符"));
-    }
-    let persist = |grant: &Value| {
-        let _guard = cmd_guard();
-        target.current().map_err(error)?;
-        save_secret(&target.app, &target.key, grant).map_err(error)
-    };
-    // A rotation consumes the previous refresh token. Keep the new pair in the
-    // vault until its identity can be checked, even if userinfo is temporarily down.
-    let mut renewed = false;
-    let env = loop {
-        if let Some(pair) = grant.get("pending").cloned() {
-            let token = s(&pair, "token");
-            let user = match user_info(host, token) {
-                Ok(v) => v,
-                Err(ureq::Error::Status(401 | 403, _)) => return Err(login()),
-                Err(e) => return Err(error(http_error(e))),
-            };
-            if confirmed_uid(&user, &pair).map_err(error)? != target.uid {
-                return Err(error("续期账号与卡片不符，请重新授权"));
-            }
-            grant["token"] = pair["token"].clone();
-            grant["refresh_token"] = pair["refresh_token"].clone();
-            grant.as_object_mut().unwrap().remove("pending");
-            persist(&grant)?;
-            renewed = true;
-        }
-        match usage(host, s(&grant, "token")) {
-            Ok(r) => break decode(r).map_err(error)?,
-            Err(ureq::Error::Status(401, _))
-                if !renewed && !s(&grant, "refresh_token").is_empty() => {}
-            Err(ureq::Error::Status(401, _)) => return Err(login()),
-            Err(e) => return Err(error(http_error(e))),
-        }
-        let response = agent()
-            .post(&format!("{host}/api/v1/deviceToken/refresh"))
-            .send_json(json!({"refresh_token":grant["refresh_token"]}));
-        let pair = match response {
-            Ok(r) => decode(r).map_err(error)?,
-            Err(ureq::Error::Status(401 | 403, _)) => return Err(login()),
-            Err(e) => return Err(error(http_error(e))),
-        };
-        let token = pair["token"]
-            .as_str()
-            .or(pair["device_token"].as_str())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| error("Qoder 未返回新授权"))?;
-        if s(&pair, "refresh_token").is_empty() {
-            return Err(error("Qoder 未返回续期凭据"));
-        }
-        grant["pending"] =
-            json!({"token":token,"refresh_token":pair["refresh_token"],"user_id":pair["user_id"]});
-        persist(&grant)?;
-    };
-    let (left, total) = totals(&env).map_err(error)?;
-    Ok(json!({"left":left,"total":total,"user_id":target.uid}))
-}
 struct Reading((String, String));
 fn reading() -> std::sync::MutexGuard<'static, std::collections::HashSet<(String, String)>> {
     static SET: OnceLock<Mutex<std::collections::HashSet<(String, String)>>> = OnceLock::new();
@@ -563,12 +365,19 @@ impl Drop for Reading {
     }
 }
 pub fn refresh(app: &str, meta: &Value) -> Value {
-    refresh_with(app, meta, read_summary)
+    refresh_with(app, meta, |_| {
+        let data = webquota::fetch(app, meta);
+        if data["ok"] == true {
+            Ok(data)
+        } else {
+            Err(data)
+        }
+    })
 }
 fn refresh_with(
     app: &str,
     meta: &Value,
-    fetch_summary: impl FnOnce(&Target) -> Result<Value, Value>,
+    fetch_web: impl FnOnce(&Target) -> Result<Value, Value>,
 ) -> Value {
     let name = s(meta, "name");
     let target = Target::new(app, name, meta, "");
@@ -583,15 +392,15 @@ fn refresh_with(
     if let Err(e) = check_uid(&reg::load_instances(app), name, &target.uid, &target.uid) {
         return error(e);
     }
-    if target.key.is_empty() {
-        return login();
+    if let Err(e) = check_window(app, meta) {
+        return error(e);
     }
-    let data = match fetch_summary(&target) {
+    let data = match fetch_web(&target) {
         Ok(data) => data,
         Err(e) => return e,
     };
     if s(&data, "user_id") != target.uid {
-        return error("汇总数据身份不符，保留原记录。");
+        return json!({"ok":false,"need_login":true,"msg":"官网窗口登录的账号与这张卡不符，已保留原记录。"});
     }
     let _guard = cmd_guard();
     let mut latest = match target.current() {
@@ -601,18 +410,11 @@ fn refresh_with(
     if let Err(e) = check_uid(&reg::load_instances(app), name, &target.uid, &target.uid) {
         return error(e);
     }
-    latest["credits_left"] = data["left"].clone();
-    latest["credits_total"] = data["total"].clone();
-    latest["quota_fetched_at"] = json!(chrono::Utc::now().timestamp());
-    latest["quota_local"] = json!(true);
-    latest["quota_source"] = json!("server");
-    latest["quota_live_error"] = json!("");
-    if latest["quota_detail_source"] == "web" {
-        latest["expires_on"] = json!("");
+    if let Err(e) = check_window(app, &latest) {
+        return error(e);
     }
-    latest["quota_detail_stale"] = json!(true);
-    latest["quota_web_error"] = json!("");
-    let msg = format!("已更新「{name}」的汇总额度。");
+    attach(&mut latest, &data);
+    let msg = format!("已更新「{name}」的官网逐包额度");
     match reg::save_instance_checked(app, &latest) {
         Ok(()) => json!({"ok":true,"msg":msg}),
         Err(e) => error(e),
@@ -664,13 +466,15 @@ mod tests {
             json!({"ok":true,"user_id":"b"}),
             json!({"ok":true}),
         ] {
-            let r = refresh_with(app, &a, |_| if bad["ok"] == true { Ok(bad) } else { Err(bad) });
+            let r = refresh_with(
+                app,
+                &a,
+                |_| if bad["ok"] == true { Ok(bad) } else { Err(bad) },
+            );
             assert_eq!(r["ok"], false);
             assert_eq!((stored("A"), stored("B")), initial);
         }
-        let profile = reg::base_dir().join("webprofile").join(app).join("b");
-        std::fs::create_dir_all(&profile).unwrap();
-        let r = refresh_with(app, &b, |_| panic!("legacy card requested quota before authorization"));
+        let r = refresh_with(app, &b, |_| Err(login()));
         assert_eq!(r["need_login"], true);
         assert_eq!((stored("A"), stored("B")), initial);
         let empty = json!({"name":"new","created":3});
@@ -678,50 +482,34 @@ mod tests {
         let r = refresh_with(app, &empty, |_| panic!());
         assert_eq!(r["need_login"], true);
         assert!(stored("new")["quota_user_id"].is_null());
-        let r = refresh_with(
-            app,
-            &a,
-            |_| Ok(json!({"user_id":"a","left":12,"total":20})),
-        );
+        let r = refresh_with(app, &a, |_| {
+            Ok(
+                json!({"user_id":"a","account":"A","slot":"a","left":12,"total":20,"groups":[],"portions":[{"left":12}]}),
+            )
+        });
         let updated = stored("A");
         assert_eq!(r["ok"], true);
         assert_eq!(updated["credits_left"], 12);
         assert_eq!(updated["quota_user_id"], "a");
-        assert_eq!(updated["credits"], a["credits"]);
-        assert_eq!(updated["quota_detail_at"], 100);
-        assert_eq!(updated["expires_on"], "");
+        assert_eq!(updated["credits"][0]["left"], 12);
+        assert!(updated["quota_detail_at"].as_f64().unwrap() > 100.);
+        assert_eq!(updated["quota_detail_source"], "web");
         assert_eq!(stored("B"), initial.1);
         let mut duplicate = b.clone();
         duplicate["quota_user_id"] = json!("a");
         reg::save_instance_checked(app, &duplicate).unwrap();
-        assert_eq!(
-            refresh_with(app, &updated, |_| panic!())["ok"],
-            false
-        );
+        assert_eq!(refresh_with(app, &updated, |_| panic!())["ok"], false);
         assert_eq!(stored("A"), updated);
         reg::save_instance_checked(app, &b).unwrap();
-        let r = refresh_with(
-            app,
-            &updated,
-            |_| {
-                let mut replacement = updated.clone();
-                replacement["created"] = json!(999);
-                replacement["credits_left"] = json!(77);
-                reg::save_instance_checked(app, &replacement).unwrap();
-                Ok(json!({"user_id":"a","left":0,"total":20}))
-            },
-        );
+        let r = refresh_with(app, &updated, |_| {
+            let mut replacement = updated.clone();
+            replacement["created"] = json!(999);
+            replacement["credits_left"] = json!(77);
+            reg::save_instance_checked(app, &replacement).unwrap();
+            Ok(json!({"user_id":"a","left":0,"total":20}))
+        });
         assert_eq!(r["ok"], false);
         assert_eq!(stored("A")["credits_left"], 77);
-    }
-    #[test]
-    fn renewed_token_identity_must_agree_with_issuer() {
-        assert_eq!(
-            confirmed_uid(&json!({"id":123}), &json!({"user_id":"123"})).unwrap(),
-            "123"
-        );
-        assert!(confirmed_uid(&json!({"id":123}), &json!({"user_id":456})).is_err());
-        assert!(confirmed_uid(&json!({}), &json!({})).is_err());
     }
     #[test]
     fn bindings_require_an_identified_unique_account() {
@@ -730,14 +518,5 @@ mod tests {
         assert!(check_uid(&cards, "A", "", "b").is_err());
         assert!(check_uid(&cards, "A", "a", "b").is_err());
         assert!(check_uid(&cards, "B", "b", "b").is_ok());
-    }
-    #[test]
-    fn aggregates_never_invent_missing_or_partial_balances() {
-        assert_eq!(totals(&json!({"displayMode":"qoder","qoderUsage":{"userQuota":{"total":0},"addOnQuota":{"total":2800,"used":283}}})).unwrap(),(2517.,2800.));
-        assert!(
-            totals(&json!({"displayMode":"qoder","qoderUsage":{"userQuota":{"total":10}}}))
-                .is_err()
-        );
-        assert!(totals(&json!({"displayMode":"enterprise"})).is_err());
     }
 }

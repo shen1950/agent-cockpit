@@ -19,7 +19,7 @@ function fixture(handler) {
   vm.createContext(context); vm.runInContext(code,context);
   return {context,calls,refreshed};
 }
-test('two concurrent card authorizations refresh only their original cards', async()=>{
+test('two concurrent card authorizations finish only for their original cards', async()=>{
   const f=fixture(async p=>{
     if(p.action==='qoder_auth_start') return {ok:true,request:p.name};
     if(p.action==='qoder_auth_poll') return {ok:true,user_id:p.request,account:p.request};
@@ -27,7 +27,8 @@ test('two concurrent card authorizations refresh only their original cards', asy
     return {ok:true};
   });
   await Promise.all(['A','B'].map(name=>f.context.qoderLogin('qoder-cn',name)));
-  assert.deepEqual(f.refreshed.sort(),['A','B']);
+  assert.deepEqual(f.calls.filter(p=>p.action==='qoder_auth_finish').map(p=>p.name).sort(), ['A','B']);
+  assert.deepEqual(f.refreshed,[]);
 });
 test('cancel while polling discards a late success without saving or refreshing', async()=>{
   const started=deferred(), done=deferred();
@@ -67,7 +68,7 @@ test('identity mismatch from backend never reaches finish', async()=>{
 
 const refreshSource = source.slice(source.indexOf('async function refreshQuota('), source.indexOf('const qoderLogins ='));
 for (const app of ['qoder', 'qoder-cn']) {
-  test(app + ' legacy card prompts for default browser only on confirmation', async () => {
+  test(app + ' legacy card opens its own website session only on confirmation', async () => {
     for (const consent of [false, true]) {
       const calls = [];
       const context = {
@@ -78,8 +79,8 @@ for (const app of ['qoder', 'qoder-cn']) {
           return {ok: false, need_login: true};
         },
         askConfirm: async (message, options) => {
-          assert.match(message, /默认浏览器/);
-          assert.equal(options.okText, '打开默认浏览器');
+          assert.match(message, /专用官网窗口/);
+          assert.equal(options.okText, '打开官网登录窗口');
           return consent;
         },
         qoderLogin: async (id, name) => calls.push([id, name])
@@ -90,3 +91,43 @@ for (const app of ['qoder', 'qoder-cn']) {
     }
   });
 }
+
+const quotaRust = fs.readFileSync(path.join(__dirname, '../src-tauri/src/webquota.rs'), 'utf8');
+const pageRead = quotaRust.match(/const QODER_PAGE_READ: &str = r#"([\s\S]+?)"#;/)[1];
+test('only the official page reads packs using its own session', async () => {
+  const origin = 'https://qoder.cn';
+  const calls = [];
+  const usage = {user_id:'a',resource_package_quota:{quota_detail:[
+    {id:'one',remaining_value:10,expires_at:100},{id:'two',remaining_value:5,expires_at:200}]}};
+  const context = {location:{origin,pathname:'/account/usage'}, document:{readyState:'complete'},
+    window:{}, setTimeout(){}, AbortSignal,
+    fetch: async (path, options) => {
+      calls.push(path);
+      assert.equal(options.credentials, 'same-origin');
+      assert.equal(options.redirect, 'error');
+      assert.ok(path.startsWith('/api/'));
+      return {ok:true,json: async () => path.endsWith('/big_model_credits') ? usage : {}};
+    }};
+  const read = vm.runInNewContext(pageRead,context);
+  assert.equal(read([origin], 'k').pending, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(read([origin], 'k').usage, usage);
+  assert.equal(calls.length,5);
+  context.location.origin='https://example.org';
+  assert.equal(read([origin], 'k').need_login,true);
+  assert.equal(calls.length,5);
+});
+
+test('double click and wrong-account recovery reuse the same login request', async () => {
+  let polls = 0;
+  const f = fixture(async p => {
+    if (p.action === 'qoder_auth_start') return {ok:true,request:'same'};
+    if (p.action === 'qoder_auth_poll' && ++polls === 1) return {ok:true,pending:true,msg:'请选择 A'};
+    if (p.action === 'qoder_auth_poll') return {ok:true,user_id:'A',account:'A'};
+    return {ok:true};
+  });
+  await Promise.all([f.context.qoderLogin('qoder-cn','A'), f.context.qoderLogin('qoder-cn','A')]);
+  assert.equal(f.calls.filter(p => p.action === 'qoder_auth_start').length, 1);
+  assert.equal(polls, 2);
+  assert.equal(f.calls.filter(p => p.action === 'qoder_auth_finish' && p.request === 'same').length, 1);
+});

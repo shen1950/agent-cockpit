@@ -7,7 +7,7 @@
 //
 // 这条接口只认浏览器会话 cookie：登录令牌（auth.v1.dat 里的 Bearer）实测一律 401。
 // 所以用一个驾驶舱自己的 WebView2 窗口负责登录，登录态存在数据根的 webprofile/ 里，
-// 取额度时从那个窗口自己的 cookie 罐里拿会话，再由 Rust 侧直接调接口。
+// Qoder 的请求由这个窗口在官网同源发起，逐包结果交给 Rust 校验并存入卡片。
 // 不读用户浏览器的档案，也不读产品自己的 Network/Cookies（那个文件被独占锁，读不了）。
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -141,9 +141,6 @@ pub fn supports(app_id: &str) -> bool {
 }
 
 fn store_of(app_id: &str) -> Result<&'static str, String> {
-    if crate::qoder_account::supports(app_id) {
-        return Err("请使用默认浏览器授权 Qoder 账号。".into());
-    }
     crate::local_quota::store_for(app_id)
         .ok_or_else(|| "这个程序还没有本机直读通道，也就没有对应的官网接口".to_string())
 }
@@ -181,7 +178,7 @@ fn label_for(store: &str, slot: &str) -> String {
 /// 键优先用绑死的 userId（UUID，稳定），第一次读还没有 userId 时才用账号名，
 /// 读完立刻把实际用的这一格记进 `quota_web_slot`，之后再也不换（否则一绑定就把
 /// 刚登好的会话丢在了别的目录下）。
-fn slot_of(meta: &Value) -> String {
+pub(crate) fn slot_of(meta: &Value) -> String {
     let keep = meta["quota_web_slot"].as_str().unwrap_or("").trim().to_string();
     if !keep.is_empty() {
         return keep;
@@ -231,6 +228,7 @@ pub fn open_login(app_id: &str, meta: &Value) -> Result<String, String> {
     let app = app_handle()?.clone();
     let slot = slot_of(meta);
     let label = label_for(store, &slot);
+    if crate::qoder_account::supports(app_id) && !valid_qoder_slot(&slot) {return Err("无效的官网会话目录".into());}
     let who = meta["quota_account"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -245,7 +243,7 @@ pub fn open_login(app_id: &str, meta: &Value) -> Result<String, String> {
     }
     // 这个号已经登过的域名优先：会话是按域分开的，重登要登在同一个域上，
     // 否则新会话落在另一个域名、原来那份读数就白读了。没登过才用第一个（主域名）。
-    let host = preferred_host(store, &slot);
+    let host = saved_qoder_host(site,meta).unwrap_or_else(||preferred_host(store, &slot));
     let url: tauri::Url = site
         .sign_in(host)
         .parse()
@@ -275,6 +273,9 @@ fn preferred_host(store: &str, slot: &str) -> &'static str {
         Some(s) => s,
         None => return "",
     };
+    if matches!(site.parser, Parser::Qoder) {
+        return site.hosts[0];
+    }
     site.hosts
         .iter()
         .copied()
@@ -299,14 +300,14 @@ fn cookie_for_host(store: &str, slot: &str, host: &str) -> Option<String> {
 
 /// 关掉可见的登录窗口后重建一个隐藏的同名窗口，只为读 cookie 用。
 /// 已经在建（比如刚点过登录又立刻取数）就直接复用。
-fn ensure_hidden(app: &tauri::AppHandle, store: &str, slot: &str) -> Result<(), String> {
+fn ensure_hidden(app: &tauri::AppHandle, store: &str, slot: &str, host: Option<&str>) -> Result<(), String> {
     let label = label_for(store, slot);
     if app.get_webview_window(&label).is_some() {
         return Ok(());
     }
     let site = site_for(store).ok_or("这个产品没有登记官网地址")?;
     let url: tauri::Url = site
-        .usage_page(preferred_host(store, slot))
+        .usage_page(host.unwrap_or_else(||preferred_host(store, slot)))
         .parse()
         .map_err(|e| format!("地址解析失败：{e}"))?;
     tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::External(url))
@@ -315,7 +316,7 @@ fn ensure_hidden(app: &tauri::AppHandle, store: &str, slot: &str) -> Result<(), 
         .data_directory(web_profile(store, slot))
         // 隐藏窗口也要能被 WebView2 建出来：先建再立刻隐藏比 visible(false) 稳，
         // 后者在某些版本上不会创建底层 webview，cookie 也就读不到
-        .visible(true)
+        .visible(!matches!(site.parser, Parser::Qoder))
         .build()
         .map_err(|e| format!("会话窗口打不开：{e}"))?
         .hide()
@@ -387,7 +388,7 @@ fn cookie_of(store: &str, slot: &str, ensure: bool) -> Result<(String, String), 
         if !ensure {
             return Err("登录窗口已经关了".to_string());
         }
-        ensure_hidden(&app, store, slot)?;
+        ensure_hidden(&app, store, slot, None)?;
     }
     let mut last = String::from("没读到 cookie");
     for attempt in 0..8 {
@@ -445,6 +446,7 @@ fn session_cookie(store: &str, slot: &str) -> Result<(String, String), String> {
 /// 这个号自己的官网窗口里有没有登录会话——只翻 cookie 罐、不发任何请求。
 /// 给「她登录成功 → 自动补一次取数」那条轮询用。
 pub fn has_session(app_id: &str, meta: &Value) -> bool {
+    if crate::qoder_account::supports(app_id) {return false;}
     let Ok(s) = store_of(app_id) else { return false };
     let slot = slot_of(meta);
     match site_for(s).map(|x| x.parser) {
@@ -514,7 +516,7 @@ fn cookie_jar(store: &str, slot: &str, ensure: bool) -> Result<(String, String),
         ))
     } else if ensure {
         // 窗口没开、也没有存档兜底：才建隐藏窗口去读（用户可能刚把窗口关了）
-        ensure_hidden(&app, store, slot)?;
+        ensure_hidden(&app, store, slot, None)?;
         let mut last = String::from("没读到 cookie");
         for attempt in 0..8 {
             if attempt > 0 {
@@ -784,82 +786,232 @@ fn fetch_inner(app_id: &str, meta: &Value) -> Value {
     // 拿 A 域的会话去调 B 域的接口只会 401）。
     // 妙手例外：生产站点 withCredentials 发请求，会话 cookie 名不固定，
     // 不能猜单枚名字——整罐 cookie 都带上，登没登录由 get-current-user 认。
-    let (host, hdr) = match site.parser {
-        Parser::Catpaw => match cookie_jar(store, &slot, true) {
-            Ok((h, jar)) => (h, jar),
-            Err(e) => {
-                return json!({ "ok": false, "need_login": true, "slot": slot, "msg": e });
-            }
-        },
-        _ => match session_cookie(store, &slot) {
-            Ok((h, c)) => (h, format!("{}={}", site.session_cookie, c)),
-            Err(e) => {
-                return json!({ "ok": false, "need_login": e.contains("还没登录"), "slot": slot, "msg": e });
-            }
-        },
-    };
-    let referer = site.usage_page(&host);
-    // 各家的接口与报文结构完全不同，按 parser 分派。
-    match site.parser {
-        Parser::Qoder => fetch_qoder(host.as_str(), &hdr, &referer, &slot),
-        Parser::Catpaw => fetch_catpaw(host.as_str(), &hdr, &referer, &slot),
+    if matches!(site.parser, Parser::Qoder) {
+        return qoder_page(store, meta, false);
+    }
+    match cookie_jar(store, &slot, true) {
+        Ok((host, jar)) => fetch_catpaw(&host, &jar, &site.usage_page(&host), &slot),
+        Err(e) => json!({"ok":false,"need_login":true,"slot":slot,"msg":e}),
     }
 }
 
-/// Qoder：三节 quota_detail + histories 补过期笔。
-fn fetch_qoder(host: &str, hdr: &str, referer: &str, slot: &str) -> Value {
-    let endpoint = format!("https://{host}/api/v2/me/usages/big_model_credits");
-    let mut usage = match get_response(&endpoint, hdr, referer) {
-        Ok(r) => match r.into_json::<Value>() {
-            Ok(data) => data,
-            Err(_) => return json!({"ok":false,"msg":"官网额度响应格式无效"}),
-        },
-        Err(ureq::Error::Status(401,_)) => return json!({"ok":false,"need_login":true,"msg":"这张卡的官网会话已过期"}),
-        Err(ureq::Error::Status(code,_)) => return json!({"ok":false,"msg":format!("官网额度 HTTP {code}")}),
-        Err(_) => return json!({"ok":false,"msg":"无法连接 Qoder 官网，请重试"}),
+fn valid_qoder_slot(slot: &str) -> bool {
+    !slot.is_empty()
+        && !slot.ends_with('.')
+        && slot
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+}
+
+// All requests stay inside the official site's browser session. The main app receives quota data.
+const QODER_PAGE_READ: &str = r#"(function(origins, key) {
+    if (!origins.includes(location.origin) || /sign-in|signIn|login/i.test(location.pathname))
+        return {need_login:true};
+    if (document.readyState === 'loading') return {pending:true};
+    if (window[key]) {
+        const result = window[key];
+        if (!result.pending) delete window[key];
+        return result;
+    }
+    window[key] = {pending:true};
+    async function get(path) {
+        const response = await fetch(path, {credentials:'same-origin', mode:'same-origin',
+            redirect:'error', cache:'no-store', signal:AbortSignal.timeout(10000),
+            headers:{Accept:'application/json'}});
+        if (!response.ok) throw {status:response.status};
+        return await response.json();
+    }
+    (async () => {
+        try {
+            const usage = await get('/api/v2/me/usages/big_model_credits');
+            const optional = path => get(path).catch(() => ({error:'官网辅助数据暂不可用'}));
+            const [me, plan, histories, heatmap] = await Promise.all([
+                optional('/api/v1/me'), optional('/api/v1/me/userplan'),
+                optional('/api/v1/me/usages/big_model_credits/histories'),
+                optional('/api/v1/me/ai-conversations/credits-heatmap?days=371')]);
+            window[key] = {usage, me:{name:me.name}, plan:{plan_tier_name:plan.plan_tier_name,
+                next_refresh_date:plan.next_refresh_date,end_date:plan.end_date}, histories, heatmap};
+        } catch (e) {
+            window[key] = {need_login:e.status===401 || e.status===403, failed:true};
+        }
+        setTimeout(() => {delete window[key];}, 30000);
+    })();
+    return {pending:true};
+})"#;
+
+pub(crate) fn qoder_login_result(app: &str, meta: &Value) -> Value {
+    qoder_page(app, meta, true)
+}
+
+fn saved_qoder_host(site: &Site, meta: &Value) -> Option<&'static str> {
+    site.hosts
+        .iter()
+        .copied()
+        .find(|h| Some(*h) == meta["quota_web_host"].as_str())
+}
+
+fn alternate_qoder_host(
+    site: &Site,
+    meta: &Value,
+    result: &Value,
+    current: Option<&str>,
+) -> Option<&'static str> {
+    if saved_qoder_host(site, meta).is_some() {
+        return None;
+    }
+    let expected = meta["quota_user_id"].as_str().unwrap_or("");
+    let wrong_user = result["ok"] == true
+        && !expected.is_empty()
+        && result["user_id"].as_str() != Some(expected);
+    if result["need_login"] != true && !wrong_user {
+        return None;
+    }
+    let attempted = current
+        .filter(|h| site.hosts.contains(h))
+        .unwrap_or(site.hosts[0]);
+    site.hosts.iter().copied().find(|h| *h != attempted)
+}
+
+pub(crate) fn close_qoder_window(app: &str, meta: &Value) {
+    if let Ok(handle) = app_handle() {
+        if let Some(win) = handle.get_webview_window(&label_for(app, &slot_of(meta))) {
+            let _ = win.close();
+        }
+    }
+}
+
+fn qoder_page(store: &str, meta: &Value, interactive: bool) -> Value {
+    let slot_string = slot_of(meta);
+    let slot = slot_string.as_str();
+    let fail = |msg: &str| json!({"ok":false,"msg":msg});
+    let login = || json!({"ok":false,"need_login":true,"msg":"请在这张卡的官网窗口登录。"});
+    if !valid_qoder_slot(slot) {
+        return fail("无效的官网会话目录");
+    }
+    let Some(site) = site_for(store) else {
+        return fail("未知的官网地址");
     };
-    if usage["user_id"].as_str().unwrap_or("").trim().is_empty() ||
-        num_of(&usage["total_quota"]["quota_summary"]["remaining_value"]).is_none() ||
-        num_of(&usage["total_quota"]["quota_summary"]["limit_value"]).is_none() {
-        return json!({"ok":false,"msg":"官网未返回完整身份和额度，已保留原记录"});
+    let Ok(app) = app_handle() else {
+        return fail("官网窗口尚未就绪");
+    };
+    let label = label_for(store, slot);
+    if app.get_webview_window(&label).is_none() {
+        if interactive {
+            return fail("官网登录窗口已关闭");
+        }
+        if !crate::registry::base_dir()
+            .join("webprofile")
+            .join(store)
+            .join(slot)
+            .join("EBWebView")
+            .join("Default")
+            .is_dir()
+        {
+            return login();
+        }
+        if let Err(e) = ensure_hidden(app, store, slot, saved_qoder_host(site, meta)) {
+            return fail(&e);
+        }
     }
-    // 身份与套餐读不到不影响额度，单独降级成空
-    let me = get_json(&format!("https://{}/api/v1/me", host), hdr, referer)
-        .unwrap_or_else(|_| json!({}));
-    let plan = get_json(&format!("https://{}/api/v1/me/userplan", host), hdr, referer)
-        .unwrap_or_else(|_| json!({}));
-    // 官网用量页那张「近一年每日 Credits 消耗」热力图就是这条接口给的：
-    // 厂商自己把 371 天补零成连续序列，还顺带给四档分色阈值（levels）。
-    // 读不到只少一张图，不许把额度本身打挂，所以跟 me/plan 一样降级成 error 装进报文。
-    let heatmap = get_json(
-        &format!("https://{}/api/v1/me/ai-conversations/credits-heatmap?days=371", host),
-        hdr,
-        referer,
-    )
-    .unwrap_or_else(|e| json!({ "error": e }));
+    let Some(win) = app.get_webview_window(&label) else {
+        return fail("官网窗口已关闭");
+    };
+    let result = read_quota_page(&win, site, slot);
+    if !interactive && !win.is_visible().unwrap_or(true) {
+        let first = win.url().ok().and_then(|u| u.host_str().map(str::to_owned));
+        let Some(alias) = alternate_qoder_host(site, meta, &result, first.as_deref()) else {
+            return result;
+        };
+        if let Ok(url) = site.usage_page(alias).parse() {
+            if win.navigate(url).is_ok() {
+                for _ in 0..30 {
+                    if win.url().ok().is_some_and(|u| u.host_str() == Some(alias)) {
+                        return read_quota_page(&win, site, slot);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    result
+}
 
-    // 历史逐笔（含**已过期**的包）：官网用量页有这条接口，我们以前没接过，
-    // 于是包一到期就从列表里消失。报文结构与 /api/v2/me/usages/big_model_credits
-    // 同族（plan_quota / resource_package_quota 三节），只是多带已经作废的笔。
-    // 读不到只影响「已过期」那一栏，不许把当期额度打挂。
-    let histories = get_json(
-        &format!("https://{}/api/v1/me/usages/big_model_credits/histories", host),
-        hdr,
-        referer,
-    )
-    .unwrap_or_else(|e| json!({ "error": e }));
-
-    if let Some(o) = usage.as_object_mut() {
-        o.insert("histories".into(), histories);
+fn read_quota_page(win: &tauri::WebviewWindow, site: &Site, slot: &str) -> Value {
+    let fail = |msg: &str| json!({"ok":false,"msg":msg});
+    let login = || json!({"ok":false,"need_login":true,"msg":"请在这张卡的官网窗口登录。"});
+    let origins: Vec<_> = site.hosts.iter().map(|h| format!("https://{h}")).collect();
+    let Ok(key) = crate::remote::random_hex(16) else {
+        return fail("无法创建读取请求");
+    };
+    let script = format!(
+        "{}({}, {})",
+        QODER_PAGE_READ,
+        json!(origins),
+        json!(format!("qoderUsage_{key}"))
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(28);
+    while std::time::Instant::now() < deadline {
+        let Ok(url) = win.url() else {
+            return fail("无法读取官网窗口地址");
+        };
+        if url.scheme() == "about" {
+            std::thread::sleep(Duration::from_millis(150));
+            continue;
+        }
+        if !origins.contains(&url.origin().ascii_serialization()) {
+            return login();
+        }
+        let (tx, rx) = mpsc::channel();
+        if win
+            .eval_with_callback(&script, move |v| {
+                let _ = tx.send(v);
+            })
+            .is_err()
+        {
+            return fail("官网窗口已关闭或无法读取");
+        }
+        let Ok(raw) = rx.recv_timeout(Duration::from_secs(5)) else {
+            return fail("官网窗口响应超时");
+        };
+        let Ok(result) = serde_json::from_str::<Value>(&raw) else {
+            return fail("官网窗口未返回有效读数");
+        };
+        if result["pending"] == true || result.is_null() {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        if result["need_login"] == true {
+            return login();
+        }
+        let mut usage = result["usage"].clone();
+        let sum = &usage["total_quota"]["quota_summary"];
+        if usage["user_id"].as_str().unwrap_or("").trim().is_empty()
+            || num_of(&sum["remaining_value"]).is_none()
+            || num_of(&sum["limit_value"]).is_none()
+            || ![
+                "plan_quota",
+                "resource_package_quota",
+                "dedicated_resource_package_quota",
+            ]
+            .iter()
+            .any(|k| usage[*k]["quota_detail"].is_array())
+        {
+            return fail("官网未返回完整身份和逐包额度，已保留上次记录");
+        }
+        usage["histories"] = result["histories"].clone();
+        let mut out = parse_usage(
+            &usage,
+            &result["me"],
+            &result["plan"],
+            &site.usage_page(url.host_str().unwrap_or("")),
+        );
+        out["slot"] = json!(slot);
+        out["host"] = json!(url.host_str());
+        out["histories"] = result["histories"].clone();
+        out["heatmap"] = result["heatmap"].clone();
+        return out;
     }
-    let mut out = parse_usage(&usage, &me, &plan, referer);
-    if let Some(o) = out.as_object_mut() {
-        o.insert("slot".into(), json!(slot));
-        o.insert("host".into(), json!(host));
-        o.insert("heatmap".into(), heatmap);
-        o.insert("histories".into(), usage["histories"].clone());
-    }
-    out
+    fail("官网读取超时，已保留上次记录")
 }
 
 /// 妙手：`credit.catpaw.meituan.com` 的余额 + 流水。
@@ -1961,12 +2113,19 @@ mod tests {
         assert!(site_for("workbuddy").is_none());
         assert!(!supports("workbuddy"));
         assert!(!supports("workbuddy-intl"));
-        for app in ["qoder-cn", "qoder"] {
-            assert!(!supports(app));
-            assert!(store_of(app).is_err());
-            assert!(!has_session(app, &json!({})));
-            assert!(open_login(app, &json!({})).unwrap_err().contains("默认浏览器"));
+        let site=site_for("qoder-cn").unwrap();
+        let card=json!({"quota_user_id":"A"});
+        let wrong=json!({"ok":true,"user_id":"B"});
+        assert_eq!(alternate_qoder_host(site,&card,&wrong,Some("qoder.com.cn")),Some("qoder.cn"));
+        assert_eq!(alternate_qoder_host(site,&card,&json!({"need_login":true}),Some("qoder.cn")),Some("qoder.com.cn"));
+        assert!(alternate_qoder_host(site,&card,&json!({"ok":true,"user_id":"A"}),Some("qoder.com.cn")).is_none());
+        assert!(alternate_qoder_host(site,&json!({"quota_web_host":"qoder.cn"}),&wrong,None).is_none());
+        for app in ["qoder-cn","qoder"] {
+            assert!(supports(app));
+            assert_eq!(store_of(app).unwrap(),app);
         }
+        assert!(!valid_qoder_slot(".."));
+        assert!(!valid_qoder_slot("other/card"));
         assert!(supports("catpaw"));
     }
 
