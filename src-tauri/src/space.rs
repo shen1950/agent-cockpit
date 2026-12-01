@@ -283,7 +283,14 @@ pub fn seed_instance(
         return Err("ChatGPT只允许创建空白实例或原位登记，不能复制、搬移或共享默认资料。".into());
     }
     if origin == "adopt" {
-        let src = from.ok_or_else(|| "接管原有档案：没有可接管的目录".to_string())?;
+        // 走到这里说明调用方认为"有本机档案可接管"，但源目录没传进来。
+        // 最常见的原因不是目录不存在，而是它现在是个换号链接（被别的账号接管着），
+        // 所以把这层因果也写进话里，别让人对着"没有可接管的目录"去翻磁盘。
+        let src = from.ok_or_else(|| {
+            "接管原有档案：没找到可接管的目录——这个程序的默认档案可能还不存在，\
+             或者正被换号接管着（是个 junction，先点「还原默认」再接管）"
+                .to_string()
+        })?;
         if data_dir != src {
             return Err(format!(
                 "接管原有档案只登记目录本身，不再搬运：账号目录 {} 与源目录 {} 不一致",
@@ -291,7 +298,10 @@ pub fn seed_instance(
                 src.display()
             ));
         }
-        if crate::registry::is_reparse_point(src) {
+        // 只有"换号入口"（指向 instances/<产品>/… 的联接）才不能当原始档案：
+        // 那种入口背后是别的账号，接管它等于认了别人的档案。
+        // 整体搬家的迁移联接（C 盘家目录 → D 盘真实目录）指的仍是原始档案本身，照收。
+        if crate::registry::is_reparse_point(src) && !crate::registry::is_relocation_link(src) {
             return Err(format!(
                 "{} 现在是一个换号链接（junction），不是原始档案——先点「还原默认」把它换回来，再接管",
                 src.display()

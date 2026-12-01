@@ -1,4 +1,7 @@
 // 进程快照 / 启动 / 结束
+#[path = "profile_windows.rs"]
+pub mod profile_windows;
+
 use crate::registry::{app_def, exe_name, load_instances, AppDef};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -18,6 +21,9 @@ const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 pub struct ProcInfo {
     pub name: String,
     pub cmdline: String,
+    pub profile: Option<PathBuf>,
+    pub independent: bool,
+    pub started: u64,
 }
 
 struct ProcCache {
@@ -62,10 +68,16 @@ fn snapshot_inner(fresh: bool) -> HashMap<u32, ProcInfo> {
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true,
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet));
     let mut out = HashMap::new();
+    let independent_root = profile_windows::root();
+    let mut parents = HashMap::new();
     for (pid, p) in sys.processes() {
+        if let Some(parent) = p.parent() { parents.insert(pid.as_u32(), parent.as_u32()); }
+        let profile = profile_windows::profile_argument(p.cmd());
+        let independent = profile.as_ref().is_some_and(|p| profile_windows::under_root(p, &independent_root));
         out.insert(
             pid.as_u32(),
             ProcInfo {
+                profile, independent, started: p.start_time(),
                 name: p.name().to_string_lossy().to_lowercase(),
                 cmdline: p
                     .cmd()
@@ -76,6 +88,19 @@ fn snapshot_inner(fresh: bool) -> HashMap<u32, ProcInfo> {
                     .to_lowercase(),
             },
         );
+    }
+    // Helpers can omit the launch arguments. Keep them out of native account operations too.
+    let mut protected: std::collections::HashSet<u32> = out.iter()
+        .filter_map(|(pid, p)| p.independent.then_some(*pid)).collect();
+    loop {
+        let before = protected.len();
+        for (child, parent) in &parents {
+            if protected.contains(parent) { protected.insert(*child); }
+        }
+        if protected.len() == before { break; }
+    }
+    for pid in protected {
+        if let Some(info) = out.get_mut(&pid) { info.independent = true; }
     }
     guard.at = now;
     guard.map = out.clone();
@@ -211,12 +236,19 @@ pub fn alive(snap: &HashMap<u32, ProcInfo>, pid: u32) -> bool {
 pub fn instance_pids(app: &AppDef, cands: &[String], snap: &HashMap<u32, ProcInfo>) -> Vec<u32> {
     let name = exe_name(app).to_lowercase();
     snap.iter()
-        .filter(|(_, i)| i.name == name && cands.iter().any(|c| i.cmdline.contains(c)))
+        .filter(|(_, i)| !i.independent && i.name == name && i.profile.as_ref().is_some_and(|path|
+            cands.iter().any(|c| profile_windows::same_path(path, Path::new(c)))))
         .map(|(p, _)| *p)
         .collect()
 }
 
 pub fn program_pids(exe_name_lower: &str, snap: &HashMap<u32, ProcInfo>) -> Vec<u32> {
+    // 通用发现只证明入口存在，不能证明某个进程属于哪个产品/账号。
+    // 不认领这些宿主的 PID，也不通过「结束全部」误杀共享宿主其他产品。
+    if crate::registry::discovered().iter().any(|a| a.id.starts_with("auto-inventory-")
+        && exe_name(a).eq_ignore_ascii_case(exe_name_lower)) {
+        return Vec::new();
+    }
     // Claude 桌面版与原生 Claude Code CLI 都可能叫 claude.exe。桌面版的
     // 进程表和结束动作必须确认完整 MSIX 路径；读不到身份时不认领同名进程。
     // CLI 实例本来按登记的 PID 管理，不走这份桌面程序名匹配。
@@ -234,7 +266,7 @@ pub fn program_pids(exe_name_lower: &str, snap: &HashMap<u32, ProcInfo>) -> Vec<
 fn program_pids_for_image(exe_name_lower: &str, snap: &HashMap<u32, ProcInfo>, image: Option<&Path>) -> Vec<u32> {
     let mut v: Vec<u32> = snap
         .iter()
-        .filter(|(_, i)| i.name == exe_name_lower
+        .filter(|(_, i)| !i.independent && i.name == exe_name_lower
             && image.map(|path| command_starts_with_image(&i.cmdline, path)).unwrap_or(true))
         .map(|(p, _)| *p)
         .collect();
@@ -261,8 +293,9 @@ fn command_starts_with_image(cmdline: &str, image: &Path) -> bool {
 
 pub fn kill_pids(pids: &[u32]) {
     // 一个 taskkill 只能带一个 pid，串行 13 个要一秒多；并发跑完只花一次往返
+    let snap = snapshot_fresh();
     std::thread::scope(|s| {
-        for pid in pids {
+        for pid in pids.iter().filter(|pid| snap.get(pid).is_some_and(|p| !p.independent)) {
             let pid = *pid;
             s.spawn(move || {
                 let mut c = Command::new("taskkill");
@@ -293,59 +326,32 @@ pub fn launch_electron(exe: &Path, data_dir: &Path, workdir: &str) -> Result<(),
     c.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// CLI 系：新开控制台窗口，用环境变量隔离账号，返回 cmd 的 PID（可结束整棵子树）
-/// Windows Terminal 的 wt.exe：有它就用它起窗口（可多标签、字体/颜色正常），
-/// 没有就退回 conhost(cmd /K)。Windows 11 默认装在 WindowsApps 下。
-fn wt_exe() -> Option<PathBuf> {
-    // 不引 dirs crate：USERPROFILE 就够，避免为一个路径多一根依赖
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(up) = std::env::var("USERPROFILE") {
-        if !up.is_empty() {
-            cands.push(
-                PathBuf::from(up)
-                    .join("AppData")
-                    .join("Local")
-                    .join("Microsoft")
-                    .join("WindowsApps")
-                    .join("wt.exe"),
-            );
-        }
-    }
-    cands.push(PathBuf::from(r"C:\Program Files\WindowsApps\wt.exe"));
-    cands.into_iter().find(|p| p.is_file())
-}
-
+/// Keep the console's PID for the whole account session. Pass paths in the
+/// environment to preserve spaces and avoid shell expansion of account names.
 pub fn launch_cli(app: &AppDef, exe: &Path, data_dir: &Path, workdir: &str) -> Result<u32, String> {
-    // CODEX_HOME 这类隔离变量就是这个账号的目录：多开的每个号一个，互不覆盖
-    let setenv = format!("set \"{}={}\" && \"{}\"", app.env, data_dir.display(), exe.display());
-    if let Some(wt) = wt_exe() {
-        // 标签标题用账号名（data_dir 最后一段），多开时看得出哪个窗口是哪个号
-        let acct = data_dir
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| app.name.clone());
-        let mut c = Command::new(&wt);
-        scrub_env(&mut c);
-        c.args(["--title", &format!("{} · {}", app.name, acct), "-d", workdir, "cmd", "/K", &setenv]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(CREATE_NEW_CONSOLE);
-        }
-        if let Ok(ch) = c.spawn() {
-            return Ok(ch.id());
-        }
+    if !exe.is_absolute() || !data_dir.is_absolute() || app.env.is_empty() {
+        return Err("命令行程序或账号目录无效".into());
     }
-    let inner = format!("cd /d \"{}\" && {}", workdir, setenv);
-    let mut c = Command::new("cmd");
+    let mut c = Command::new("cmd.exe");
     scrub_env(&mut c);
-    c.args(["/K", &inner]).current_dir(workdir);
-    #[cfg(windows)]
-    {
+    match app.id.as_str() {
+        "claude" => { c.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("ANTHROPIC_BASE_URL"); }
+        "codex" => { c.env_remove("OPENAI_API_KEY"); }
+        _ => {}
+    }
+    c.env(&app.env, data_dir).env("COCKPIT_AGENT_ENTRY", exe).current_dir(workdir);
+    #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
-        c.creation_flags(CREATE_NEW_CONSOLE);
+        c.creation_flags(CREATE_NEW_CONSOLE).raw_arg(r#"/D /V:OFF /S /C ""%COCKPIT_AGENT_ENTRY%"""#);
     }
     c.spawn().map(|ch| ch.id()).map_err(|e| e.to_string())
+}
+
+pub fn cli_running(meta: &Value, snap: &HashMap<u32, ProcInfo>) -> bool {
+    let pid = meta["pid"].as_u64().unwrap_or(0) as u32;
+    snap.get(&pid).is_some_and(|p| p.name == "cmd.exe" &&
+        p.started > 0 && meta["pid_started"].as_u64() == Some(p.started) &&
+        p.cmdline.contains("%cockpit_agent_entry%"))
 }
 
 /// Chromium PWA 壳（ChatGPT 桌面版）：只传 --user-data-dir，**不带位置参数**——
@@ -362,12 +368,11 @@ pub fn launch_pwa_isolated(exe: &Path, data_dir: &Path, codex_home: Option<&Path
             crate::chatgpt::check_plain_path(data_dir)?;crate::chatgpt::check_plain_path(home)?;
             let quote=|p:&Path|format!("'{}'",p.to_string_lossy().replace('\'',"''"));
             let script=format!("{}\nStart-AgentCockpitChatgptPackage -Executable {} -Profile {} -AuthHome {} | Out-Null",include_str!("../scripts/chatgpt-launch.ps1"),quote(exe),quote(data_dir),quote(home));
-            let bytes:Vec<u8>=script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            let encoded=crate::secrets::b64_encode(&bytes);
-            let mut command=Command::new("powershell.exe");
-            use std::os::windows::process::CommandExt;
-            let output=command.args(["-NoLogo","-NoProfile","-NonInteractive","-WindowStyle","Hidden","-EncodedCommand",&encoded]).creation_flags(CREATE_NO_WINDOW).output().map_err(|e|e.to_string())?;
-            return if output.status.success(){Ok(())}else{Err(format!("商店包启动失败，未回退到默认资料：{}",String::from_utf8_lossy(&output.stderr).chars().take(1000).collect::<String>()))};
+            let output = run_store_script(&script).map_err(|e| e.to_string())?;
+            if output.status.success() { return Ok(()); }
+            let detail = tidy_ps_stderr(&String::from_utf8_lossy(&output.stderr));
+            let reason = if detail.is_empty() { output.status.to_string() } else { detail };
+            return Err(format!("商店包启动失败，未回退到默认资料：{reason}"));
         }
     }
     pwa_command(exe, data_dir, codex_home)?.spawn().map(|_| ()).map_err(|e| e.to_string())
@@ -397,9 +402,79 @@ fn pwa_command(exe: &Path, data_dir: &Path, codex_home: Option<&Path>) -> Result
     Ok(c)
 }
 
+#[cfg(windows)]
+fn run_store_script(script: &str) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    // Windows PowerShell 5.1 默认按控制台代码页写 stderr，而 Rust 按 UTF-8 读取。
+    let script = format!("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\ntry {{\n{script}\n}} catch {{\n[Console]::Error.WriteLine($_.Exception.Message)\nexit 1\n}}");
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = crate::secrets::b64_encode(&bytes);
+    Command::new("powershell.exe")
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+}
+
+/// PowerShell 用 `-EncodedCommand` + 管道取输出时，错误流会被 CLIXML 序列化
+/// （`<Objs Version=…><S S="Error">…_x000D__x000A_…</S>`）。原样丢到界面上就是
+/// 一屏 XML 乱码，用户根本看不见真正的原因（2026-11-25 实测：弹窗里 1000 字符
+/// 全是 `<Obj>` 标签，"商店包启动失败"后面的关键句被挤没了）。
+/// 这里把每个错误段掏出来、还原转义，拼成一行人能读的话。
+fn tidy_ps_stderr(raw: &str) -> String {
+    let mut parts = Vec::new();
+    let mut rest = raw.trim();
+    while let Some((before, xml)) = rest.split_once("<Objs ") {
+        let Some((body, after)) = xml.split_once("</Objs>") else { break };
+        // Console.Error 和原生进程的 stderr 可以出现在进度 XML 前后。
+        parts.push(before.trim().trim_start_matches("#< CLIXML").to_owned());
+        for field in body.split("<S S=\"Error\">").skip(1) {
+            if let Some((value, _)) = field.split_once("</S>") {
+                parts.push(unescape_ps(value));
+            }
+        }
+        rest = after;
+    }
+    parts.push(rest.trim().trim_start_matches("#< CLIXML").to_owned());
+    let squashed = parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+    squashed.chars().take(600).collect()
+}
+
+fn unescape_ps(s: &str) -> String {
+    s.replace("_x000D__x000A_", " ")
+        .replace("_x000A_", " ")
+        .replace("_x000D_", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 #[cfg(test)]
 mod chatgpt_launch_tests {
     use super::*;
+    #[test]
+    fn clixml_stderr_is_readable() {
+        // 真实报错长这样（节选）：真正的句子夹在两段 <S S="Error"> 里
+        let raw = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T><MS><I64 N=\"SourceId\">1</I64></MS></TN><ToString>CLIXML</ToString></Obj><S S=\"Error\">The selected Codex Store executable is not registered_x000D__x000A_</S><S S=\"Error\">    + CategoryInfo          : OperationStopped</S><Obj S=\"progress\" RefId=\"1\"><TNRef RefId=\"0\" /></Obj></Objs>";
+        let got = tidy_ps_stderr(raw);
+        assert!(got.starts_with("The selected Codex Store executable is not registered"), "{}", got);
+        assert!(!got.contains("<Objs") && !got.contains("_x000D_"));
+        // 普通纯文本原样保留（别把正常 stderr 吃掉）
+        assert_eq!(tidy_ps_stderr("  出错了\n第二行  "), "出错了 第二行");
+        assert_eq!(tidy_ps_stderr(""), "");
+        let mixed = "#< CLIXML\r\n前置错误\r\n<Objs Version=\"1.1.0.1\"><Obj S=\"progress\"/></Objs>\r\n后置错误";
+        assert_eq!(tidy_ps_stderr(mixed), "前置错误 后置错误");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn store_script_captures_utf8_native_and_powershell_errors() {
+        let output = run_store_script("Write-Progress -Activity checking -Status working\n[Console]::Error.WriteLine('辅助程序失败')\nthrow '找不到路径'").unwrap();
+        assert!(!output.status.success());
+        let stderr = std::str::from_utf8(&output.stderr).expect("stderr 应为 UTF-8");
+        assert_eq!(tidy_ps_stderr(stderr), "辅助程序失败 找不到路径");
+    }
     #[test]
     fn managed_instances_have_separate_browser_and_auth_paths() {
         let root=crate::registry::home().join("chatgpt-launch-test");
@@ -418,13 +493,65 @@ mod chatgpt_launch_tests {
 /// 打开本机默认客户端。Claude 桌面版必须走注册包入口，不能借用 CLI
 /// 的 CLAUDE_CONFIG_DIR，也不能把 Claude-3p 改成独立实例目录。
 pub fn launch_default_app(app: &AppDef, exe: &Path) -> Result<u32, String> {
+    if let Some(entry) = crate::inventory::launch_entry(&app.id)? {
+        // 由系统打开原快捷方式，保留参数/工作目录；绝不自行拼接其命令行。
+        return launch_discovered_shortcut(&entry);
+    }
     if crate::registry::registered_app_id(&app.id).is_some() {
         return launch_registered_app(&app.id);
+    }
+    // 档案被挪出默认位置的客户端，启动时得把位置显式告诉它。
+    // 商汤小浣熊的档案路径只认 `--client-profile <目录>`：不传它就按默认的
+    // ~/.office-raccoon 重建一份，并把 python/node/Chromium 整套运行时重装一遍
+    // （2026-11-23 实测：从驾驶舱点开一次，C 盘多出 3 GB / 4.3 万文件）。
+    if let Some(dir) = crate::registry::launch_profile_override(&app.id) {
+        let at = dir.to_string_lossy().into_owned();
+        return launch_plain_with_args(exe, &["--client-profile", at.as_str()]);
     }
     if app.kind == "cli" {
         launch_terminal(exe)
     } else {
         launch_plain(exe)
+    }
+}
+
+fn discovered_shortcut_command(entry: &Path) -> Result<Command, String> {
+    let is_package = crate::inventory::valid_package_entry(&entry.to_string_lossy());
+    if !is_package && (!entry.is_absolute() || !entry.is_file()
+        || !entry.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))) {
+        return Err("程序原始快捷方式入口已失效，请重新盘点".into());
+    }
+    let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    let mut command = Command::new(PathBuf::from(windows).join("explorer.exe"));
+    scrub_env(&mut command);
+    command.arg(entry);
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    Ok(command)
+}
+
+fn launch_discovered_shortcut(entry: &Path) -> Result<u32, String> {
+    discovered_shortcut_command(entry)?.spawn().map(|p| p.id()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod discovered_entry_tests {
+    use super::*;
+    #[test]
+    fn shortcut_command_preserves_one_path_argument_without_running_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("Assistant & tools.lnk");
+        std::fs::write(&entry, b"fixture only; never parsed or executed").unwrap();
+        let command = discovered_shortcut_command(&entry).unwrap();
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, [entry.as_os_str()]);
+        assert_eq!(Path::new(command.get_program()).file_name().unwrap(), "explorer.exe");
+        assert!(discovered_shortcut_command(&dir.path().join("missing.lnk")).is_err());
+        assert!(discovered_shortcut_command(Path::new("relative.lnk")).is_err());
+        let exe = dir.path().join("host.exe"); std::fs::write(&exe, b"x").unwrap();
+        assert!(discovered_shortcut_command(&exe).is_err());
     }
 }
 
@@ -494,8 +621,23 @@ mod registered_app_launch_tests {
 
 /// 直接打开主程序（用默认档案，不隔离）：用于普通原生程序
 pub fn launch_plain(exe: &Path) -> Result<u32, String> {
+    launch_plain_with_args(exe, &[])
+}
+
+fn launch_plain_with_args(exe: &Path, args: &[&str]) -> Result<u32, String> {
+    plain_command(exe, args)
+        .spawn()
+        .map(|ch| ch.id())
+        .map_err(|e| e.to_string())
+}
+
+/// 拆出来只为可测：参数拼对了没有，不该靠真的把进程拉起来才知道。
+fn plain_command(exe: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(exe);
     scrub_env(&mut c);
+    if !args.is_empty() {
+        c.args(args);
+    }
     if let Some(dir) = exe.parent() {
         c.current_dir(dir);
     }
@@ -504,7 +646,41 @@ pub fn launch_plain(exe: &Path) -> Result<u32, String> {
         use std::os::windows::process::CommandExt;
         c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    c.spawn().map(|ch| ch.id()).map_err(|e| e.to_string())
+    c
+}
+
+#[cfg(test)]
+mod launch_arg_tests {
+    use super::*;
+
+    #[test]
+    fn client_profile_is_passed_as_two_separate_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("host.exe");
+        std::fs::write(&exe, b"fixture only").unwrap();
+        let profile = dir.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        let at = profile.to_string_lossy().into_owned();
+
+        let c = plain_command(&exe, &["--client-profile", at.as_str()]);
+        let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, vec!["--client-profile".to_string(), at]);
+        // 路径带空格时也不能被拼成一个参数：`args` 逐项传，Cockpit 不拼命令行。
+        assert_eq!(Path::new(c.get_program()), exe.as_path());
+        assert_eq!(
+            c.get_current_dir().map(|p| p.to_path_buf()),
+            Some(dir.path().to_path_buf())
+        );
+    }
+
+    #[test]
+    fn launch_plain_still_passes_no_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("host.exe");
+        std::fs::write(&exe, b"fixture only").unwrap();
+        let c = plain_command(&exe, &[]);
+        assert_eq!(c.get_args().count(), 0);
+    }
 }
 
 /// 新开一个终端跑 CLI 程序（不注入隔离变量）
@@ -530,8 +706,7 @@ pub fn agent_running(app_id: &str, snap: &HashMap<u32, ProcInfo>) -> bool {
         !program_pids(&exe_name(&app).to_lowercase(), snap).is_empty()
     } else {
         load_instances(app_id).iter().any(|m| {
-            let pid = m["pid"].as_u64().unwrap_or(0) as u32;
-            pid != 0 && alive(snap, pid)
+            cli_running(m, snap)
         })
     }
 }
@@ -539,7 +714,7 @@ pub fn agent_running(app_id: &str, snap: &HashMap<u32, ProcInfo>) -> bool {
 pub fn locker_pids(app_id: &str, snap: &HashMap<u32, ProcInfo>) -> Vec<(u32, String)> {
     let wanted = crate::registry::lockers(app_id);
     snap.iter()
-        .filter(|(_, i)| wanted.iter().any(|w| *w == i.name))
+        .filter(|(_, i)| !i.independent && wanted.iter().any(|w| *w == i.name))
         .map(|(p, i)| (*p, i.name.clone()))
         .collect()
 }
@@ -602,7 +777,7 @@ pub fn procs_rows(snap: &HashMap<u32, ProcInfo>) -> Vec<Value> {
         } else {
             for m in load_instances(&app.id) {
                 let pid = m["pid"].as_u64().unwrap_or(0) as u32;
-                if pid != 0 && alive(snap, pid) {
+                if cli_running(&m, snap) {
                     rows.push(json!({
                         "app": format!("{} / {}", app.name, m["name"].as_str().unwrap_or("")),
                         "app_id": app.id,
@@ -639,7 +814,7 @@ mod tests {
             (8, "claude.exe".to_string()),
         ];
         let snap: HashMap<_, _> = entries.into_iter().map(|(pid, cmdline)| {
-            (pid, ProcInfo { name: "claude.exe".into(), cmdline })
+            (pid, ProcInfo { name: "claude.exe".into(), cmdline, profile: None, independent: false, started: 0 })
         }).collect();
         assert_eq!(program_pids_for_image("claude.exe", &snap, Some(image)), [1, 2, 3]);
         // 路径收紧只对需要确认映像的调用生效，其它产品仍保留原来的名称判据。

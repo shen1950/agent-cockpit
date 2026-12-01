@@ -1,7 +1,10 @@
 // Agent 注册表 + 本地存储（实例档案 / 配置）
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 pub const PROXY_PORT: u16 = 8788;
 
@@ -221,6 +224,9 @@ pub fn apps() -> Vec<AppDef> {
         // 这份登记是要跟着仓库发出去的，默认安装位置必须排第一。
         // kind 一律 electron：这几个（除 Grok Bot 待定）都是 VS Code / Chromium 壳，
         // isolatable 先按"能吃 --user-data-dir"记 true，与本机实测过的 Trae CN / ZCode 同规格。
+        curated("antigravity-ide", "Antigravity IDE", "electron",
+            &["{LOCALAPPDATA}/Programs/Antigravity IDE/Antigravity IDE.exe",
+              "{PROGRAMFILES}/Antigravity IDE/Antigravity IDE.exe"], "", None, false),
         curated("antigravity", "Antigravity", "electron",
             &["{LOCALAPPDATA}/Programs/antigravity/Antigravity.exe",
               "{LOCALAPPDATA}/Programs/Antigravity/Antigravity.exe",
@@ -252,7 +258,15 @@ pub fn apps() -> Vec<AppDef> {
         // isolatable=false：账号不在 user-data 里（agent/config 是独立的），只给
         // --user-data-dir 起第二个实例会跟第一个共用同一个登录，等于没隔离；
         // 它自带的 `--client-profile <目录>` 才是真多开开关（目录里要有
-        // .raccoon-lab-client.json 标记），驾驶舱还没接这条，先按仅换号登记。
+        // .raccoon-lab-client.json 标记）。
+        // **档案默认就在 C 盘家目录**，别为了省空间去搬：客户端把路径写死成
+        // join(homedir(), '.office-raccoon')，没有任何配置项；升级器装完会自己拉一次
+        // 应用，那次不带参数，于是在默认位置重建一份干净档案并重下 ~3 GB 运行时，
+        // 本地会话当场"消失"（2026-11-22 搬到 D、11-25 升级后又踩，已搬回 C）。
+        // 真要搬也能救：启动时走 profile-overrides.json 把新位置透传成
+        // `--client-profile`（见 launch_profile_override），但**升级后必须重新补快捷方式**，
+        // 否则又回默认位置分叉。它拒绝联接（ensurePrivateDirectory 自检），
+        // junction 那条路走不通。
         curated("raccoon", "商汤小浣熊", "electron",
             &["{LOCALAPPDATA}/Programs/@raccoonoffice-desktop/商汤小浣熊.exe",
               "{PROGRAMFILES}/@raccoonoffice-desktop/商汤小浣熊.exe"], "",
@@ -331,7 +345,6 @@ pub fn app_def(app_id: &str) -> Option<AppDef> {
     // 用 raw：被隐藏的条目仍要能被操作（否则无法"恢复显示"）
     all_apps_raw().into_iter().find(|a| a.id == app_id)
 }
-
 fn discovered_cache() -> &'static std::sync::Mutex<Vec<AppDef>> {
     static C: std::sync::OnceLock<std::sync::Mutex<Vec<AppDef>>> = std::sync::OnceLock::new();
     C.get_or_init(|| std::sync::Mutex::new(Vec::new()))
@@ -457,16 +470,29 @@ pub(crate) fn adoption_target(
 }
 
 fn save_discovered_seen(list: &[AppDef]) {
+    let _ = save_discovered_seen_checked(list);
+}
+
+fn save_discovered_seen_checked(list: &[AppDef]) -> Result<(), String> {
     let mut cfg = load_config();
-    cfg["discovered_apps"] = serde_json::to_value(list).unwrap_or_else(|_| json!([]));
-    save_config(&cfg);
+    cfg["discovered_apps"] = serde_json::to_value(list).map_err(|e| e.to_string())?;
+    save_config_checked(&cfg)
 }
 
 /// 把本次扫描结果与历史快照合并：
 /// - 新出现的程序记 first_seen（用于侧栏「新」标记）
 /// - 历史收录过、这次没扫到且 exe 已消失的，保留下来（识别为「已卸载」）
 /// - 历史收录过、这次没扫到但 exe 还在的（如快捷方式被删），照旧保留为已安装
+fn discovery_history_key(app: &AppDef) -> String {
+    if app.id.starts_with("auto-inventory-") { app.id.clone() }
+    else { app.exes.first().map(|s| crate::discover::norm_path(s)).unwrap_or_default() }
+}
+
 pub fn set_discovered(fresh: Vec<AppDef>) {
+    let _ = set_discovered_checked(fresh);
+}
+
+pub(crate) fn set_discovered_checked(fresh: Vec<AppDef>) -> Result<(), String> {
     let now = now_secs();
     // 手工适配已认领的 exe（主文件名或解析后的绝对路径）：历史快照里撞上的条目不再保留。
     // 这种条目本来就被 all_apps_raw 的同名去重遮蔽（界面上看不见），留着只会在 config 里堆僵尸——
@@ -477,6 +503,7 @@ pub fn set_discovered(fresh: Vec<AppDef>) {
     // 同名不同 exe 的程序（便携版等）是两个东西，别误删。
     let claimed = local_claimed_names();
     let claimed_entry = |a: &AppDef| -> bool {
+        if a.id.starts_with("auto-inventory-") { return false; }
         if claimed.contains(&crate::discover::norm(&exe_name(a))) {
             return true;
         }
@@ -489,13 +516,13 @@ pub fn set_discovered(fresh: Vec<AppDef>) {
         .into_iter()
         .filter(|a| !claimed_entry(a))
         .map(|a| {
-            let key = a.exes.first().cloned().unwrap_or_default().to_lowercase();
+            let key = discovery_history_key(&a);
             (key, a)
         })
         .collect();
     let mut out: Vec<AppDef> = Vec::new();
     for mut a in fresh {
-        let key = a.exes.first().cloned().unwrap_or_default().to_lowercase();
+        let key = discovery_history_key(&a);
         match prev.remove(&key) {
             Some(p) => {
                 a.first_seen = p.first_seen.max(1);
@@ -511,12 +538,13 @@ pub fn set_discovered(fresh: Vec<AppDef>) {
     }
     out.extend(prev.into_values());
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    save_discovered_seen(&out);
+    save_discovered_seen_checked(&out)?;
     let mut g = match discovered_cache().lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
     *g = out;
+    Ok(())
 }
 
 pub fn discovered() -> Vec<AppDef> {
@@ -539,19 +567,23 @@ pub fn discovered() -> Vec<AppDef> {
 
 /// 「清理记录」：把某条自动发现的程序从列表与快照里摘掉（不碰账号目录）
 pub fn forget_discovered(app_id: &str) -> bool {
+    forget_discovered_checked(app_id).unwrap_or(false)
+}
+
+pub(crate) fn forget_discovered_checked(app_id: &str) -> Result<bool, String> {
     let mut seen = discovered_seen();
     let before = seen.len();
     seen.retain(|a| a.id != app_id);
     if seen.len() == before {
-        return false;
+        return Ok(false);
     }
-    save_discovered_seen(&seen);
+    save_discovered_seen_checked(&seen)?;
     let mut g = match discovered_cache().lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
     g.retain(|a| a.id != app_id);
-    true
+    Ok(true)
 }
 
 /// 用户点开看过某条自动收录的程序：记下来，侧栏不再标「新」。
@@ -624,8 +656,12 @@ pub fn make_custom(name: &str, exe: &str) -> AppDef {
         exes: vec![exe.to_string()],
         env: String::new(),
         discovered: false,
-        isolatable: chromium,
-        profile: crate::discover::detect_profile(name),
+        isolatable: crate::discover::can_auto_isolate(name, exe, chromium),
+        profile: if crate::discover::is_xiaoai(name, exe) {
+            None
+        } else {
+            crate::discover::detect_profile(name)
+        },
         first_seen: 0,
         seen: true,
     }
@@ -675,6 +711,11 @@ pub fn remove_custom(app_id: &str) -> bool {
 /// QwenWorkCN.exe，自动发现那条记的是启动壳 Launcher.exe——名字键对不上，
 /// 靠 Launcher.exe 的完整路径键才能把它遮蔽掉。
 pub fn all_apps_raw() -> Vec<AppDef> {
+    crate::appcache::all_apps_raw()
+}
+
+/// 真正合并三份清单的本体。走 `appcache` 的短时缓存——直接调它会绕过缓存。
+pub fn all_apps_raw_uncached() -> Vec<AppDef> {
     let extra: Vec<AppDef> = custom_apps().into_iter().chain(discovered()).collect();
     merge_extra_apps(apps(), extra, &|a| resolve_exe(a).is_some())
 }
@@ -707,6 +748,12 @@ fn merge_extra_apps(
         })
         .collect();
     for d in extra {
+        // 通用发现已经按产品+安装位置+入口建立稳定身份。共享宿主的两条
+        // 快捷方式不能再因 exe 同名合并；内置产品认领在候选层完成。
+        if d.id.starts_with("auto-inventory-") {
+            if !out.iter().any(|a| a.id == d.id) { out.push(d); }
+            continue;
+        }
         let path_hit = d
             .exes
             .first()
@@ -1036,62 +1083,152 @@ pub(crate) fn expand(p: &str) -> PathBuf {
 /// MSIX 应用的安装目录带版本号（`OpenAI.Codex_26.1013.4894.0_x64__2p2nqsd0c76g0`），
 /// 每次升级整段换名字——登记路径只能写通配。这里只支持**路径里一个 `*`**：
 /// 命中前缀+后缀的兄弟目录里取修改时间最新的那个（升级后旧的通常还在，会残留）。
-fn glob_best(p: &Path) -> Option<PathBuf> {
-    let comps: Vec<String> = p
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    let idx = comps.iter().position(|c| c.contains('*'))?;
-    let pat = comps[idx].clone();
-    let (head, tail) = pat.split_once('*')?;
-    let prefix = comps[..idx].join("\\");
-    let rest = comps[idx + 1..].join("\\");
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for e in std::fs::read_dir(&prefix).ok()?.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(head) || !name.ends_with(tail) {
-            continue;
-        }
-        let cand = if rest.is_empty() { e.path() } else { e.path().join(&rest) };
-        if !cand.is_file() {
-            continue;
-        }
-        let t = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        if best.as_ref().map(|(bt, _)| t > *bt).unwrap_or(true) {
-            best = Some((t, cand));
-        }
-    }
-    best.map(|(_, p)| p)
+///
+/// 但对 MSIX 包「最新目录」不等于「能用」：商店更新分两步，先把新版本 Stage 到
+/// `WindowsApps`（目录和文件全齐、mtime 最新），再往 AppModel Repository 写注册。
+/// 中间这段时间（本机 2026-11-25 实测：Codex 26.1120.6357.0 07:13 Stage 完成，
+/// 08:48 仍未注册）按 mtime 挑就会挑中未注册的包，越过了启动链路
+/// （`chatgpt-launch.ps1` 会拿 `Get-AppxPackage` 校验传进来的 exe）直接报
+/// 「The selected Codex Store executable is not registered」。
+/// 所以：有已注册的候选就只在已注册里挑最新的；一个都没有才退回纯 mtime（老行为）。
+fn glob_best(pattern: &Path, registered: &impl Fn(&Path) -> bool) -> Option<(bool, PathBuf)> {
+    let wildcard_dir = pattern.ancestors().find(|p| {
+        p.file_name().is_some_and(|n| n.to_string_lossy().contains('*'))
+    })?;
+    let wildcard = wildcard_dir.file_name()?.to_str()?.to_ascii_lowercase();
+    let (head, tail) = wildcard.split_once('*')?;
+    let root = wildcard_dir.parent()?;
+    let suffix = pattern.strip_prefix(wildcard_dir).ok()?;
+    let msix = root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("WindowsApps"));
+    fs::read_dir(root).ok()?.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with(head) || !name.ends_with(tail) { return None; }
+        let dir = entry.path();
+        let exe = if suffix.as_os_str().is_empty() { dir.clone() } else { dir.join(suffix) };
+        if !exe.is_file() { return None; }
+        let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        Some((!msix || registered(&dir), modified, exe))
+    }).max().map(|(usable, _, exe)| (usable, exe))
+}
+
+/// 这个 MSIX 包（目录名就是 PackageFullName）是否**已注册给当前用户**。
+/// 只看 HKCU 的 AppModel Repository——Stage 完但没提交的包不会出现在这里。
+#[cfg(windows)]
+fn msix_registered(dir: &Path) -> bool {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+    let Some(full_name) = dir.file_name() else { return false };
+    let key = Path::new(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages").join(full_name);
+    let Ok(package) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(key, KEY_READ) else { return false };
+    // 同一包名可残留在旧卷；启动脚本比对的是实际 InstallLocation。
+    package.get_value::<std::ffi::OsString, _>("PackageRootFolder")
+        .is_ok_and(|root| Path::new(&root).components().map(|c| c.as_os_str().to_ascii_lowercase())
+            .eq(dir.components().map(|c| c.as_os_str().to_ascii_lowercase())))
+}
+
+#[cfg(not(windows))]
+fn msix_registered(_dir: &Path) -> bool {
+    false
 }
 
 pub fn resolve_exe(app: &AppDef) -> Option<PathBuf> {
+    // 解析可执行文件要 glob 扫目录 + 读 `.qoder-versions`，一次几十毫秒。
+    // `all_apps()` 的过滤和 `build_state` 的每条记录都要问一遍，
+    // 缓存几秒足够挡住同一轮里的重复探测。
+    let cache_key = format!("{}|{}", app.id, app.exes.join(";"));
+    let mut cache = RESOLVE_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, path)) = cache.get(&cache_key) {
+        if at.elapsed() < RESOLVE_TTL { return path.clone(); }
+    }
+    let found = resolve_exe_uncached(app);
+    cache.retain(|_, (at, _)| at.elapsed() < RESOLVE_TTL);
+    cache.insert(cache_key, (Instant::now(), found.clone()));
+    found
+}
+
+static RESOLVE_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<PathBuf>)>>> = OnceLock::new();
+const RESOLVE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn resolve_exe_uncached(app: &AppDef) -> Option<PathBuf> {
+    let saved = exe_overrides().get(&app.id).map(PathBuf::from);
+    let base = select_exe(app, saved.as_deref(), &msix_registered)?;
+    Some(newest_update(&base).unwrap_or(base))
+}
+
+fn select_exe(app: &AppDef, saved: Option<&Path>, registered: &impl Fn(&Path) -> bool) -> Option<PathBuf> {
     // 本机修过的路径优先：内置候选写的是官方默认位置，换台机器/换安装盘后
     // 由盘点或手动添加写一条覆盖，不必去改共享的内置清单。
-    if let Some(p) = exe_override(&app.id) {
-        return Some(newest_update(&p).unwrap_or(p));
-    }
-    let base = app
-        .exes
-        .iter()
-        .filter_map(|p| {
-            let e = expand(p);
-            if e.is_file() {
-                Some(e)
-            } else if p.contains('*') {
-                glob_best(&e)
-            } else {
-                None
+    let mut saved_pattern = None;
+    let mut saved_fallback = None;
+    if let Some(exe) = saved {
+        let store = exe.ancestors().find(|dir| dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("WindowsApps")));
+        if let Some(root) = store.filter(|_| app.id == "codex-desktop") {
+            if let Some(package) = codex_package_for_exe(root, exe).filter(|_| exe.is_file()) {
+                if registered(package) { return Some(exe.to_owned()); }
+                saved_fallback = Some(exe.to_owned());
             }
-        })
-        .next()?;
-    Some(newest_update(&base).unwrap_or(base))
+            // 覆盖路径可能来自其他盘；即使旧版本已被删除，也要搜索该卷。
+            saved_pattern = Some(root.join("OpenAI.Codex_*__2p2nqsd0c76g0").join("app").join("ChatGPT.exe"));
+        } else if exe.is_file() {
+            return Some(exe.to_owned());
+        }
+    }
+    let mut fallback = None;
+    for path in saved_pattern.into_iter().chain(app.exes.iter().map(|p| expand(p))) {
+        if path.is_file() { return Some(path); }
+        if let Some((usable, exe)) = glob_best(&path, registered) {
+            if usable || app.id != "codex-desktop" { return Some(exe); }
+            fallback.get_or_insert(exe);
+        }
+    }
+    fallback.or(saved_fallback)
+}
+
+fn codex_package_for_exe<'a>(root: &Path, exe: &'a Path) -> Option<&'a Path> {
+    let app = exe.parent()?;
+    let package = app.parent()?;
+    let name = package.file_name()?.to_str()?.to_ascii_lowercase();
+    (package.parent() == Some(root)
+        && name.starts_with("openai.codex_") && name.ends_with("__2p2nqsd0c76g0")
+        && app.file_name()?.eq_ignore_ascii_case("app")
+        && exe.file_name()?.eq_ignore_ascii_case("ChatGPT.exe")).then_some(package)
 }
 
 fn exe_override_file() -> PathBuf {
     base_dir().join("exe-overrides.json")
+}
+
+fn profile_override_file() -> PathBuf {
+    base_dir().join("profile-overrides.json")
+}
+
+/// 有些客户端把「档案在哪」写死在启动参数里（商汤小浣熊的 `--client-profile`）：
+/// 光把目录搬到别的盘不够，启动时还得把新位置喂回去，否则它按默认位置重建一份，
+/// 连带把 python/node/Chromium 整套运行时重装一遍（C 盘多出 3 GB / 4.3 万文件，
+/// 且它拒绝联接，C 侧接不住）。
+/// **默认应当留空**：小浣熊的档案就该在 `~/.office-raccoon`，搬走之后每次自动更新
+/// 都会被升级器那次无参自启打回默认位置并分叉（2026-11-25 又踩一次，已搬回）。
+/// 这张表只在用户明确要求搬走、且接受"每次升级后补快捷方式"时才有值。
+/// 覆盖表独立于 config.json，键是 app_id，值是目录绝对路径：
+///     {"raccoon": "D:\\某个真实目录"}      ← 目录不能是联接，客户端会自检拒掉
+/// 没有这个文件、没有该键、目录不存在、或给的是相对路径时一律 None —— 不改动任何原有启动行为。
+pub fn launch_profile_override(app_id: &str) -> Option<PathBuf> {
+    profile_override_in(&profile_override_file(), app_id)
+}
+
+fn profile_override_in(file: &Path, app_id: &str) -> Option<PathBuf> {
+    let text = fs::read_to_string(file).ok()?;
+    let table: Value = serde_json::from_str(&text).ok()?;
+    let raw = table.get(app_id)?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(raw);
+    // 相对路径不认：启动参数的语义是绝对目录，猜相对路径只会落到别处去。
+    if !dir.is_absolute() || !dir.is_dir() {
+        return None;
+    }
+    Some(dir)
 }
 
 fn exe_overrides_cache() -> &'static std::sync::Mutex<Option<std::collections::HashMap<String, String>>> {
@@ -1129,6 +1266,29 @@ fn save_exe_overrides(m: &std::collections::HashMap<String, String>) {
 
 /// 记下这台机器上某个内置产品的真实 exe 位置。文件独立存放，
 /// 不跟 config.json 抢写（那边有整份覆盖的老问题）。
+pub(crate) fn set_exe_override_checked(app_id: &str, exe: &str) -> Result<(), String> {
+    use std::io::Write;
+    if app_id.is_empty() || !Path::new(exe).is_file() { return Err("产品路径无效".into()); }
+    let mut map = exe_overrides();
+    map.insert(app_id.into(), exe.into());
+    fs::create_dir_all(base_dir()).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(base_dir()).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(), &map).map_err(|e| e.to_string())?;
+    tmp.flush().map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(exe_override_file()).map_err(|e| e.error.to_string())?;
+    *exe_overrides_cache().lock().unwrap_or_else(|p| p.into_inner()) = Some(map);
+    invalidate_app_paths();
+    Ok(())
+}
+
+fn invalidate_app_paths() {
+    if let Some(cache) = RESOLVE_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    crate::appcache::invalidate();
+}
+
 pub fn set_exe_override(app_id: &str, exe: &str) {
     if app_id.is_empty() || exe.is_empty() {
         return;
@@ -1139,6 +1299,7 @@ pub fn set_exe_override(app_id: &str, exe: &str) {
     *exe_overrides_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = Some(m);
+    invalidate_app_paths();
 }
 
 pub fn clear_exe_override(app_id: &str) {
@@ -1150,11 +1311,7 @@ pub fn clear_exe_override(app_id: &str) {
     *exe_overrides_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = Some(m);
-}
-
-fn exe_override(app_id: &str) -> Option<PathBuf> {
-    let p = PathBuf::from(exe_overrides().get(app_id)?.clone());
-    p.is_file().then_some(p)
+    invalidate_app_paths();
 }
 
 /// 盘点/快捷方式找回一个 exe：如果它对应某个本机还没装上的内置产品，
@@ -1168,6 +1325,8 @@ pub fn adopt_exe_for_candidate(name: &str, exe: &str) -> Option<String> {
 }
 
 pub fn adopt_discovered(d: &AppDef) -> Option<String> {
+    // 通用候选的产品关联必须由完整分类证据决定，不能退回裸 exe 名吸收共享宿主。
+    if d.id.starts_with("auto-inventory-") { return None; }
     let exe = d.exes.first()?;
     adopt_exe_for_candidate(&d.name, exe)
 }
@@ -1228,6 +1387,14 @@ pub fn profile_dir(app_id: &str) -> Option<PathBuf> {
         return None;
     }
     if let Some(p) = adopted_profile_dir(app_id, spec) {
+        return Some(p);
+    }
+    // 档案被搬到别处（走 `--client-profile` 启动的产品，如商汤小浣熊）：
+    // profile-overrides.json 记的是**当前真实位置**，必须优先于登记表里的历史默认值。
+    // 否则登记表里的旧路径（C 盘的 ~/.office-raccoon）会一直冒出来——换号提示照着它
+    // 念路径、认领账号照着它找目录，而那个目录早就搬走了。
+    // 没有覆盖项的产品这里恒为 None，行为不变。
+    if let Some(p) = launch_profile_override(app_id) {
         return Some(p);
     }
     if let Some(p) = derived_profile(app_id) {
@@ -1329,6 +1496,45 @@ pub(crate) fn is_reparse_point(p: &Path) -> bool {
     std::fs::symlink_metadata(p)
         .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
         .unwrap_or(false)
+}
+
+/// 联接真正指向的目录，前缀 `\\?\` 与 `\??\` 都剥掉（junction 的 SubstituteName 常是后者）。
+fn link_target_plain(p: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_link(p).ok()?;
+    let s = raw.to_string_lossy().into_owned();
+    let s = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix(r"\??\"))
+        .unwrap_or(&s)
+        .to_string();
+    let t = PathBuf::from(s);
+    t.exists().then_some(t)
+}
+
+/// 这个联接是不是"整体搬家"留下的入口链接。
+///
+/// 两种联接必须分开看：
+/// - **换号残留**：目标在驾驶舱自己的档案库（`instances/`、`backups/`）里，说明这本是换号
+///   留下的、却没被记录承认的指针。这类必须继续拦——放过去就是串号。
+/// - **整体搬家**：用户把整个数据目录挪到别的盘（如 `~/.zcode` → `D:\AIHome\.zcode`），
+///   原位置只留入口指针。这是合法且稳定的状态，不该被当成旧链接拦下来。
+///
+/// 判据只看"目标在不在档案库之外"，不看盘符、不看是否 verbatim，避免把判据写死成本机路径。
+pub(crate) fn is_relocation_link(p: &Path) -> bool {
+    if !is_reparse_point(p) { return false; }
+    let target = match link_target_plain(p) { Some(t) => t, None => return false };
+    let base = crate::storage::key(&base_dir()).trim_end_matches('\\').to_string();
+    let t = crate::storage::key(&target);
+    !(t == base || t.starts_with(&format!("{}\\", base)))
+}
+
+/// 把"整体搬家的入口链接"换成它的真实目标；普通路径原样返回。
+///
+/// 交给子进程（Python 同步脚本、外部工具）之前一定要走这一步——那些实现只认普通目录，
+/// 见到重解析点就拒。这里在 Rust 侧先解析掉，比在每种子进程里各写一份放宽逻辑安全得多。
+pub(crate) fn resolve_relocation(p: PathBuf) -> PathBuf {
+    if !is_relocation_link(&p) { return p; }
+    link_target_plain(&p).unwrap_or(p)
 }
 
 pub(crate) fn strip_verbatim(p: &Path) -> PathBuf {
@@ -2006,28 +2212,20 @@ pub fn load_config() -> Value {
 /// 先写临时文件再改名覆盖：fs::write 会把文件截断，另一边正在读的话
 /// 就会拿到半截 JSON，解析失败后一次保存就能把账本清空。
 pub fn save_config(cfg: &Value) {
-    let _ = fs::create_dir_all(base_dir());
-    let text = match serde_json::to_string_pretty(cfg) {
-        Ok(t) => t,
-        Err(_) => return,
-    };
-    let dst = config_file();
-    let tmp = dst.with_extension("json.tmp");
-    if fs::write(&tmp, &text).is_ok() {
-        // Windows 上 std 的 rename 带 REPLACE_EXISTING，可以直接盖过去
-        if fs::rename(&tmp, &dst).is_ok() {
-            if let Ok(mut c) = last_good().lock() {
-                *c = Some(cfg.clone());
-            }
-            return;
-        }
-        let _ = fs::remove_file(&tmp);
-    }
-    // 改名失败（被占用等）也要尽力落盘，别让改动整个丢掉
-    let _ = fs::write(&dst, &text);
-    if let Ok(mut c) = last_good().lock() {
-        *c = Some(cfg.clone());
-    }
+    let _ = save_config_checked(cfg);
+}
+
+pub(crate) fn save_config_checked(cfg: &Value) -> Result<(), String> {
+    use std::io::Write;
+    fs::create_dir_all(base_dir()).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(base_dir()).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(), cfg).map_err(|e| e.to_string())?;
+    tmp.flush().map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(config_file()).map_err(|e| format!("配置保存失败，原文件未截断：{}", e.error))?;
+    if let Ok(mut c) = last_good().lock() { *c = Some(cfg.clone()); }
+    invalidate_app_paths();
+    Ok(())
 }
 
 pub fn swaps_of(cfg: &Value) -> Value {
@@ -2061,6 +2259,90 @@ mod tests {
         assert_eq!(rows[1]["id"], editing["id"]);
         assert_eq!(rows[1]["title"], "乙");
         assert_eq!(rows[0], old_perk);
+    }
+
+    #[test]
+    fn xiaoai_custom_scan_entry_does_not_claim_a_shared_profile() {
+        // inventory::collect_detected 使用 make_custom，和 discover 路径必须遵守同一保护。
+        let exe = r"C:\Program Files\MI\HyperConnect\2.0.4.577\hyperConnect.exe";
+        let app = make_custom("超级小爱", exe);
+        assert_eq!(app.id, "custom-超级小爱");
+        assert_eq!(app.name, "超级小爱");
+        assert_eq!(app.exes, [exe]);
+        assert!(!app.isolatable, "不得把共享宿主推测为可隔离多开");
+        assert!(app.profile.is_none(), "不得自动接管小米互联共享档案");
+        assert!(app.env.is_empty());
+    }
+
+    #[test]
+    fn inventory_identity_keeps_distinct_entries_on_one_shared_host() {
+        let exe = r"C:\\Apps\\Shared\\host.exe";
+        let a = fake_app("auto-inventory-a", "Product A", exe, true);
+        let b = fake_app("auto-inventory-b", "Product B", exe, true);
+        let merged = merge_extra_apps(Vec::new(), vec![a.clone(), b, a], &|_| true);
+        assert_eq!(merged.len(), 2);
+        assert_ne!(merged[0].id, merged[1].id);
+        assert_ne!(discovery_history_key(&merged[0]), discovery_history_key(&merged[1]));
+    }
+
+    fn store_fixture(root: &Path, full_name: &str, seconds: u64) -> PathBuf {
+        let package = root.join(full_name);
+        let app = package.join("app");
+        fs::create_dir_all(&app).unwrap();
+        let exe = app.join("ChatGPT.exe");
+        fs::write(&exe, b"x").unwrap();
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Windows needs a directory handle with FILE_WRITE_ATTRIBUTES and BACKUP_SEMANTICS.
+            options.access_mode(0x100).custom_flags(0x02000000);
+        }
+        options.open(package).unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+        exe
+    }
+
+    #[test]
+    fn resolves_versioned_msix_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("WindowsApps");
+        let old = store_fixture(&root, "OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0", 100);
+        let new = store_fixture(&root, "OpenAI.Codex_2.0.0.0_x64__2p2nqsd0c76g0", 200);
+        let pattern = root.join("OpenAI.Codex_*_x64__2p2nqsd0c76g0/app/ChatGPT.exe");
+        let app = fake_app("codex-desktop", "ChatGPT", pattern.to_str().unwrap(), false);
+        let registered = |dir: &Path| dir == old.parent().unwrap().parent().unwrap();
+        assert_eq!(select_exe(&app, None, &registered), Some(old.clone()));
+        assert_eq!(select_exe(&app, None, &|_| false), Some(new.clone()));
+        // 已保存的具体版本（包括另一个卷）仍须通过同一套筛选。
+        let alternate = fake_app("codex-desktop", "ChatGPT", "missing", false);
+        assert_eq!(select_exe(&alternate, Some(&new), &registered), Some(old.clone()));
+        fs::remove_file(&new).unwrap();
+        assert_eq!(select_exe(&alternate, Some(&new), &registered), Some(old.clone()));
+        let plain = temp.path().join("custom.exe");
+        fs::write(&plain, b"x").unwrap();
+        assert_eq!(select_exe(&app, Some(&plain), &registered), Some(plain.clone()));
+    }
+
+    #[test]
+    fn saved_store_path_must_match_registered_install_and_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("other-volume/WindowsApps");
+        let root = temp.path().join("registered-volume/WindowsApps");
+        let full_name = "OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0";
+        let stale = store_fixture(&other, full_name, 200);
+        let good = store_fixture(&root, full_name, 100);
+        let foreign = store_fixture(&other, "Another.App_1.0.0.0_x64__2p2nqsd0c76g0", 300);
+        let wrong_entry = good.with_file_name("worker.exe");
+        fs::write(&wrong_entry, b"x").unwrap();
+        let pattern = root.join("OpenAI.Codex_*_x64__2p2nqsd0c76g0/app/ChatGPT.exe");
+        let app = fake_app("codex-desktop", "ChatGPT", pattern.to_str().unwrap(), false);
+        let registered = |dir: &Path| dir == good.parent().unwrap().parent().unwrap()
+            || dir == foreign.parent().unwrap().parent().unwrap();
+        for saved in [&stale, &foreign, &wrong_entry, &good] {
+            assert_eq!(select_exe(&app, Some(saved), &registered), Some(good.clone()));
+        }
     }
 
     fn fake_app(id: &str, name: &str, exe: &str, discovered: bool) -> AppDef {
@@ -2863,23 +3145,24 @@ mod msix_tests {
         assert!(profile_dir(&desktop.id).is_none());
     }
 
-    /// MSIX 安装目录带版本号，登记只能写通配：解析到的必须是真文件，
-    /// 且文件名对得上（不能把 app 目录里别的 exe 认成主程序）。
+    /// 档案被挪出默认位置时启动参数要能读到它；缺失、相对路径一律不认，
+    /// 否则会把客户端带到一个不存在的目录上，再照默认位置重建一份。
     #[test]
-    fn resolves_versioned_msix_dir() {
-        let app = match app_def("codex-desktop") {
-            Some(a) => a,
-            None => panic!("codex-desktop 没登记"),
-        };
-        match resolve_exe(&app) {
-            Some(p) => {
-                assert!(p.is_file(), "解析到但不是文件：{}", p.display());
-                let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
-                assert_eq!(n, "chatgpt.exe");
-                assert!(p.to_string_lossy().contains("OpenAI.Codex_"), "{}", p.display());
-            }
-            // 没装这台机器上就是 None，不算失败（测试要能跟着仓库走）
-            None => eprintln!("本机没装 OpenAI.Codex，跳过"),
-        }
+    fn profile_override_only_accepts_existing_absolute_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("profile-overrides.json");
+        let kept = tmp.path().join("profile");
+        fs::create_dir(&kept).unwrap();
+        let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
+        let body = format!(
+            "{{\"raccoon\":\"{}\",\"gone\":\"{}\",\"rel\":\"profile\"}}",
+            esc(&kept),
+            esc(&tmp.path().join("gone"))
+        );
+        fs::write(&file, body).unwrap();
+        assert_eq!(profile_override_in(&file, "raccoon"), Some(kept));
+        assert_eq!(profile_override_in(&file, "gone"), None);
+        assert_eq!(profile_override_in(&file, "rel"), None);
+        assert_eq!(profile_override_in(&file, "unregistered"), None);
     }
 }

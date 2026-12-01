@@ -65,8 +65,13 @@ pub fn self_check() -> Vec<String> {
     for app in crate::registry::all_apps_raw() {
         let id = app.id.as_str();
         // Native ChatGPT profiles are never repaired by creating/removing links.
+        // 整体搬家（数据根挪到别的盘、原位置只留入口链接）不是换号残留，不该报"旧链接"：
+        // 只有目标落回驾驶舱自己的档案库时才说明这是换号没收拾干净。
         if id == "codex-desktop" || id == crate::zcode::APP {
-            if profile_dir(id).is_some_and(|p| is_junction(&p)) {
+            let leftover = profile_dir(id).is_some_and(|p| {
+                is_junction(&p) && !crate::registry::is_relocation_link(&p)
+            });
+            if leftover {
                 out.push(format!("{}资料目录仍有旧链接，请先备份并单独处理；本次启动未改动资料。",app.name));
             }
             continue;
@@ -316,14 +321,17 @@ pub fn swap_set(app_id: &str, name: &str, force: bool) -> SwapOut {
     // 商汤小浣熊只认**真实目录**：档案根带 .raccoon-lab-client.json 标记，客户端
     // openClientProfile 里对 lstat 出来的链接一律报「客户端配置目录无效」——用 junction
     // 换号会让它整个起不来。它自己支持 `--client-profile <目录>` 做多档案（每个目录要有
-    // 那份标记），驾驶舱还没接这条，所以这里老实拦住，别去 rename 一个能被它拒掉的目录。
+    // 那份标记），启动那条路已经接了（registry::launch_profile_override），但"换号"要
+    // 同时搬登录态和改启动参数，驾驶舱还没接，所以这里老实拦住，别去 rename 一个能被它拒掉的目录。
+    // 文案里的路径要念**这个账号自己的** data_dir（档案可能已被搬到别的盘），
+    // 不能念 profile_dir() 的默认值——那会指向早就搬走的旧位置。
     if app_id == "raccoon" {
         return SwapOut::err(format!(
             "商汤小浣熊只认真实目录（档案根有 .raccoon-lab-client.json 标记，链接一律拒绝），\
              用目录链接换号会让它启动失败，驾驶舱不做这一步。\n\
              换号请在小浣熊里退出登录、再登另一个号（当前档案 {}），\
              登进来之后这张卡会自己认出当前登录的是谁。",
-            p.display()
+            instance_dir.display()
         ));
     }
     let snap = snapshot_fresh();
@@ -365,6 +373,21 @@ pub fn swap_set(app_id: &str, name: &str, force: bool) -> SwapOut {
         && crate::registry::is_bound_to(app_id, &instance_dir)
     {
         return SwapOut::ok("该实例已是当前账号");
+    }
+    // 档案入口是"整体搬家"留下的联接（C 盘家目录 → D 盘真实目录那种迁移，不是换号入口）：
+    // 摘掉它不会伤数据，但会让程序下次启动在原位置另建一份空档案，用户从此对着空窗口。
+    // 这种产品换号只能在客户端里退登再登——和"一份档案多个账号"同一条路。
+    if crate::registry::is_relocation_link(&p) {
+        let to = crate::registry::reparse_bound_dir(&p)
+            .map(|t| t.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "别处".to_string());
+        return SwapOut::err(format!(
+            "{} 指向 {}，这是本机把档案整体搬到别的盘留下的联接，不是换号入口。\n\
+             驾驶舱不会去摘它（摘了程序会在原位置另建一份空档案）。\n\
+             换号请在客户端里退出登录、再登另一个号；登录态变了，卡上的名字会自己跟着变。",
+            p.display(),
+            to
+        ));
     }
     if is_junction(&p) {
         let _ = remove_link(&p); // 只删链接，不碰目标
@@ -507,14 +530,25 @@ pub fn swap_clear(app_id: &str) -> (bool, String) {
     // 原地账号本来就是这台机器的默认档案：默认位置没有链接、也没有让位备份，
     // 磁盘上没有任何东西可还原。记录保留（否则启动体检会照着磁盘把它重新写回来）。
     // 这一条必须走在"程序在跑"之前：没有文件要动，就没有资格要求用户关掉客户端。
-    if cur["in_place"].as_bool().unwrap_or(false) && !is_junction(&p) {
+    // 默认入口是个"整体搬家"的联接（C 盘 → D 盘那种迁移）：它不是换号留下的，
+    // 摘掉它等于把用户的迁移拆了，这里一律不碰——沿着它打开的还是同一份档案。
+    let relocation = crate::registry::is_relocation_link(&p);
+    if cur["in_place"].as_bool().unwrap_or(false) && (!is_junction(&p) || relocation) {
         return (
             true,
             format!(
-                "「{}」本来就是 {} 的默认档案，数据一直在 {}，没有搬家，也没有可还原的备份。",
+                "「{}」本来就是 {} 的默认档案，数据一直在 {}，没有搬家，也没有可还原的备份。{}",
                 cur["instance"].as_str().unwrap_or(""),
                 app.name,
-                p.display()
+                p.display(),
+                if relocation {
+                    let to = crate::registry::reparse_bound_dir(&p)
+                        .map(|t| t.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    format!("\n（入口是个整体搬家的联接，指向 {}；驾驶舱没动它。）", to)
+                } else {
+                    String::new()
+                }
             ),
         );
     }
@@ -522,7 +556,7 @@ pub fn swap_clear(app_id: &str) -> (bool, String) {
         return (false, format!("请先关闭所有 {} 窗口/终端再还原", app.name));
     }
     // 原地账号的换号记录若真挂着链接（下面要改名），才需要程序停着
-    if is_junction(&p) {
+    if is_junction(&p) && !relocation {
         let _ = remove_link(&p);
     }
     let orig = cur["original"].as_str().unwrap_or("");
@@ -721,6 +755,48 @@ fn leaf(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 整体搬家 vs 换号残留必须分开判：
+    /// 指向档案库之外的联接（数据根被挪到别的盘）= 合法状态，不该报"旧链接"；
+    /// 普通目录根本不是链接；断链也不能被当成搬家放行。
+    #[test]
+    fn relocation_link_outside_store_is_not_a_leftover() {
+        let tmp = std::env::temp_dir().join("cockpit-relocation-link-test");
+        let _ = fs::remove_dir_all(&tmp);
+        let real = tmp.join("real");
+        fs::create_dir_all(real.join("v2")).unwrap();
+        fs::write(real.join("v2").join("x.json"), "{}").unwrap();
+
+        let link = tmp.join("link");
+        mklink_junction(&link, &real).unwrap();
+
+        assert!(is_junction(&link), "夹具本身得是联接");
+        assert!(crate::registry::is_relocation_link(&link), "指向档案库之外的联接＝整体搬家");
+        assert!(!crate::registry::is_relocation_link(&real), "普通目录不是链接");
+        assert!(!crate::registry::is_reparse_point(&real), "普通目录不该被判成重解析点");
+
+        // 交给子进程前要先解析成真实目标，否则 Python 侧见到链接就拒
+        let resolved = crate::registry::resolve_relocation(link.clone());
+        assert_eq!(
+            crate::storage::key(&resolved),
+            crate::storage::key(&real),
+            "整体搬家的联接应解析成真实目标"
+        );
+        assert_eq!(
+            crate::registry::resolve_relocation(real.clone()),
+            real,
+            "普通目录原样返回"
+        );
+
+        // 断链：目标被删掉后不能算"整体搬家"，否则会把真正的坏链接放过去
+        let dangling = tmp.join("dangling");
+        fs::create_dir_all(tmp.join("will-go")).unwrap();
+        mklink_junction(&dangling, &tmp.join("will-go")).unwrap();
+        fs::remove_dir_all(tmp.join("will-go")).unwrap();
+        assert!(!crate::registry::is_relocation_link(&dangling), "断链不是合法搬家");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     /// 真机才跑（`cargo test -- --include-ignored`）。手动往 config 里塞一条 Qoder CN 的换号记录，
     /// 再跑一遍启动体检：**共用一份档案的产品不该有换号记录可以对账**——照旧对账只会得出

@@ -54,6 +54,11 @@ pub fn scan_stamp() -> String {
 /// 扫一遍开始菜单/桌面，把新装的 AI 程序并入列表；手工适配过的不覆盖。
 /// 命中一个本机还没装上的内置产品时，写成该产品的本机路径覆盖，不再造重复卡。
 pub fn do_rescan() -> usize {
+    let _guard = cmd_guard();
+    do_rescan_locked()
+}
+
+fn do_rescan_locked() -> usize {
     // 启动/重新扫描与盘点共用注册表、PATH 和安装根探测，不能只有手动盘点才找得到。
     let skip = reg::local_claimed_names();
     let list = crate::discover::discover(&skip);
@@ -67,7 +72,10 @@ pub fn do_rescan() -> usize {
         }
     }
     let n = kept.len() + adopted;
-    reg::set_discovered(kept);
+    if let Err(e) = reg::set_discovered_checked(kept) {
+        crate::inventory::record_commit_error(&e);
+        return 0;
+    }
     // 顺手抽出各程序真实图标，侧栏要用
     let pairs: Vec<(String, String)> = reg::all_apps()
         .iter()
@@ -206,8 +214,12 @@ pub async fn add_app(exe: String, name: Option<String>) -> Value {
 
 /// 一键盘点本机 Agent：三路查安装痕迹 + 与上次快照比对，报新装/卸载/内置路径失效
 #[tauri::command]
-pub fn scan_inventory() -> Value {
-    crate::inventory::scan()
+pub async fn scan_inventory() -> Value {
+    tauri::async_runtime::spawn_blocking(|| {
+        let _guard = cmd_guard();
+        crate::inventory::scan()
+    }).await
+        .unwrap_or_else(|_| json!({"ok":false,"msg":"程序盘点任务异常结束，上次记录未删除"}))
 }
 
 /// 选目录对话框：前端拿 {ok, path} 回填输入框
@@ -284,8 +296,28 @@ pub fn get_key_plain(site: String, id: String) -> String {
 /// 逐账号数档案文件（identity::inspect，实测 250-300ms）、EnumWindows——以前是同步命令，
 /// 全部跑在主线程上，前端每 4 秒 invoke 一次，滚动/缩放正好撞上就被卡住几百毫秒。
 #[tauri::command]
-pub async fn get_state(state_ref: tauri::State<'_, AppState>) -> Result<Value, String> {
-    Ok(state::build_state(&state_ref.proxy))
+pub async fn get_state(state_ref: tauri::State<'_, AppState>, home_only: Option<bool>) -> Result<Value, String> {
+    let proxy = state_ref.proxy.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if home_only == Some(true) { state::home_state(&proxy) } else { state::build_state(&proxy) }
+    }).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_startup_catalog() -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(state::startup_catalog).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_proxy_details(state_ref: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let proxy = state_ref.proxy.clone();
+    tauri::async_runtime::spawn_blocking(move || state::proxy_details(&proxy)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn startup_painted(elapsed_ms: u32) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| crate::lifecycle::note(&format!("首页程序列表已绘制，页面启动后 {elapsed_ms} ms")));
 }
 
 #[tauri::command]
@@ -405,10 +437,14 @@ pub async fn action(
     handle: tauri::AppHandle,
     payload: Value,
 ) -> Result<Value, String> {
-    if crate::qoder_account::supports(payload["app"].as_str().unwrap_or("")) || crate::antigravity::onboarding_action(&payload) {
+    if crate::qoder_account::supports(payload["app"].as_str().unwrap_or("")) ||
+        crate::antigravity::onboarding_action(&payload) || matches!(payload["action"].as_str().unwrap_or(""),
+        "key_group_update" | "key_probe_once" | "key_catalog_check" | "group_models" | "key_probe_cancel"
+        | "discovery_view" | "discovery_decide" | "discovery_rules" | "rescan" | "plan_fetch" | "profile_open" | "profile_create" | "profile_start_account") {
+        // 网络/盘点等待不占用异步执行线程；窗口可继续响应。
         return tauri::async_runtime::spawn_blocking(move || service_action(&handle, &payload))
             .await
-            .map_err(|_| "账号任务异常结束".to_string())?;
+            .map_err(|_| "密钥工具任务异常结束".to_string())?;
     }
     service_action(&handle, &payload)
 }
@@ -419,6 +455,16 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
     use tauri::Manager;
     let state_ref = handle.state::<AppState>();
     let act = payload["action"].as_str().unwrap_or("").to_string();
+    if matches!(act.as_str(), "discovery_view" | "discovery_decide" | "discovery_rules") {
+        let _guard = cmd_guard();
+        return Ok(crate::inventory::handle_action(payload).unwrap_or_else(|| err("未知程序审核动作")));
+    }
+    if matches!(act.as_str(), "key_group_update" | "key_probe_once" | "key_catalog_check" | "group_models" | "key_probe_cancel") {
+        // 此工具内部只在快照和落账时拿锁；不能经过下面的全局 CMD_LOCK。
+        return Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            keys::key_tools_action(&act, payload).unwrap_or_else(|| err("未知密钥工具动作"))
+        })).unwrap_or_else(|_| err("密钥工具内部错误，请稍后重试")));
+    }
     // 「一键刷新全部额度」不在这里同步跑：十几个账号挨个读，官网那条还要建隐藏窗口，
     // 一路同步下去窗口要冻好几分钟。起个后台任务，界面靠 4 秒一轮的进度自己看。
     if act == "refresh_all" {
@@ -451,7 +497,7 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
     // 所以界面看着是活的。锁只在真正落账的那一段拿。
     // Qoder 的探测/一键也走这条"锁外探测"的路：它们要等上游响应（国内版那条探测最坏 25 秒），
     // 持锁跑就是"点了没反应、别的动作全被挡"——2026-10-20 实测复现过。
-    if crate::antigravity::onboarding_action(payload) || act.starts_with("chatgpt_") || act.starts_with("zcproxy_") || app_id == "zcode" || matches!(
+    if matches!(act.as_str(), "profile_open" | "profile_create" | "profile_start_account") || crate::antigravity::onboarding_action(payload) || act.starts_with("chatgpt_") || act.starts_with("zcproxy_") || app_id == "zcode" || matches!(
         act.as_str(),
         "key_test" | "key_probe_models" | "key_models" | "key_chat"
             | "qproxy_probe" | "qproxy_oneclick"
@@ -472,7 +518,7 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
             | "checkin_claim" | "checkin_refresh_one"
             // 导出只写一个 CSV 文件（自带路径，不碰共享状态）；开文件夹就起个 explorer。
             // 都不压锁，界面上点了立刻要有反应
-            | "checkin_export" | "reveal_dir"
+            | "checkin_export" | "reveal_dir" | "plan_fetch"
     ) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_action(&act, &app_id, &name, &payload, &state_ref)
@@ -493,6 +539,12 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
 }
 
 fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppState) -> Value {
+    if let Some(result) = crate::machine::xiaoai::handle_action(act, app_id, name, payload) { return result; }
+    if matches!(act, "profile_create" | "profile_open" | "profile_start_account") {
+        return match procs::profile_windows::open(app_id, name, act) {
+            Ok(msg) => ok(msg), Err(msg) => err(msg),
+        };
+    }
     if app_id == crate::zcode::APP {
         let mut request = payload.clone(); request["app"] = json!(app_id); request["name"] = json!(name);
         if let Some(result) = crate::zcode::action(act, &request) { return result; }
@@ -519,7 +571,11 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             let mut sources = Vec::new();
             let mut default_claimed_by = String::new();
             if let Some(p) = reg::profile_dir(app_id) {
-                let junction = reg::is_reparse_point(&p);
+                // junction 只指"换号入口"这一种。整体搬家的迁移联接（C 盘 → D 盘）
+                // 也是重解析点，但它指的就是原始档案，不能一起判成已被换号接管——
+                // 否则界面上「使用本机现有档案」会被灰掉，接管的报错也跟着误导。
+                let junction = reg::is_reparse_point(&p) && !reg::is_relocation_link(&p);
+                let moved_to = if reg::is_relocation_link(&p) { reg::reparse_bound_dir(&p) } else { None };
                 let has = p.is_dir() && space::dir_has_data(&p);
                 // 这份默认档案已经被哪张卡认领了（原地账号就是挂在它上面的）
                 default_claimed_by = reg::bound_instance_name(app_id).unwrap_or_default();
@@ -533,6 +589,9 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
                     "里面是空的，没有可带过去的对话与记忆".to_string()
                 } else if !default_claimed_by.is_empty() {
                     format!("已经被账号「{}」认领了", default_claimed_by)
+                } else if let Some(t) = &moved_to {
+                    // 说清楚"这不是换号链接"：用户看到 junction 三个字第一反应是被接管了
+                    format!("档案整个搬到了 {}（Windows 联接，本机迁移用），接管照常，不搬也不复制", t.display())
                 } else {
                     "程序现在打开的就是这一份".to_string()
                 };
@@ -542,6 +601,7 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
                     "label": "本机的原有档案",
                     "path": p.to_string_lossy(),
                     "junction": junction, "has_data": has,
+                    "moved_to": moved_to.map(|t| t.to_string_lossy().into_owned()).unwrap_or_default(),
                     "facts": facts,
                     "note": note,
                 }));
@@ -897,6 +957,7 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
                     Ok(pid) => {
                         let mut m = meta.clone();
                         m["pid"] = json!(pid);
+                        m["pid_started"] = json!(procs::snapshot_fresh().get(&pid).map(|p|p.started));
                         reg::save_instance(app_id, &m);
                         ok(format!(
                             "已在新终端启动 {}「{}」（{}，PID {}）",
@@ -916,6 +977,8 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             let r = procs::launch_default_app(&app, &exe).map(|_| ());
             match r {
                 Ok(_) if reg::registered_app_id(app_id).is_some() => ok(format!("已打开 {}", app.name)),
+                Ok(_) if app.id.starts_with("auto-inventory-") => ok(format!(
+                    "已打开 {}（仅启动原程序入口，账号隔离与积分能力尚未适配）", app.name)),
                 Ok(_) if app.kind == "plain" => ok(format!(
                     "已打开 {}（该程序不支持独立数据目录，多开无效）", app.name)),
                 Ok(_) => ok(format!("已打开 {}", app.name)),
@@ -936,7 +999,7 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
                     .and_then(|m| m["pid"].as_u64())
                     .unwrap_or(0) as u32;
                 let snap = procs::snapshot_fresh();
-                if pid != 0 && procs::alive(&snap, pid) {
+                if meta.as_ref().is_some_and(|m| procs::cli_running(m, &snap)) {
                     procs::kill_pids(&[pid]);
                     return ok(format!("已结束 PID {}", pid));
                 }
@@ -952,7 +1015,7 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             let mut pids = procs::instance_pids(&app, &cands, &snap);
             // 换号账号的进程命令行里出现的是产品默认档案路径，匹配不到实例目录；
             // 这里必须与 state.rs 的"运行中"判定同一套口径，否则卡片显示运行中却点不动。
-            let program_level = pids.is_empty()
+            let program_level = !state::isolatable(app_id) && pids.is_empty()
                 && swaps
                     .get(app_id)
                     .and_then(|s| s["instance"].as_str())
@@ -1383,6 +1446,16 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             let bound = meta["quota_user_id"].as_str().unwrap_or("").trim().to_string();
             let bound_name = meta["quota_account"].as_str().unwrap_or("").to_string();
             let force = payload.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            // force 改绑也不许造出双卡同号：目标 uid 被别的卡占着时硬拒，
+            // 否则两张卡显示同一份余额，串号从 force 这个后门回来（11-25 双账号陷阱）
+            if force && !bound.is_empty() && bound != q.user_id {
+                if let Some(other) = rebind_target_taken(&reg::load_instances(app_id), name, &q.user_id) {
+                    return err(format!(
+                        "本机登录的「{}」已经绑在「{}」上，「{}」不能改绑过去——两张卡会显示同一份余额。\n\
+                         这张卡要读自己的余额：点「刷新额度」，在弹出的官网登录窗口里登它自己的号。",
+                        q.account, other, name));
+                }
+            }
             if !bound.is_empty() && bound != q.user_id && !force {
                 // 产品名从 registry 现取（照 locally_readable_names 的规矩，不写第二份真值）：
                 // 早先这句写死"本机 Qoder"，MiMo/Antigravity/Coze 这些同样整机一份的产品
@@ -1561,6 +1634,14 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             let why = d["msg"].as_str().unwrap_or("官网读不到").to_string();
             let need_login = d["need_login"].as_bool().unwrap_or(false);
             let mut v = run_action("pull_local", app_id, name, payload, st);
+            // 官网登录态掉了就该去登录，跟本机此刻登着谁无关：降级读出的串号噪音
+            // 不上抛，改走前端 need_login 分支（开这个号自己的登录窗口）
+            if login_gap_overrides_mismatch(&v, need_login) {
+                return json!({
+                    "ok": false, "need_login": true, "detail_error": why,
+                    "msg": format!("「{}」的官网登录态读不到：{}", name, why),
+                });
+            }
             if v["ok"].as_bool() == Some(true) {
                 // 只报"缺了哪一层、为什么"。该点哪个按钮归界面说——后端文案里点按钮名，
                 // 界面一改按钮就叫不上了（这条规矩是 10-12 那回"提示指着一个不存在的按钮"定下的）
@@ -1942,6 +2023,20 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
             payload["name"].as_str().unwrap_or(""),
             act == "hide_account",
         ),
+        // ===== 订阅套餐（coding plan）=====
+        // 百炼 Token Plan / 龙猫 Token 资源包这类「买的是额度、不是程序」的东西。
+        // 放在 app_free：这一页是全局台账，没有"当前选中的 Agent"。
+        "plans_view" => json!({ "ok": true, "view": crate::plans::view() }),
+        "plan_save" => {
+            let (o, m, id) = crate::plans::save(&payload["item"]);
+            if o { json!({ "ok": true, "msg": m, "id": id }) } else { err(m) }
+        }
+        "plan_delete" => {
+            let (o, m) = crate::plans::remove(payload["id"].as_str().unwrap_or(""));
+            if o { ok(m) } else { err(m) }
+        }
+        // 抓一次。失败不动已有数字（见 plans.rs 文件头第 ① 条）
+        "plan_fetch" => crate::plans::fetch(payload["id"].as_str().unwrap_or("")),
         // ===== Web 远程控制（手机扫码）=====
         // 这些动作只给桌面端用；手机端能碰的只有 remote.rs 里 WEB_ACTIONS 那张表
         "remote_view" => {
@@ -2111,8 +2206,17 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
         }
 
         "rescan" => {
-            let n = do_rescan();
-            ok(format!("已重新扫描本机，收录 {} 个 AI 程序", n))
+            let n = do_rescan_locked();
+            let discovery = crate::inventory::discovery_view();
+            let pending = discovery["counts"]["pending"].as_u64().unwrap_or(0);
+            let warning = if discovery["ok"].as_bool() == Some(false) {
+                discovery["msg"].as_str().unwrap_or("发现记录不可用")
+            } else { discovery["probe_error"].as_str().unwrap_or("") };
+            let rules_warning = discovery["rules_error"].as_str().unwrap_or("");
+            json!({"ok":warning.is_empty() && rules_warning.is_empty(),"discovery":discovery,
+                "msg":if warning.is_empty() && rules_warning.is_empty() {
+                    format!("已重新扫描：识别/收录 {n} 个 AI 程序；{pending} 个待确认，可在设置 → 高级 → 程序发现与审核查看")
+                } else { format!("扫描保留了上次记录：{warning} {rules_warning}") }})
         }
 
         // ===== 每日签到 =====
@@ -3560,10 +3664,24 @@ fn profile_facts(app_id: &str, dir: &Path, name: Option<&str>) -> Value {
     })
 }
 
+/// 这个目录还能不能当「我本地一直在用的那份档案」来接管。
+///
+/// 重解析点有两种，不能一起判死：
+///   * **换号联接**（指向 `instances/<产品>/…`）：那份"原始档案"已经让位在别处，
+///     入口被换了号，不该再拿它当原始档案——先「还原默认」。
+///   * **迁移联接**（整个家目录搬去 D 盘，C 侧留个 junction 当入口，见 2026-11-22 的
+///     搬迁）：它指的就是原始档案本身，程序也一直从这个路径打开，接管完全成立。
+/// 早先一律按"是 junction 就等于被换号接管"处理，D 盘迁移之后新增这类产品的账号
+/// 全被挡在门外（WorkBuddy 国际版就是这么报「没有可接管的目录」的）。
+fn seedable_archive(p: &Path) -> bool {
+    p.is_dir()
+        && (!crate::registry::is_reparse_point(p) || crate::registry::is_relocation_link(p))
+        && space::dir_has_data(p)
+}
+
 /// 「我本地一直在用的那份档案」——程序当前的默认档案，且里面真有东西。
-/// 是 junction 说明已被换号接管，不算"原始档案"。
-fn seed_profile(app_id: &str) -> Option<PathBuf> {    crate::registry::profile_dir(app_id)
-        .filter(|p| p.is_dir() && !crate::registry::is_reparse_point(p) && space::dir_has_data(p))
+fn seed_profile(app_id: &str) -> Option<PathBuf> {
+    crate::registry::profile_dir(app_id).filter(|p| seedable_archive(p))
 }
 
 /// 退而求其次：已有账号里最近活跃的那个（用它来"继承上一个号的对话与记忆"）
@@ -3696,6 +3814,29 @@ fn web_quota_msg(d: &Value) -> String {
     msg
 }
 
+/// 官网会话缺失（need_login）时，降级读本机读出的 mismatch/already_bound 是换号模式的
+/// 正常现象——本机登着别的号跟"这个号的官网登录态掉了"毫无关系。此时唯一正确的出口是
+/// 打开这个号自己的登录窗口；上抛改绑弹窗的话，取消＝刷新不了，改绑＝双卡同号（11-25）。
+fn login_gap_overrides_mismatch(v: &Value, need_login: bool) -> bool {
+    need_login
+        && (v["mismatch"].as_bool() == Some(true) || v["already_bound"].as_bool() == Some(true))
+}
+
+/// 改绑目标 uid 已被同程序的别的卡绑着时，返回那张卡的名字。
+/// 「一个登录态只绑一个档案」原本只在首绑时查，已绑卡走 mismatch+force 就绕过去了。
+fn rebind_target_taken(instances: &[Value], name: &str, uid: &str) -> Option<String> {
+    if uid.is_empty() {
+        return None;
+    }
+    instances
+        .iter()
+        .find(|o| {
+            o["name"].as_str().unwrap_or("") != name
+                && o["quota_user_id"].as_str().unwrap_or("") == uid
+        })
+        .map(|o| o["name"].as_str().unwrap_or("?").to_string())
+}
+
 /// 接管账号的数据目录＝默认档案目录本身；其它来源才在 instances/ 下新建。
 /// 这条判据钉死「接管不许搬家」——早期 adopt 把用户天天用的档案 rename 进
 /// instances/，档案因此离开原位，还原默认还没有退路。
@@ -3731,6 +3872,30 @@ mod tests {
         assert_eq!(result["ok"], false);
         assert!(result["msg"].as_str().unwrap().contains("请选择 Claude 桌面版"));
         assert!(procs::open_native_data_dir("claude").is_err());
+    }
+
+    /// 迁移联接（C 盘家目录 → D 盘真实目录）指的是原始档案本身，必须还能被接管；
+    /// 只有「换号入口」那种指向 instances/ 的联接才该被挡。WorkBuddy 国际版 12-01
+    /// 报「没有可接管的目录」就是这条判据把迁移联接一起判死了。
+    #[test]
+    fn seedable_archive_accepts_relocation_link() {
+        let root = std::env::temp_dir().join(format!("cockpit-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real");
+        let link = root.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("login.json"), b"{}").unwrap();
+        crate::swap::mklink_junction(&link, &real).expect("夹具：临时联接建不出来");
+        assert!(
+            crate::registry::is_relocation_link(&link),
+            "临时目录里的联接不该落在驾驶舱数据根下面"
+        );
+        assert!(seedable_archive(&link), "迁移联接指的仍是原始档案，应该能接管");
+        assert!(seedable_archive(&real), "普通目录本来就该能接管");
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(!seedable_archive(&empty), "空目录没有东西可接管");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 接管＝原地登记：账号目录必须就是默认档案目录本身，一个字节都不搬。
@@ -3776,6 +3941,8 @@ mod tests {
             "checkin_claim", "checkin_auto",
             // 隐藏/恢复账号只写账号卡记录，空入参也该由这里接住并回一句原因
             "hide_account", "unhide_account",
+            // 订阅套餐：空入参下 view 正常返回，其余三条都在校验阶段就回绝
+            "plans_view", "plan_save", "plan_delete", "plan_fetch",
         ] {
             let p = json!({ "action": act });
             assert!(app_free(act, &p, &st).is_some(), "{} 应该被 app_free 接住", act);
@@ -3850,5 +4017,41 @@ mod tests {
         assert_eq!(probe_stat_key("", "model"), None);
         assert_eq!(probe_stat_key("qoder", "   "), None);
         assert_eq!(probe_stat_key("qoder", "qoder/"), None);
+    }
+
+    /// 11-25 双账号陷阱：官网登录态掉了（need_login）时，降级读本机读出的
+    /// mismatch/already_bound 必须被压下来走登录窗口，不许上抛改绑弹窗。
+    #[test]
+    fn login_gap_hides_machine_mismatch_noise() {
+        let mm = json!({"ok": false, "mismatch": true, "msg": "本机登的是别的号"});
+        let ab = json!({"ok": false, "already_bound": true});
+        assert!(login_gap_overrides_mismatch(&mm, true));
+        assert!(login_gap_overrides_mismatch(&ab, true));
+        // 官网层不是登录问题（如网络错）时，保持原有 mismatch 语义
+        assert!(!login_gap_overrides_mismatch(&mm, false));
+        // 本机读成功或普通报错都不受影响
+        assert!(!login_gap_overrides_mismatch(&json!({"ok": true}), true));
+        assert!(!login_gap_overrides_mismatch(&json!({"ok": false, "msg": "读取失败"}), true));
+    }
+
+    /// force 改绑不许把同一个登录态绑到两张卡上（11-25：点「改绑为当前账号」后
+    /// 两张卡都显示第二个号的余额）。
+    #[test]
+    fn force_rebind_cannot_double_bind_one_login() {
+        let insts = vec![
+            json!({"name": "nick9994374911", "quota_user_id": "u-nick"}),
+            json!({"name": "shen1950", "quota_user_id": "u-shen"}),
+        ];
+        // shen1950 想改绑成 nick 的 uid：被 nick 的卡占着，必须拒
+        assert_eq!(
+            rebind_target_taken(&insts, "shen1950", "u-nick").as_deref(),
+            Some("nick9994374911")
+        );
+        // 自己卡上已绑的 uid 不算占用
+        assert_eq!(rebind_target_taken(&insts, "nick9994374911", "u-nick"), None);
+        // 没人绑过的 uid 放行
+        assert_eq!(rebind_target_taken(&insts, "shen1950", "u-other"), None);
+        // 空 uid 不匹配一堆没绑过的卡
+        assert_eq!(rebind_target_taken(&insts, "shen1950", ""), None);
     }
 }
