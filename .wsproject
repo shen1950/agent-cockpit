@@ -1,0 +1,7 @@
+{
+  "keep_in_root": [
+    "THIRD_PARTY_NOTICES.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md"
+  ]
+}
