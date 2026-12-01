@@ -1,0 +1,75 @@
+/* 外部扩展管理页。表格本体复用 styles.css 的 .tbl，这里只补这一页特有的
+   筛选条、名称/详情两行单元和状态标签。 */
+.extbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.extbar .ext-q {
+  flex: 1 1 220px;
+  min-width: 160px;
+}
+
+.extbar .ext-sel {
+  width: auto;
+  min-width: 110px;
+}
+
+.tbl .col-name { width: 26% }
+.tbl .col-num { width: 90px; text-align: right; color: var(--muted) }
+.tbl .col-path { width: auto; }
+.tbl .col-act { width: 200px }
+
+.ext-name {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-detail {
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tbl td.col-path {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tag.st-on { color: var(--ok); border-color: var(--ok) }
+.tag.st-off { color: var(--muted); border-color: var(--line) }
+
+.rowacts {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+tr.ext-row.busy { opacity: .55 }
+tr.ext-row.busy .rowacts .btn { pointer-events: none }
+
+.ext-empty {
+  padding: 28px 12px;
+  text-align: center;
+  color: var(--muted);
+}
+
+/* 类型分色的一条细边，扫一眼就能把插件和技能分开 */
+tr.ext-row.k-plugin td:first-child { box-shadow: inset 2px 0 0 var(--accent) }
+tr.ext-row.k-skill td:first-child { box-shadow: inset 2px 0 0 var(--ok) }
+tr.ext-row.k-mcp td:first-child { box-shadow: inset 2px 0 0 var(--warn) }

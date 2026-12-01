@@ -23,6 +23,8 @@ mod companion;
 mod discover;
 mod doubao;
 mod expiry;
+// 外部扩展（插件 / 技能 / MCP）盘点与管理，见 extensions.rs 文件头
+mod extensions;
 mod gateway;
 mod gateway_cleanup;
 mod gateway_cost;
@@ -257,6 +259,8 @@ fn main() {
             commands::usage_request_monitor,
             commands::action,
             antigravity_l10n::antigravity_l10n,
+            extensions::extensions_list,
+            extensions::extensions_action,
             client_connect::client_gateway,
             agentfind::agentfind_port,
             companion::desktop_companion,

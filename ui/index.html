@@ -14,6 +14,7 @@
 <link rel="stylesheet" href="gateway-provider.css">
 <link rel="stylesheet" href="gateway-suppliers.css">
 <link rel="stylesheet" href="gateway-routes.css">
+<link rel="stylesheet" href="extensions.css">
 </head>
 <body>
 <header class="topbar" data-tauri-drag-region>
@@ -379,6 +380,41 @@
             <div class="hintline" id="plans-hint" hidden></div>
             <div id="plans-body" class="plans"></div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ================= 外部扩展（插件 / 技能 / MCP） =================
+         管的是「这些 AI 程序内部又装了哪些第三方扩展」：Antigravity 插件、
+         Claude/Codex/WorkBuddy 的技能、各家的 MCP 服务器。数据由后端按宿主适配，
+         停用/卸载先入隔离区，可还原。 -->
+    <div id="view-ext" class="view" hidden>
+      <div class="toolbar">
+        <button class="btn sm back-agents" title="返回账号列表">← 返回</button>
+        <h1>扩展管理<span class="ihelp" data-tip="盘点各 AI 程序内部安装的插件、技能与 MCP 服务器。停用/卸载都先移进隔离区，可一键还原；不会直接删。">?</span></h1>
+        <span class="count" id="ext-count"></span>
+        <span class="sp"></span>
+        <button class="btn" id="btn-ext-rescan" title="重新扫一遍各宿主的扩展目录与启用配置">重新扫描</button>
+      </div>
+      <div class="pagebody">
+        <div id="ext-bar"></div>
+        <div class="tablewrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th class="col-name">名称</th>
+                <th class="col-s">类型</th>
+                <th class="col-s">宿主</th>
+                <th class="col-m">版本</th>
+                <th class="col-s">状态</th>
+                <th class="col-num">安装时间</th>
+                <th class="col-num">大小</th>
+                <th class="col-path">位置</th>
+                <th class="col-act"></th>
+              </tr>
+            </thead>
+            <tbody id="ext-body"></tbody>
+          </table>
         </div>
       </div>
     </div>
@@ -818,6 +854,7 @@
 <script src="client-connect.js"></script>
 <script src="gateway-routes.js"></script>
 <script src="expiry-alerts.js"></script>
+<script src="extensions.js"></script>
 <script src="app.js"></script>
 <script src="home-agent-sort.js"></script>
 <script src="remote-online.js"></script>

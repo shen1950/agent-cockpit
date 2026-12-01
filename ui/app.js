@@ -638,6 +638,8 @@ function render() {
   }
   // 远程控制同理：二维码和设备列表每拍都可能变
   if (S.view === 'remote') keepScroll(scrollerIn('remote'), () => renderRemotePage());
+  // 扩展管理：这一页的数据不在 4 秒 state 里，切进来时自己扫一遍（见 extensions.js）
+  tickExtView();
   // 密钥页批量条里有「挪到哪个站点」下拉，同一类问题：焦点在列表里就别整块重建；
   // 拖拽排序进行中更不能重建——整块 clear 会把被拖的行和落点线当场抹掉
   if (S.view === 'keys' && !editingIn('#keysites') && !S.keyDrag) renderKeys(d);
@@ -922,7 +924,7 @@ function applyNavSort(fromId, toId, after) {
 
 /* 视图切换只换右栏内容：每页自己分「左菜单 + 右内容」，标题栏固定不滚 */
 function renderViews() {
-  for (const v of ['home', 'agents', 'sessions', 'usage', 'collab', 'keys', 'plans', 'proxy', 'remote', 'checkin', 'settings']) {
+  for (const v of ['home', 'agents', 'sessions', 'usage', 'collab', 'keys', 'plans', 'proxy', 'remote', 'checkin', 'ext', 'settings']) {
     $(`view-${v}`).hidden = S.view !== v;
   }
 }
@@ -11245,6 +11247,8 @@ const MENU_ICONS = {
   remote: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4.7" y="1.9" width="6.6" height="12.2" rx="1.6"/><path d="M7.3 11.9h1.4"/></svg>',
   // 叠层额度包，与侧栏其余图标共用线宽与前景色。
   plans: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 1.75 6.25 3.5L8 8.75l-6.25-3.5L8 1.75Z" fill="currentColor" fill-opacity=".12"/><path d="M1.75 8.4 8 11.9l6.25-3.5M1.75 11.55 8 15.05l6.25-3.5"/></svg>',
+  // 拼图块：插件/技能/MCP 都是「装到宿主里的一小块」
+  ext: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.4 2.6v2.2H4.2a1.2 1.2 0 0 0-1.2 1.2v2.2h2.2v3.2a1.2 1.2 0 0 0 1.2 1.2h1.1"/><path d="M9.6 2.6v2.2h2.2a1.2 1.2 0 0 1 1.2 1.2v2.2h-2.2v3.2a1.2 1.2 0 0 1-1.2 1.2h-1.1"/></svg>',
   appearance: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.8"/><path d="M8 2.2a5.8 5.8 0 0 1 0 11.6Z" fill="currentColor" stroke="none"/></svg>',
   menuEdit: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 4h5.4M2.6 7.2h5.4M2.6 10.4h3.4"/><path d="M12 6.7l1.6 1.6-5.2 5.2h-1.6v-1.6l5.2-5.2Z"/></svg>',
   logs: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.3" y="3.1" width="11.4" height="9.8" rx="1.6"/><path d="M4.9 6.5l2 1.9-2 1.9"/><path d="M8.7 10.3h2.9"/></svg>',
@@ -11272,6 +11276,8 @@ const SIDE_MENU_ITEMS = {
   checkin: ['每日签到', () => { S.view = 'checkin'; }],
   // 远程控制是独立一整页（跟密钥管理 / 模型反代并列），不再挂在设置里当一节
   remote: ['远程控制', () => { S.view = 'remote'; }],
+  // 扩展管理：管的是各 AI 程序内部又装了什么（插件 / 技能 / MCP）
+  ext: ['扩展管理', () => { S.view = 'ext'; }],
 };
 const GEAR_MENU_ITEMS = {
   settings: ['设置', () => { setSection = 'general'; S.view = 'settings'; }],
@@ -11438,6 +11444,12 @@ function bind() {
 
   bindProxyNums();
   $('btn-remote-refresh')?.addEventListener('click', () => loadRemoteView(true));
+  $('btn-ext-rescan')?.addEventListener('click', () => {
+    EXT.q = ''; EXT.host = ''; EXT.kind = ''; EXT.state = '';
+    const bar = $('ext-bar');
+    if (bar) { bar.dataset.built = ''; clear(bar); }
+    void loadExtensions(true);
+  });
   $('c-alerts').addEventListener('click', showAlerts);
   bindCtx();
   $('btn-new').addEventListener('click', openWizard);

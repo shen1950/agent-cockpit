@@ -1,3 +1,22 @@
+## 扩展管理页（插件 / 技能 / MCP）· 2026-12-01
+
+- 新增 `src-tauri/src/extensions.rs`：把各 AI 客户端**内部**的第三方扩展统一成一张清单。
+  已适配 Antigravity（`~/.gemini/config/plugins` + `config.json` 的 `plugins.<名>.enabled`）、
+  Claude Code（`~/.claude/skills`、`.claude.json` 的 `mcpServers`）、
+  Codex（`~/.codex/skills`、`plugins/cache`、`config.toml` 的 `[mcp_servers.*]`）、
+  WorkBuddy（`installed_plugins.json` + `settings.json` 的 `enabledPlugins`、`~/.workbuddy/skills`），
+  以及 VS Code 系的 Cursor / Windsurf / Zed / Kiro（`~/.<宿主>/extensions`，本机未装、未实测）。
+- 两种启停机制：配置开关（改宿主配置，写前 `.extbak-<时间戳>` 备份 + 临时文件原子覆盖）；
+  目录移出（进 `~/.agent-cockpit/extension-quarantine/<时间戳>-<名>/`，`MANIFEST.json` 记原路径与
+  被删的配置项，可一键还原）。没有实现删除的类型（Codex MCP 的 TOML 小节）不显示卸载按钮。
+- 前端：`ui/extensions.js` + `ui/extensions.css` + `view-ext`，侧栏项 `ext`「扩展管理」
+  （默认落在「更多」里，可在 设置 → 外观 → 侧导菜单 拖到侧栏）。
+- 验证：`agsync build` 557 项测试通过（含本模块 10 条），`agsync deploy` 成功。
+  前端资源被 Tauri 压缩内嵌，grep exe 看不到页面字符串属正常；
+  后端新增命令 `extensions_list` / `extensions_action` 与隔离区路径已在包内命中。
+- 已知坑：`render()` 每 4 秒调一次视图钩子，扫描必须只在「刚切进页面」时做一次，
+  否则页面打开 30 秒后每 4 秒重扫后端；筛选条也要防重建，否则搜索框一直丢焦点。
+
 ## 迁移联接、向导与台账 · 2026-12-01
 
 - 数据根整体迁到 D 盘后，默认档案入口是 junction，被接管判据误判成"已被换号接管"，新建 WorkBuddy 国际版账号报「没有可接管的目录」。新增 `is_relocation_link`：目标落在驾驶舱档案库之外的联接按"整体搬家"处理——接管照常、自检不误报旧链接、换号与还原不摘除入口。
