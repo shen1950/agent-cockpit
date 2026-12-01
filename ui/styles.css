@@ -627,9 +627,11 @@ html.rail .layout.full { grid-template-columns: minmax(0, 1fr) }
   gap: var(--sp-4);
   align-items: stretch;
 }
-/* 体检提示和空列表提示是横幅，不是卡片：跨满整行，否则两列以上时会被同一行的卡片拉成一块大白 */
+/* 体检提示和空列表提示是横幅，不是卡片：跨满整行，否则两列以上时会被同一行的卡片拉成一块大白。
+   「已隐藏 N 个账号」那条（.cihid）同理——它是横幅，不是卡片。 */
 .cards > .hintline,
-.cards > .empty { grid-column: 1 / -1 }
+.cards > .empty,
+.cards > .cihid { grid-column: 1 / -1 }
 .card {
   min-width: 0;
   position: relative;
@@ -654,6 +656,10 @@ html.rail .layout.full { grid-template-columns: minmax(0, 1fr) }
 .card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
 /* 拖拽排序：被拖的卡半透明留在原位，目标卡边缘画一条竖线指示会插到哪边 */
 .card.dragging { opacity: .4; cursor: grabbing }
+/* 已隐藏的账号卡（她 2026-12-01）：只在展开「已隐藏」时以灰色卡出现，带「恢复」。
+   和签到页 .ci-ghost 一个浓度——都是"还在，但先不占注意力"。 */
+.card.card-hidden { opacity: .5 }
+.card.card-hidden:hover { opacity: .78 }
 .card.drop-before::before, .card.drop-after::after {
   content: ''; position: absolute; top: 6px; bottom: 6px; width: 3px;
   border-radius: 2px; background: var(--accent); pointer-events: none;

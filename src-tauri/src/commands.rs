@@ -440,7 +440,7 @@ pub async fn action(
     if crate::qoder_account::supports(payload["app"].as_str().unwrap_or("")) ||
         crate::antigravity::onboarding_action(&payload) || matches!(payload["action"].as_str().unwrap_or(""),
         "key_group_update" | "key_probe_once" | "key_catalog_check" | "group_models" | "key_probe_cancel"
-        | "discovery_view" | "discovery_decide" | "discovery_rules" | "rescan" | "plan_fetch" | "profile_open" | "profile_create" | "profile_start_account") {
+        | "discovery_view" | "discovery_decide" | "discovery_rules" | "rescan" | "plan_fetch" | "launch_and_sync" | "profile_open" | "profile_create" | "profile_start_account") {
         // 网络/盘点等待不占用异步执行线程；窗口可继续响应。
         return tauri::async_runtime::spawn_blocking(move || service_action(&handle, &payload))
             .await
@@ -516,9 +516,11 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
             // 只改 checkin.json，自己已经用 LEDGER_WRITE / CLAIM_WRITE 串行，
             // 不该再把整台驾驶舱压在 CMD_LOCK 后面
             | "checkin_claim" | "checkin_refresh_one"
-            // 导出只写一个 CSV 文件（自带路径，不碰共享状态）；开文件夹就起个 explorer。
-            // 都不压锁，界面上点了立刻要有反应
-            | "checkin_export" | "reveal_dir" | "plan_fetch"
+    // 导出只写一个 CSV 文件（自带路径，不碰共享状态）；开文件夹就起个 explorer。
+    // 都不压锁，界面上点了立刻要有反应
+    | "checkin_export" | "reveal_dir" | "plan_fetch"
+    // 「打开客户端并等它同步额度」最坏要等 90 秒：持着全局锁就是整个驾驶舱点不动
+    | "launch_and_sync"
     ) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_action(&act, &app_id, &name, &payload, &state_ref)
@@ -2022,6 +2024,14 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
             payload["store"].as_str().unwrap_or(""),
             payload["name"].as_str().unwrap_or(""),
             act == "hide_account",
+        ),
+        // 账号卡页的隐藏 / 恢复（她 2026-12-01）：不限按账号读的产品，藏的是账号卡本身。
+        // 同样放在 app_free：账号库页操作时"当前选中的产品"就是它，但和上面那条分开，
+        // 两条的语义不同（那条会拒绝整机一份登录态的产品）。
+        "hide_card" | "unhide_card" => crate::checkin::set_card_hidden(
+            payload["app"].as_str().unwrap_or(""),
+            payload["name"].as_str().unwrap_or(""),
+            act == "hide_card",
         ),
         // ===== 订阅套餐（coding plan）=====
         // 百炼 Token Plan / 龙猫 Token 资源包这类「买的是额度、不是程序」的东西。
@@ -3941,6 +3951,8 @@ mod tests {
             "checkin_claim", "checkin_auto",
             // 隐藏/恢复账号只写账号卡记录，空入参也该由这里接住并回一句原因
             "hide_account", "unhide_account",
+            // 账号卡页那条同理（不限产品，空入参照样回绝）
+            "hide_card", "unhide_card",
             // 订阅套餐：空入参下 view 正常返回，其余三条都在校验阶段就回绝
             "plans_view", "plan_save", "plan_delete", "plan_fetch",
         ] {

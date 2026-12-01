@@ -645,8 +645,10 @@ function render() {
   // 密钥页批量条里有「挪到哪个站点」下拉，同一类问题：焦点在列表里就别整块重建；
   // 拖拽排序进行中更不能重建——整块 clear 会把被拖的行和落点线当场抹掉
   if (S.view === 'keys' && !editingIn('#keysites') && !S.keyDrag) renderKeys(d);
-  // 订阅套餐：卡片不高也不会跳位置，但保持和其他页同一套护栏
-  if (S.view === 'plans') keepScroll(scrollerIn('plans'), () => renderPlans(d));
+  // 订阅套餐：卡片不高也不会跳位置，但保持和其他页同一套护栏。
+  // 有套餐正在手动刷新时跳过重建：清空重建的那一下会吃掉还没抬起的点击，
+  // 而刷新结果返回时 run() 自己会 load() 重画，不缺这一趟。
+  if (S.view === 'plans' && !planBusy.size) keepScroll(scrollerIn('plans'), () => renderPlans(d));
   if (S.view === 'checkin') { renderCheckin(); loadCheckin(false); }
   // 设置页 4 秒轮询整块重建；侧导菜单拖拽中绝不能重建——面板一换，
   // 落点线和被拖的行当场消失，用户看到的就是"拖到一半没反应"
@@ -1588,6 +1590,37 @@ async function toggleAccountHidden(it, hide) {
   if (!hide) loadCheckin(true);
 }
 
+/* 账号卡页的隐藏 / 恢复（她 2026-12-01：「实例卡片隐藏了其他都隐藏，其他的不会影响实例卡片」）。
+   藏的是这张账号卡，并且**单向联动**：它的签到行与临期提醒跟着藏，恢复时一起放回来。
+   反过来不成立——在签到页单独藏号、在临期提醒里单独藏一笔，账号库页的卡片照旧摆着。
+   档案目录、登录包、换号记录一概不动，所以随时能原地恢复。 */
+async function toggleCardHidden(i, hide) {
+  const name = i.name || '';
+  if (!name) { toast('这张卡片没有账号名，改不了', false); return; }
+  const r = await invoke('action', {
+    payload: { action: hide ? 'hide_card' : 'unhide_card', app: i.app || '', name },
+  }).catch((e) => ({ ok: false, msg: String(e) }));
+  if (!r || !r.ok) { toast(`没改成：${(r && r.msg) || '未知原因'}`, false); return; }
+  toast(r.msg || (hide ? '已隐藏' : '已恢复'), true);
+  // 手上这份数据先改掉，界面立刻按新状态画；后台那几份也改了，4 秒轮询不会把它变回来
+  for (const x of (S.data && S.data.instances) || []) {
+    if (x.app === i.app && x.name === name) { if (hide) x.hidden = true; else delete x.hidden; }
+  }
+  // 联动签到：同一份隐藏也要落在签到页那一行上（后端已同步，这里只让当前这屏立刻跟上）
+  for (const x of (S.checkin && S.checkin.items) || []) {
+    if (x.scope !== 'account' || x.app !== i.app || x.account !== name) continue;
+    if (hide) {
+      x.hidden = true; x.pending = false; x.signed_today = null; x.claimable = false;
+    } else {
+      delete x.hidden; x.pending = true; x.note = '已恢复：下一轮刷新会读回这个号自己的状态';
+    }
+  }
+  S.ciRenderSig = null;
+  renderCheckin();
+  renderCards(S.data);
+  if (!hide) loadCheckin(true);
+}
+
 function ciCells(grid, it, autoOn, opts) {
   const o = opts || {};
   const isHidden = it.hidden === true;
@@ -2297,7 +2330,11 @@ function renderToolbar(d) {
   nb.title = direct ? '启动已安装的程序' : '创建账号档案';
   nb.disabled = !app?.installed;
   const list = d.instances.filter((i) => i.app === S.cur);
-  $('cur-count').textContent = !direct && list.length ? `${list.length} 个账号` : '';
+  // 隐藏的号不计进「N 个账号」：它们这会儿不在列表里，摆出来只会让人以为还有事要做
+  const visCount = list.filter((i) => i.hidden !== true).length;
+  const hidCount = list.length - visCount;
+  $('cur-count').textContent = !direct && list.length
+    ? `${visCount} 个账号${hidCount ? ` · ${hidCount} 个已隐藏` : ''}` : '';
   const cap = $('cur-cap');
   const hint = $('cur-hint');
   clear(cap); clear(hint);
@@ -2401,6 +2438,23 @@ function staleNote(q) {
     el('span', {}, expired
       ? '打开一次该产品让它自动续期，或重新登录后再点一次卡片上的「刷新额度」'
       : '这份数是客户端上次联网时留下的，可能已经过期'));
+}
+
+/* 只读客户端缓存的产品（超级小爱）的"这份数有点旧了"提示。
+   和上面那条 staleNote 是两回事：这条说的是"打开一次客户端才会变新"，数本身照样可用；
+   所以它带一颗能点的按钮，而不是只挂一句警告。 */
+function syncNote(i) {
+  const q = i.quota || {};
+  if (!q.sync_hint || !i.identity_only) return null;
+  const age = Number(q.cached_age) || 0;
+  const when = q.fetched_at ? stampTime(q.fetched_at) : '时间未知';
+  const box = el('div', { class: 'stale-note sync' },
+    el('b', {}, '客户端缓存有一阵没更新了'),
+    el('span', {}, ` 上次联网 ${when}${age > 0 ? `（${remoteAgo(age)}）` : ''}；`
+      + '打开一次超级小爱让它同步，数就会变新。'));
+  box.appendChild(btn('打开客户端并同步', 'sm', () => launchAndSync(i.app, i.name),
+    '打开超级小爱客户端并等它联网取数（最多等 90 秒）。已经开着就不会重复开。'));
+  return box;
 }
 
 /* ================= 额度显示层：档名 / 单位 / scope 一律跟着各产品自己的口径走 =================
@@ -2681,6 +2735,10 @@ function quotaBox(i) {
   const box = el('div', { class: `quota${q.stale ? ' stale' : ''}` });
   const note = staleNote(q);
   if (note) box.appendChild(note);
+  // 只读客户端缓存的产品（小爱）：数不旧就不出现，一旧就带一颗能点的同步按钮。
+  // 放在 staleNote 之后：真被判成"不可信"时以那条为准，不叠第二句。
+  const sn = syncNote(i);
+  if (sn) box.appendChild(sn);
   const wn = webNote(q);
   if (wn) box.appendChild(wn);
   const groups = quotaRows(i);
@@ -3734,11 +3792,35 @@ function renderCards(d) {
     const at = (n) => (pos.has(n) ? pos.get(n) : 1e9);
     list.sort((a, b) => at(a.name) - at(b.name));
   }
-  const names = list.map((i) => i.name);
-  for (const i of list) {
+  // 隐藏的号默认不摆（她 2026-12-01）：底部一条「已隐藏 N 个账号」，点「显示」才按灰色卡
+  // 出来，每张带「恢复」。和签到页一个路子——藏起来就是不想看见，但要能找得回来。
+  const shown = list.filter((i) => i.hidden !== true);
+  const hiddenList = list.filter((i) => i.hidden === true);
+  const dragNames = shown.map((i) => i.name);
+  for (const i of shown) {
     const node = card(i, app);
-    startCardDrag(node, i, names);
+    startCardDrag(node, i, dragNames);
     wrap.appendChild(node);
+  }
+  if (hiddenList.length) {
+    const show = !!S.cardShowHidden;
+    wrap.appendChild(el('div', { class: 'cihid' },
+      el('span', {}, `已隐藏 ${hiddenList.length} 个账号`,
+        ihelp('账号卡隐藏是总开关：藏起来的号，账号库页不摆它的卡片，它的签到行与临期提醒也一并隐藏。'
+          + '反过来不成立——在签到页或临期提醒里单独藏，账号卡不受影响。档案目录、登录包和换号记录一概没动。'
+          + '点右边「显示」把它们按灰色卡摆出来，每张卡上就是「恢复」。')),
+      el('span', { class: 'sp' }),
+      btn(show ? '收起' : '显示', 'sm ci-ext', () => {
+        S.cardShowHidden = !show;
+        renderCards(S.data);
+      }, show ? '把灰色卡收起来' : '把隐藏的账号按灰色卡摆出来，好逐个恢复')));
+    if (show) {
+      for (const i of hiddenList) {
+        const node = card(i, app);
+        node.classList.add('card-hidden');
+        wrap.appendChild(node);
+      }
+    }
   }
 }
 
@@ -3935,9 +4017,16 @@ function card(i, app) {
         : null);
   // 一颗按钮读全部：能走官网就走官网（只有那里给得出每个积分包各自的到期时间），
   // 读不到才退回本机/服务端汇总。以前两条路各摆一颗按钮，她的预期是"点一次就都该有"
+  // 只读客户端缓存的产品（小爱）缓存旧时，读多少次都是同一个旧快照——直接走同步，
+  // 不再让她看着"点了没变化"。数还新就照常先读一次（快，不必起客户端）。
   const pull = app && (app.local_quota || app.quota_local_read || app.web_quota)
-    ? btn('↻ 刷新额度', 'sm', () => refreshQuota(i.app, i.name),
-      isQoderAccount(i.app) ? '读取这张卡官网会话中的逐包余额和到期日。' : '一次读全这个号的额度：每个积分包各剩多少、各自什么时候作废、已用多少、每日消耗。\n'
+    ? btn(i.quota?.sync_hint ? '↻ 打开客户端同步' : '↻ 刷新额度', 'sm',
+      () => (i.identity_only && i.quota?.sync_hint)
+        ? launchAndSync(i.app, i.name)
+        : refreshQuota(i.app, i.name),
+      i.identity_only
+        ? '这份数只能由超级小爱客户端自己联网来更新：打开客户端并等它同步（最多 90 秒）。'
+        : isQoderAccount(i.app) ? '读取这张卡官网会话中的逐包余额和到期日。' : '一次读全这个号的额度：每个积分包各剩多少、各自什么时候作废、已用多少、每日消耗。\n'
       + '读这个号自己的官网会话（只需登一次）；官网读不到时退回本机/服务端汇总。')
     : null;
   const jumpBtn = windows ? windows.change : !['zcode', 'antigravity'].includes(i.app) && savedSwitch && (canIso || i.running)
@@ -3978,14 +4067,22 @@ function card(i, app) {
     if (!e.target.closest('button')) openDetail(i.app, i.name, 'quota');
   });
   const highlight = S.chatgptReveal?.app === i.app && S.chatgptReveal.name === i.name && S.chatgptReveal.until > Date.now();
-  const node = el('div', { class: `card${windows?.running || i.running ? ' running' : (i.resident ? ' resident' : '')}${highlight ? ' cpt-just-added' : ''}`, tabindex: 0, role: 'button', data: { app: i.app, name: i.name },
+  // 隐藏 / 恢复（她 2026-12-01）：账号卡隐藏是总开关，连带签到行与临期提醒一起藏。
+  // 反过来不成立——在签到页或临期提醒里单独藏，账号库页的卡片不受影响。
+  const hideBtn = i.hidden === true
+    ? btn('恢复', 'sm', () => toggleCardHidden(i, false),
+      '把账号卡、它的签到行与临期提醒都放回来；档案和登录态一概没动')
+    : btn('隐藏', 'sm', () => toggleCardHidden(i, true),
+      '这个号暂时不用了：账号库页不再摆这张卡片，它的签到行与临期提醒也跟着藏；档案目录、登录包和换号记录一概不动，随时能恢复');
+  const node = el('div', { class: `card${windows?.running || i.running ? ' running' : (i.resident ? ' resident' : '')}${highlight ? ' cpt-just-added' : ''}${i.hidden === true ? ' card-hidden' : ''}`, tabindex: 0, role: 'button', data: { app: i.app, name: i.name },
     aria: { label: `${i.name} 账号设置` } },
     el('div', { class: 'top' },
       el('div', {},
         el('div', { class: 'nm' }, i.name.includes('@') ? el('span', { class: 'account-email' }, i.name) : i.name,
           accountMark(i, app, shared),
           checkinMark(i),
-          i.app !== 'zcode' && i.app !== 'antigravity' && i.released && !i.logged_in ? el('span', { class: 'swapmark off' }, '已让位') : null),
+          i.app !== 'zcode' && i.app !== 'antigravity' && i.released && !i.logged_in ? el('span', { class: 'swapmark off' }, '已让位') : null,
+          i.hidden === true ? el('span', { class: 'swapmark off' }, '已隐藏') : null),
         identLine(i),
         mismatchLine(i, app),
         i.usage && i.usage.total != null
@@ -4011,7 +4108,7 @@ function card(i, app) {
           : (i.resident ? `后台驻留 ×${i.procs}` : '未运行'))),
     qbox,
     el('div', { class: 'acts' },
-      el('div', { class: 'acts-main' }, primary, jumpBtn, swapBtn, reap, i.app === 'codex-desktop' ? null : pull, usageDetail, detail, invBtn)));
+      el('div', { class: 'acts-main' }, primary, jumpBtn, swapBtn, reap, i.app === 'codex-desktop' ? null : pull, usageDetail, detail, hideBtn, invBtn)));
   // 卡片表头/空白处 = 账号设置首页；只有额度那块跳到额度页。
   // 刚拖完卡片的那一下不算点击——否则拖到一半松手就弹开账号设置
   node.addEventListener('click', (e) => {
@@ -6015,6 +6112,10 @@ let planEditing = null;   // 正在编辑的那份（null = 新建）
 let planSel = '';         // 当前选中：'' = 自动选第一份，'all' = 全部概览，其余为 plan.id
 let planAutoSyncLock = false;
 const planLastAutoTry = new Map();
+/* 正在手动刷新的套餐 id：刷新期间①按钮变「读取中…」并禁用（连点不再各走一遍），
+   ②整页轮询跳过这一页的重建——否则 4 秒一次的清空重建会把按下与抬起之间的那次
+   点击吃掉（和向导页 2026-11 修过的是同一个坑）。 */
+const planBusy = new Set();
 
 const planUnitText = (u) => (u === 'tokens' ? 'Token' : u === 'credits' ? '积分' : (u || ''));
 /* token 用「万」：826.73 万 比 8,267,300 直观 */
@@ -6091,10 +6192,24 @@ function planCard(p) {
         ? el('span', { class: 'plan-badge ok' }, '自动同步')
         : el('span', { class: 'plan-badge' }, '手工登记');
 
+  // 点击后当场给反馈：按钮禁用 + 文字变「读取中…」。以前点了要等后端 HTTP 回来
+  // （最坏 20 秒）才弹提示，中间界面纹丝不动，看着就是"点了没反应"（2026-12-01 实测）。
+  const refreshBtn = src.kind === 'web'
+    ? iconBtn('refresh', '刷新额度', 'sm', async () => {
+        if (planBusy.has(p.id)) return;
+        planBusy.add(p.id);
+        refreshBtn.disabled = true;
+        if (refreshBtn.lastChild) refreshBtn.lastChild.nodeValue = '读取中…';
+        try { await run('plan_fetch', { id: p.id }); }
+        finally {
+          planBusy.delete(p.id);
+          refreshBtn.disabled = false;
+          if (refreshBtn.lastChild) refreshBtn.lastChild.nodeValue = '刷新额度';
+        }
+      }, '立即按已保存的接口与 Cookie 同步一次')
+    : null;
   const acts = el('div', { class: 'planacts' },
-    src.kind === 'web'
-      ? iconBtn('refresh', '刷新额度', 'sm', () => run('plan_fetch', { id: p.id }), '立即按已保存的接口与 Cookie 同步一次')
-      : null,
+    refreshBtn,
     iconBtn('edit', '编辑', 'sm', () => openPlanModal(p), '编辑套餐信息与同步设置'),
     iconBtn('trash', '删除', 'sm danger', async () => {
       if (await askConfirm(`删除「${p.product || '套餐'}」后，这份额度不再参与临期提醒。\n账号与密钥都不受影响。`,
@@ -6281,7 +6396,10 @@ function renderPlans(d) {
       const txt = el('span', { class: 'plans-nav-txt' },
         el('span', { class: 'plans-nav-title' }, title),
         el('span', { class: 'plans-nav-sub' }, sub));
-      b.append(ico, txt, dotCls ? el('span', { class: `plans-nav-dot ${dotCls}` }) : null);
+      // append(null) 会把字符串 "null" 当真插进按钮——左侧每一项右侧无故多一个
+      // 「null」（2026-12-01 截图实测）。有圆点才追加，没有就什么都不加。
+      b.append(ico, txt);
+      if (dotCls) b.append(el('span', { class: `plans-nav-dot ${dotCls}` }));
       b.addEventListener('click', () => { planSel = id; renderPlans(S.data); });
       return el('li', {}, b);
     };
@@ -10563,6 +10681,15 @@ async function refreshQuota(app, name) {
     return r;
   }
   readDone(app, name, r);
+  // 只读客户端缓存的产品（小爱）：数只能由客户端自己联网来更新，刷新读到的还是旧快照。
+  // 这时直接把「打开客户端并同步」摆到她面前，而不是让她自己去别处找按钮。
+  if (r.can_sync_client) {
+    const go = await askConfirm(
+      `${r.sync_hint || '这份数有点旧了'}\n\n现在打开超级小爱客户端、等它联网同步一次吗？（已经开着就不会重复开）`,
+      { title: '打开客户端同步额度', okText: '打开并同步' });
+    if (go) return launchAndSync(app, name);
+    return r;
+  }
   if (r.need_login) {
     const go = await askConfirm(
       `${r.detail_error || '这个号还没登过官网'}\n\n现在打开「${name}」自己的官网登录窗口？`
@@ -10570,6 +10697,16 @@ async function refreshQuota(app, name) {
       { title: '逐包额度和到期时间要登录一次', okText: '打开登录窗口' });
     if (go) await webLogin(app, name);
   }
+  return r;
+}
+/* 起一次客户端并等它把缓存刷出新值。只在"额度只能来自客户端自己联网同步"的产品上用
+   （现在是小爱）。这一步最坏要等 90 秒，所以走 spawn_blocking 那条不持全局锁的路，
+   界面在这期间仍然点得动；提示由这里连续回报，不让它看着像卡死。 */
+async function launchAndSync(app, name) {
+  toast(`正在打开「${name}」的客户端并等它联网同步…`, true, 8500);
+  const r = await invoke('action', { payload: { action: 'launch_and_sync', app, name } })
+    .catch((e) => ({ ok: false, msg: `同步失败：${e}` }));
+  readDone(app, name, r);
   return r;
 }
 /* ---------------- 官网逐资源包额度 ----------------
@@ -11285,8 +11422,8 @@ const SIDE_MENU_ITEMS = {
   checkin: ['每日签到', () => { S.view = 'checkin'; }],
   // 远程控制是独立一整页（跟密钥管理 / 模型反代并列），不再挂在设置里当一节
   remote: ['远程控制', () => { S.view = 'remote'; }],
-  // 公共技能：只放跨工具共享技能与未归属扩展；各 Agent 自己的在账号库页
-  ext: ['公共技能', () => { S.view = 'ext'; }],
+  // 扩展管理：只放公共扩展（插件/连接器/MCP/技能）；各 Agent 自己的在账号库页
+  ext: ['扩展管理', () => { S.view = 'ext'; }],
 };
 const GEAR_MENU_ITEMS = {
   settings: ['设置', () => { setSection = 'general'; S.view = 'settings'; }],
@@ -11454,7 +11591,7 @@ function bind() {
   bindProxyNums();
   $('btn-remote-refresh')?.addEventListener('click', () => loadRemoteView(true));
   $('btn-ext-rescan')?.addEventListener('click', () => {
-    EXT.q = ''; EXT.kind = ''; EXT.state = '';
+    EXT.q = '';
     const bar = $('ext-bar');
     if (bar) { bar.dataset.built = ''; clear(bar); }
     extPanelSig = '';                 // Agent 页那块也强制重画
@@ -11803,6 +11940,10 @@ function schedulePoll() {
   const sec = Math.max(2, Math.min(60, Number(S.data?.settings?.general?.refresh_sec) || 4));
   pollTimer = setInterval(() => { if (!document.hidden) load(false); }, sec * 1000);
 }
+/* 窗口从托盘/最小化恢复时立刻补一轮：轮询在 document.hidden 时是停的，
+   恢复后若不主动刷，界面会一直停在上次联网那一刻的旧数（2026-12-01 实测：
+   卡片还写着 17:55 的「上次同步」，而后台早已刷到 18:08）。 */
+document.addEventListener('visibilitychange', () => { if (!document.hidden) load(false); });
 
 async function startHome() {
   invoke('get_startup_catalog').then(rows => {

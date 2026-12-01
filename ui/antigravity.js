@@ -62,8 +62,7 @@ function antigravityDetailPanel(instance, section) {
     quotaPanel(instance)));
 }
 
-/* —— 界面汉化：第三方引擎 qqxpee/antigravity2-cn，随驾驶舱分发在 tools/antigravity-l10n/。
-   状态与安装走独立命令 antigravity_l10n（不走 action 分发，安装会强杀 Antigravity.exe）。 —— */
+/* —— 界面汉化：接入 Obsidian Prism 运行时宿主汉化（不修改 app.asar，无需强杀客户端）。 —— */
 let antigravityInstalling = false;
 
 function redrawAntigravityL10n(detail) {
@@ -89,17 +88,15 @@ async function readAntigravityL10n(detail) {
   }
 }
 
-async function antigravityL10nInstall(detail) {
-  if (antigravityInstalling || !await askConfirm('请先保存 Antigravity 中的工作。继续后将关闭客户端，备份当前版本的程序包并安装中文界面。客户端更新后可在这里重新安装。',
-    { title: '安装 / 更新界面汉化', okText: '关闭并安装' })) return;
+async function antigravityL10nAction(detail, action, extra = {}) {
   if (antigravityInstalling || S.detail !== detail || detail.sec !== 'l10n') return;
   antigravityInstalling = true;
   redrawAntigravityL10n(detail);
   try {
-    const result = await invoke('antigravity_l10n', { payload: { action: 'install' } });
-    if (!result?.ok) throw new Error(result?.msg || '未收到汉化安装结果，请刷新状态。');
+    const result = await invoke('antigravity_l10n', { payload: { action, ...extra } });
+    if (!result?.ok) throw new Error(result?.msg || '未收到汉化操作结果，请刷新状态。');
     detail.l10n = result;
-    toast(result.msg, true);
+    if (result.msg) toast(result.msg, true);
   } catch (error) {
     detail.l10n = { ok: false, msg: String(error?.message || error) };
     toast(detail.l10n.msg, false);
@@ -115,7 +112,7 @@ function antigravityL10nPanel() {
   const detail = S.detail;
   const panel = (...children) => secPanel('界面汉化', ...children);
   const hint = text => el('p', { class: 'hintline', role: 'status' }, text);
-  if (antigravityInstalling) return panel(hint('正在安装汉化，可以关闭此窗口。'));
+  if (antigravityInstalling) return panel(hint('正在更新 Obsidian Prism 汉化配置…'));
   if (!detail.l10n && !detail.l10nLoading) void readAntigravityL10n(detail);
   if (detail.l10nLoading) return panel(hint('正在读取汉化状态…'));
   const refresh = btn('刷新状态', 'sm', () => {
@@ -124,14 +121,30 @@ function antigravityL10nPanel() {
   });
   const s = detail.l10n;
   if (!s?.ok) return panel(hint(s?.msg || '无法读取汉化状态'), refresh);
-  if (!s.found) return panel(hint('未找到 Antigravity 安装目录中的 resources/app.asar。'), refresh);
-  if (!s.engine_ready) return panel(hint('汉化引擎或词典缺失，请检查 tools/antigravity-l10n 目录。'), refresh);
+  if (!s.installed) {
+    return panel(
+      hint('未检测到 Obsidian Prism 插件（~/.gemini/config/plugins/obsidian-prism）。请先安装 Obsidian Prism 后刷新状态。'),
+      refresh);
+  }
+  const langLabel = s.language === 'zh-TW' ? '繁體中文' : s.language === 'zh-CN' ? '简体中文' : s.language === 'auto' ? '跟随系统（auto）' : (s.language || '未知');
+  const hostMode = s.host_localization === 'off' ? '已关闭' : s.host_localization === 'on' ? '已开启' : '自动（auto）';
   return panel(
     el('div', { class: 'cpt-settings' },
-      chatgptInfoRow('客户端版本', s.version || '未知'),
-      chatgptInfoRow('汉化状态', s.localized ? '已汉化' : '未汉化（官方英文）')),
-    el('div', { class: 'cpt-actions' }, refresh,
-      btn(s.localized ? '更新汉化' : '安装汉化', 'primary sm', () => antigravityL10nInstall(detail))));
+      chatgptInfoRow('汉化引擎', `Obsidian Prism${s.version ? ` v${s.version}` : ''}`),
+      chatgptInfoRow('插件状态', s.enabled ? '已启用' : '未启用'),
+      chatgptInfoRow('宿主汉化', `${hostMode} · ${langLabel}`),
+      chatgptInfoRow('生效状态', s.localized ? '已汉化（运行时注入，无需改 app.asar）' : '未启用中文汉化')),
+    el('div', { class: 'cpt-actions' },
+      refresh,
+      s.localized
+        ? btn('关闭汉化', 'sm', () => antigravityL10nAction(detail, 'disable'))
+        : btn('开启简体中文', 'primary sm', () => antigravityL10nAction(detail, 'enable', { language: 'zh-CN' })),
+      s.localized && s.language !== 'zh-TW'
+        ? btn('切换繁體中文', 'sm', () => antigravityL10nAction(detail, 'enable', { language: 'zh-TW' }))
+        : null,
+      s.localized && s.language !== 'zh-CN'
+        ? btn('切换简体中文', 'sm', () => antigravityL10nAction(detail, 'enable', { language: 'zh-CN' }))
+        : null));
 }
 
 function renderAntigravityDetail(detail, instance) {

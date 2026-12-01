@@ -637,13 +637,15 @@ unsafe fn start_cookie_read(
 }
 
 fn get_response(url: &str, cookie: &str, referer: &str) -> Result<ureq::Response, ureq::Error> {
-    ureq::get(url)
+    // 走统一客户端（IPv4 优先 + 连接超时）：本机对部分域名（如 credit.catpaw.meituan.com）
+    // 的 IPv6 是死路，裸 ureq 会先在 AAAA 上停等到 20 秒超时——2026-12-01 实测
+    // 「官网逐包明细没读成」就是它：curl/Python 同一接口 0.3s 返回，rustls+IPv6 挂 20s。
+    crate::httpclient::get(url, Duration::from_secs(20))
         .set("Cookie", cookie)
         .set("Accept", "application/json, text/plain, */*")
         .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .set("Referer", referer)
         .set("X-Requested-With", "XMLHttpRequest")
-        .timeout(Duration::from_secs(20))
         .call()
 }
 fn get_json(url: &str, cookie: &str, referer: &str) -> Result<Value, String> {
@@ -657,6 +659,26 @@ fn get_json(url: &str, cookie: &str, referer: &str) -> Result<Value, String> {
         Err(ureq::Error::Status(code, _)) => Err(format!("{url} HTTP {code}")),
         Err(e) => Err(format!("调 {url} 失败：{e}")),
     }
+}
+
+/// 这条官网报错该不该按「登录态掉了」处理。妙手的会话失效有两张脸：
+/// ① HTTP 401 / body code=401（get_json/fetch_catpaw 已各自识别）；
+/// ② **存档会话早已失效 + 上一次网络抖动**——这时接口报的是传输层超时，
+///    need_login 会一直是 false，界面就不弹登录窗口，用户卡在「点刷新没反应」
+///    （2026-12-01 实测：存档 11-26 的会话实测 401，卡上却只记着 timed out）。
+/// 存档不存在或已过 7 天线时，超时/连接失败一律视为「该登录了」：
+/// 没有可用会话的取数，唯一的出路就是让用户去登录，而不是反复超时。
+fn transport_error_means_login(slot: &str, msg: &str) -> bool {
+    if catpaw_session_saved(&crate::registry::base_dir(), "catpaw", slot).is_some() {
+        return false; // 有未过期的存档：网络错误就当网络错误，别误导用户去重登
+    }
+    let m = msg.to_lowercase();
+    m.contains("timed out")
+        || m.contains("timeout")
+        || m.contains("connection")
+        || m.contains("dial")
+        || m.contains("没登录")
+        || m.contains("401")
 }
 
 /// 毫秒时间戳 → 和 agenthub 同一套三态写法，界面那层只认这一种：
@@ -1036,7 +1058,11 @@ fn fetch_catpaw(host: &str, hdr: &str, referer: &str, slot: &str) -> Value {
     let bal = match get_json(&format!("{base}/credit/balance"), hdr, referer) {
         Ok(v) => v,
         Err(e) => {
-            return json!({ "ok": false, "need_login": e.contains("没登录"), "msg": e });
+            // 传输层失败也要分清「该登录」还是「网络抖」：没有可用会话存档时，
+            // 超时/连接失败多半意味着会话早就死了（接口根本没送出 401），
+            // 按 need_login 处理，界面才会当场把登录窗口摆出来。
+            let need_login = e.contains("没登录") || transport_error_means_login(slot, &e);
+            return json!({ "ok": false, "need_login": need_login, "msg": e });
         }
     };
     // 妙手接口的鉴权失败是 **HTTP 200 + body code=401**（实测：
@@ -1085,8 +1111,10 @@ fn fetch_catpaw(host: &str, hdr: &str, referer: &str, slot: &str) -> Value {
     let (expireds, expire_notes) = catpaw_pages(&http, 3, today);
     errs.extend(expire_notes.iter().map(|e| format!("过期流水: {e}")));
     if grants.is_empty() && !errs.is_empty() {
-        return json!({ "ok": false, "need_login": errs.iter().any(|e| e.contains("没登录")),
-                       "msg": errs.join("；") });
+        let joined = errs.join("；");
+        let need_login = errs.iter().any(|e| e.contains("没登录"))
+            || errs.iter().any(|e| transport_error_means_login(slot, e));
+        return json!({ "ok": false, "need_login": need_login, "msg": joined });
     }
     // 空读数不许覆盖：没有余额也没有任何逐笔，只可能是"没登进来"或接口口径变了，
     // 拿它写档案会把卡上原本好端端的数抹成"未给出"

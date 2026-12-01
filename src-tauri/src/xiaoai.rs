@@ -170,7 +170,12 @@ fn read_quota_at(root: &Path, expected_uid: &str) -> Result<CachedQuota, String>
     parse_quota_rows(&rows, expected_uid)
 }
 
-fn cached_quota(root: &Path, expected_uid: &str) -> Result<CachedQuota, String> {
+/// 客户端「多久没联网取数」还要继续在卡片上摆着（只读缓存的产品专用）。
+/// 与 state.rs 那道 6 小时的整块失效阈值分开：那个一响就把整份数打成"不可信"，
+/// 而这里只是提示"这份数有点旧了，打开一次客户端才会更新"。
+pub const SYNC_HINT_SEC: f64 = 10.0 * 60.0;
+
+fn cached_quota(root: &Path, expected_uid: &str, force: bool) -> Result<CachedQuota, String> {
     // 界面每 4 秒刷一次状态：起 Python 太贵，按账号缓存 60 秒。
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -180,7 +185,7 @@ fn cached_quota(root: &Path, expected_uid: &str) -> Result<CachedQuota, String> 
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut held) = cache.lock() {
         if let Some((at, value)) = held.get(&key) {
-            if at.elapsed() < Duration::from_secs(60) { return value.clone(); }
+            if !force && at.elapsed() < Duration::from_secs(60) { return value.clone(); }
         }
         let value = read_quota_at(root, expected_uid);
         held.insert(key, (Instant::now(), value.clone()));
@@ -189,15 +194,85 @@ fn cached_quota(root: &Path, expected_uid: &str) -> Result<CachedQuota, String> 
     read_quota_at(root, expected_uid)
 }
 
+/// 客户端有没有在跑：按 exe 名认进程（这台机器上是 hyperConnect.exe）。
+/// 只用于"要不要替她把客户端开起来"，读不到进程时不阻止启动。
+pub fn client_running(app_id: &str) -> bool {
+    let Some(app) = crate::registry::app_def(app_id) else { return false };
+    if app.kind != "electron" && app.kind != "plain" && app.kind != "pwa" { return false; }
+    let name = crate::registry::exe_name(&app).to_lowercase();
+    !crate::procs::program_pids(&name, &crate::procs::snapshot_fresh()).is_empty()
+}
+
+/// 打开客户端并不会立刻把新数写进 miclaw.sqlite：要等它自己联网同步一次。
+/// 这里给出等待上限与轮询间隔，由调用方决定等多久、怎么回报。
+const SYNC_WAIT_SEC: u64 = 90;
+const SYNC_POLL_SEC: u64 = 5;
+
+/// 起一次客户端并等它把积分缓存刷出新值。
+///
+/// 小爱的额度**只能**来自客户端自己的联网同步——驾驶舱既不联网也不拿她的令牌
+/// （见 NOTE）。所以"缓存旧了"这件事没有别的解法：把客户端开起来，等它同步。
+/// 已开着就绝不重复启动（那会多一个窗口），直接等。
+///
+/// 返回 `(读到的新值, 客户端是否本来就在跑)`；超时不算失败——旧值仍然可用，
+/// 只是没变新，话术里必须说清"还在用上次联网的数"。
+fn launch_and_sync(app_id: &str, expected: &str) -> Result<(CachedQuota, bool), String> {
+    let root = native_root()?;
+    let identity = read_at(&root)?;
+    if identity["ok"].as_bool() != Some(true) {
+        return Err(identity["msg"].as_str().unwrap_or("未读到小爱账号身份").to_string());
+    }
+    if identity["user_id"].as_str() != Some(expected) {
+        return Err("小爱当前账号与此卡不同，请在官方客户端切回卡片对应的账号".into());
+    }
+    let before = cached_quota(&root, expected, true).ok().map(|q| q.observed);
+    let already = client_running(app_id);
+    if !already {
+        let app = crate::registry::app_def(app_id).ok_or("未登记超级小爱")?;
+        let exe = crate::registry::resolve_exe(&app).ok_or("未找到超级小爱可执行文件")?;
+        crate::procs::launch_default_app(&app, &exe).map_err(|e| format!("打不开超级小爱客户端：{e}"))?;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(SYNC_WAIT_SEC);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_secs(SYNC_POLL_SEC));
+        if let Ok(q) = cached_quota(&root, expected, true) {
+            // observedAt 变了就是客户端真的联网取过一次数；没变就继续等。
+            // before=None 表示这次没取到任何数（数据库被占用/还没同步过），那就以"读到了"为准。
+            let renewed = match before {
+                Some(b) => q.observed > b,
+                None => q.observed > 0.0,
+            };
+            if renewed { return Ok((q, already)); }
+        }
+    }
+    // 等不到新值也要给一份能用的数回去：客户端可能压根不需要联网（没变动）
+    let last = cached_quota(&root, expected, true)?;
+    Ok((last, already))
+}
+
+/// 给 state.rs 用：这份缓存是不是旧到该提示"打开客户端同步"了。
+pub fn sync_hint(card: &Value, observed: f64) -> Value {
+    let fetched = card["quota_fetched_at"].as_f64().unwrap_or(0.0);
+    let now = now_secs();
+    let age_secs = if observed > 0.0 { now - observed } else { f64::INFINITY };
+    json!({
+        // 客户端自己那次联网离现在多久了：这才是"这份数有多旧"
+        "quota_syncing": age_secs > SYNC_HINT_SEC,
+        "quota_cached_age": if observed > 0.0 { age_secs } else { 0.0 },
+        "quota_fetched_at": fetched,
+    })
+}
+
 /// 把缓存积分写进卡片时用的 Quota：剩余/上限分开，已用单独记，绝不拿"已用"当"剩余"。
-pub fn quota_for(app_id: &str) -> Result<(crate::local_quota::Quota, f64), String> {
-    let identity = read(app_id);
+/// `force` = 手工点的那一次，绕过 60 秒进程内缓存。
+fn quota_for(identity: &Value, force: bool) -> Result<(crate::local_quota::Quota, f64), String> {
     if identity["ok"].as_bool() != Some(true) {
         return Err(identity["msg"].as_str().unwrap_or("未读到小爱账号身份").to_string());
     }
     let uid = identity["user_id"].as_str().unwrap_or("").to_string();
     let account = identity["account"].as_str().unwrap_or("").to_string();
-    let q = cached_quota(&native_root()?, &uid)?;
+    let root = native_root()?;
+    let q = cached_quota(&root, &uid, force)?;
     let portion = json!({
         "label": q.plan, "left": q.remaining, "total": q.limit, "used": q.used, "used_known": true,
         "expires_on": q.reset_at, "category": "", "unit": "积分", "note": "免费额度按自然月重置",
@@ -236,7 +311,7 @@ pub fn read(app_id: &str) -> Value {
             "at": now_secs()}),
     };
     // 身份读到了就先把身份给出；积分只是附加层，缓存没同步也不能让身份卡读不出来。
-    match read_quota_at(&root, value["user_id"].as_str().unwrap_or("")) {
+    match cached_quota(&root, value["user_id"].as_str().unwrap_or(""), false) {
         Ok(q) => {
             value["account_only"] = json!(false);
             value["left"] = json!(q.remaining);
@@ -340,7 +415,7 @@ pub fn handle_action(action: &str, app_id: &str, name: &str, payload: &Value) ->
             // 建卡这一步就把刚读到的积分一起落账：否则新卡要先点一次「刷新额度」才有数。
             // 读不到就留空，不写 0，也不妨碍把身份卡建出来。
             if !payload["quota_user_id"].as_str().unwrap_or("").is_empty() {
-                if let Ok((quota,observed))=quota_for(app_id) {
+                if let Ok((quota,observed))=quota_for(&identity,false) {
                     meta=crate::local_quota::apply(&meta,&quota);
                     meta["quota_fetched_at"]=json!(observed);
                     meta["quota_detail_at"]=json!(observed);
@@ -364,7 +439,10 @@ pub fn handle_action(action: &str, app_id: &str, name: &str, payload: &Value) ->
                 return Some(json!({"ok":false,"mismatch":true,"msg":
                     "小爱当前账号与此卡不同，未改绑也未覆盖任何记录；请在官方客户端手动换号"}));
             }
-            let (quota,observed)=match quota_for(app_id){
+            // 手工点的那一次必须绕过 60 秒进程内缓存：否则连点两次要干等一分钟才动，
+            // 看起来就是"点了没反应"（2026-12-01 实测）。读出来和上次一样也照实回报。
+            let force = matches!(action, "pull_local" | "quota_refresh" | "fetch_quota");
+            let (quota,observed)=match quota_for(&identity,force){
                 Ok(v)=>v,
                 Err(e)=>{
                     card["quota_live_error"]=json!(e);
@@ -382,12 +460,75 @@ pub fn handle_action(action: &str, app_id: &str, name: &str, payload: &Value) ->
             fresh["quota_source"]=json!("local-cache");
             fresh["quota_live_error"]=json!("");
             match reg::save_instance_checked(app_id,&fresh){
-                Ok(())=>json!({"ok":true,"source":"local-cache","account_only":false,"cached_at":observed,
-                    "msg":format!("「{}」{}：剩余 {} / {} 积分（已用 {}），{}。\n来源：小爱客户端本地缓存（客户端上次联网 {}），未联网复核；打开客户端会自动更新。",
+                Ok(())=>{
+                    let age_secs = now_secs() - observed;
+                    let stale_hint = if observed <= 0.0 || age_secs > SYNC_HINT_SEC {
+                        json!(format!("这份数是客户端 {} 联网时留下的，打开一次客户端让它同步才会变新。",
+                            if observed>0.0 {fmt_local(observed)}else{"时间未知".into()}))
+                    } else { json!("") };
+                    let mut v=json!({"ok":true,"source":"local-cache","account_only":false,
+                        "cached_at":observed,"cached_age": if observed>0.0 {age_secs} else {0.0},
+                        "sync_hint":stale_hint,
+                        "msg":format!("「{}」{}：剩余 {} / {} 积分（已用 {}），{}。\n来源：小爱客户端本地缓存（客户端上次联网 {}），未联网复核；打开客户端会自动更新。",
                         quota.account, quota.user_type,
                         fmt_num(quota.left), fmt_num(quota.total), fmt_num(Some(quota.used)),
                         if quota.expires_on.is_empty(){"重置时间未给出".to_string()}else{format!("{} 重置",quota.expires_on)},
-                        fmt_local(observed))}),
+                        fmt_local(observed))});
+                    // 缓存旧了就把"起客户端同步"这条动作备好，界面据此给一颗按钮
+                    if !v["sync_hint"].as_str().unwrap_or("").is_empty() {
+                        v["can_sync_client"]=json!(true);
+                    }
+                    return Some(v);
+                },
+                Err(_)=>fail("积分读到了，但卡片保存失败（未覆盖原记录）"),
+            }
+        }
+        // 「打开客户端并等它同步」——只读缓存的产品唯一的"让数变新"的办法。
+        // 前端在两种情况下调它：① 缓存旧到提示阈值，用户点了那颗按钮；② 用户明确要最新数。
+        "launch_and_sync" => {
+            let Some(card)=reg::find_instance(app_id,name) else {return Some(fail("账号卡不存在"))};
+            let expected=card["quota_user_id"].as_str().unwrap_or("").trim().to_string();
+            if expected.is_empty(){return Some(fail("这张卡尚未确认身份，请先重新读取身份后建卡"));}
+            let (q,already)=match launch_and_sync(app_id,&expected){
+                Ok(v)=>v,
+                Err(e)=>return Some(fail(&e)),
+            };
+            let _guard = crate::commands::cmd_guard();
+            // 等待客户端期间，用户可能已删除、改绑或隐藏这张卡。
+            let Some(card)=reg::find_instance(app_id,name) else {return Some(fail("账号卡已删除"))};
+            if card["quota_user_id"].as_str()!=Some(q.user_id.as_str()){
+                return Some(fail("账号卡已改绑，未写入同步结果"));
+            }
+            let account=card["quota_account"].as_str().unwrap_or(name).to_string();
+            let quota=crate::local_quota::Quota{
+                user_id: q.user_id.clone(), account: account.clone(),
+                user_type: q.plan.clone(), left: Some(q.remaining), total: Some(q.limit),
+                expires_on: q.reset_at.clone(), exceeded: false,
+                portions: vec![json!({"label":q.plan,"left":q.remaining,"total":q.limit,
+                    "used":q.used,"used_known":true,"expires_on":q.reset_at,"category":"",
+                    "unit":"积分","note":"免费额度按自然月重置","scope":""})],
+                groups: Vec::new(), plan_name: q.plan.clone(), unit: "积分".into(),
+                kind: "full".into(), used: q.used, sessions: 0, last_active: String::new(),
+                source: "local-cache".into(), live_error: String::new(), auth_from: String::new(),
+                granted_total: None, trend: Value::Null,
+            };
+            let mut fresh=crate::local_quota::apply(&card,&quota);
+            fresh["quota_fetched_at"]=json!(q.observed);
+            fresh["quota_detail_at"]=json!(q.observed);
+            fresh["quota_local"]=json!(true);
+            fresh["quota_source"]=json!("local-cache");
+            fresh["quota_live_error"]=json!("");
+            let renewed = now_secs() - q.observed <= SYNC_HINT_SEC && q.observed > 0.0;
+            match reg::save_instance_checked(app_id,&fresh){
+                Ok(())=>json!({"ok":true,"renewed":renewed,"client_was_running":already,
+                    "cached_at":q.observed,"source":"local-cache",
+                    "msg": if renewed {
+                        format!("已从客户端同步到最新：剩余 {} / {} 积分（客户端联网 {}）。",
+                            fmt_num(Some(q.remaining)), fmt_num(Some(q.limit)), fmt_local(q.observed))
+                    } else {
+                        format!("已打开超级小爱客户端，但 {} 秒内没等到它联网取数；现在仍是上次联网（{}）的数。\n到客户端里打开一次「我的积分」再回来刷新。",
+                            SYNC_WAIT_SEC, fmt_local(q.observed))
+                    }}),
                 Err(_)=>fail("积分读到了，但卡片保存失败（未覆盖原记录）"),
             }
         }
@@ -455,7 +596,7 @@ mod tests {
     #[test]
     #[ignore = "explicit read-only local quota cache validation; no browser/network"]
     fn real_quota_cache_reads_consistently_without_tokens() {
-        let (q, observed) = quota_for("xiaoai").expect("读本机小爱积分缓存");
+        let (q, observed) = quota_for(&read("xiaoai"), true).expect("读本机小爱积分缓存");
         assert_eq!(q.source, "local-cache");
         assert_eq!(q.left.unwrap() + q.used, q.total.unwrap());
         assert!(observed > 0.0);

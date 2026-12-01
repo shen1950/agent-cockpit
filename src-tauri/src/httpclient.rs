@@ -22,6 +22,12 @@ fn ipv4_resolver(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
     Ok(addresses)
 }
 
+/// 供个别自带代理逻辑的调用点（如 antigravity）复用：IPv4 优先的解析器。
+/// IPv6 地址排后面但不丢弃（[::1] 这类字面量回环仍可用）。
+pub fn resolve_ipv4_first(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+    ipv4_resolver(netloc)
+}
+
 pub fn agent(timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(timeout)

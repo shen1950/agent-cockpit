@@ -637,7 +637,11 @@ pub fn fetch(id: &str) -> Value {
     let cookie = match resolve_cookie(&mut plan) {
         Ok(c) => c, Err(e) => return fail(&plan, e),
     };
-    let agent = ureq::AgentBuilder::new().redirects(if cookie.is_some() { 0 } else { 5 }).build();
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(crate::httpclient::CONNECT_TIMEOUT)
+        .resolver(crate::httpclient::resolve_ipv4_first)
+        .redirects(if cookie.is_some() { 0 } else { 5 })
+        .build();
     let mut req = if method == "post" { agent.post(&url) } else { agent.get(&url) };
     req = req
         .timeout(std::time::Duration::from_secs(20))

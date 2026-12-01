@@ -281,30 +281,43 @@ fn list_subdirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 目标目录可能落在联接（junction）后面——`~/.gemini` 就是。
-/// 直接对链接路径做 rename 在跨盘时会失败，先解析成真实路径再动。
-fn canonical(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+fn directory_metadata(path: &Path) -> Result<fs::Metadata, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(format!("无法安全移动联接或符号链接：{}", path.display()));
+        }
+    }
+    if meta.file_type().is_symlink() {
+        return Err(format!("无法安全移动符号链接：{}", path.display()));
+    }
+    Ok(meta)
 }
 
 fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
-    let src = canonical(src);
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("无法创建 {}：{e}", parent.display()))?;
+    if !directory_metadata(src)?.is_dir() || fs::symlink_metadata(dst).is_ok() {
+        return Err("源必须是扩展目录，目标位置必须为空".into());
     }
-    if fs::rename(&src, dst).is_ok() {
-        return Ok(());
+    if let Err(err) = fs::rename(src, dst) {
+        if err.kind() != std::io::ErrorKind::CrossesDevices { return Err(err.to_string()); }
+        let parent = dst.parent().ok_or("目标缺少父目录")?;
+        let staging = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+        let copy = staging.path().join("content");
+        copy_recursive(src, &copy)?;
+        fs::rename(&copy, dst).map_err(|e| e.to_string())?;
+        fs::remove_dir_all(src).map_err(|e| format!("副本已完整保存在 {}，删除原目录失败：{e}", dst.display()))?;
     }
-    // 跨卷（比如 C 的插件目录移到 D 的隔离区）：退回复制 + 删除源
-    copy_recursive(&src, dst)?;
-    fs::remove_dir_all(&src).map_err(|e| format!("复制完成但删除原目录失败：{e}"))
+    Ok(())
 }
 
 fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+    let meta = directory_metadata(src)?;
     if meta.is_dir() {
-        fs::create_dir_all(dst).map_err(|e| format!("无法创建 {}：{e}", dst.display()))?;
-        for entry in fs::read_dir(src).map_err(|e| format!("无法读 {}：{e}", src.display()))?.flatten() {
+        fs::create_dir(dst).map_err(|e| format!("无法创建 {}：{e}", dst.display()))?;
+        for entry in fs::read_dir(src).map_err(|e| format!("无法读 {}：{e}", src.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
             copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
         }
     } else {
@@ -340,6 +353,8 @@ struct Manifest {
     config_key: Vec<String>,
     #[serde(default)]
     config_value: Value,
+    #[serde(default)]
+    config_only: bool,
 }
 
 fn manifest_path(dir: &Path) -> PathBuf {
@@ -374,13 +389,18 @@ fn quarantine(src: &Path, m: &Manifest) -> Result<PathBuf, String> {
         dir = root.join(format!("{stamp}-{n}-{safe}"));
         n += 1;
     }
-    fs::create_dir_all(dir.join("content")).map_err(|e| format!("无法创建隔离目录：{e}"))?;
-    move_path(src, &dir.join("content"))?;
-    fs::write(
-        manifest_path(&dir),
-        serde_json::to_string_pretty(m).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("写清单失败：{e}"))?;
+    fs::create_dir(&dir).map_err(|e| format!("无法创建隔离目录：{e}"))?;
+    fs::write(manifest_path(&dir), serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("写清单失败：{e}"))?;
+    if !m.config_only {
+        if let Err(e) = move_path(src, &dir.join("content")) {
+            if !dir.join("content").exists() {
+                fs::remove_file(manifest_path(&dir)).map_err(|e| e.to_string())?;
+                fs::remove_dir(&dir).map_err(|e| e.to_string())?;
+            }
+            return Err(e);
+        }
+    }
     Ok(dir)
 }
 
@@ -388,24 +408,36 @@ fn quarantine(src: &Path, m: &Manifest) -> Result<PathBuf, String> {
 fn restore_dir(manifest_dir: &Path) -> Result<PathBuf, String> {
     let m = read_manifest(manifest_dir).ok_or("隔离区清单读不出来")?;
     let content = manifest_dir.join("content");
-    if !content.exists() {
+    if !m.config_only && !content.exists() {
         return Err("隔离区里没有 content 目录，可能已被手动清理".into());
     }
     let orig = PathBuf::from(&m.orig_path);
     if let Some(parent) = orig.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("无法创建 {}：{e}", parent.display()))?;
     }
-    if orig.exists() {
+    if !m.config_only && fs::symlink_metadata(&orig).is_ok() {
         return Err(format!("原位置已经有同名目录：{}", orig.display()));
     }
-    move_path(&content, &orig)?;
-    // 宿主配置里被删掉的那一项放回去
     if !m.config_path.is_empty() && !m.config_key.is_empty() {
         let cfg_path = PathBuf::from(&m.config_path);
-        let mut cfg = read_json(&cfg_path).unwrap_or_else(|| json!({}));
-        insert_path(&mut cfg, &m.config_key, m.config_value.clone());
-        write_json_guarded(&cfg_path, &cfg)?;
+        let mut cfg = read_json(&cfg_path).filter(Value::is_object).ok_or("宿主配置无法读取，保留隔离副本")?;
+        let mut node = &cfg;
+        for key in &m.config_key {
+            if !node.is_object() { return Err("宿主配置结构已变化，保留隔离副本".into()); }
+            let Some(next) = node.get(key) else { break };
+            node = next;
+        }
+        let old = m.config_key.iter().try_fold(&cfg, |v, k| v.get(k));
+        match old {
+            Some(current) if current != &m.config_value => return Err("宿主已有同名配置，保留隔离副本".into()),
+            None => {
+                insert_path(&mut cfg, &m.config_key, m.config_value.clone());
+                write_json_guarded(&cfg_path, &cfg)?;
+            }
+            _ => {}
+        }
     }
+    if !m.config_only { move_path(&content, &orig)?; }
     fs::remove_dir_all(manifest_dir).map_err(|e| format!("还原成功但清单目录没清掉：{e}"))?;
     Ok(orig)
 }
@@ -728,6 +760,9 @@ fn scan_workbuddy(app: &AppDef) -> Vec<ExtItem> {
                 KIND_PLUGIN
             };
             let mut item = ExtItem::new(app, kind, short);
+            item.removable = fs::canonicalize(root.join("cache")).ok()
+                .zip(fs::canonicalize(&dir).ok())
+                .is_some_and(|(cache, path)| path != cache && path.starts_with(cache));
             item.source = market;
             item.version = last["version"].as_str().unwrap_or("").to_string();
             item.config_bound = true;
@@ -908,7 +943,7 @@ fn scan_quarantine() -> Vec<ExtItem> {
             install_time: m.quarantined_at,
             size_bytes: size,
             has_binaries: binaries,
-            path: content.to_string_lossy().into_owned(),
+            path: if m.config_only { dir.to_string_lossy().into_owned() } else { content.to_string_lossy().into_owned() },
             detail: String::new(),
             note: if m.reason == "uninstalled" { "已卸载（隔离区）".into() } else { "已停用（隔离区）".into() },
         });
@@ -920,7 +955,9 @@ fn scan_quarantine() -> Vec<ExtItem> {
 
 fn find_live(host: &str, kind: &str, name: &str) -> Option<ExtItem> {
     let app = crate::registry::app_def(host)?;
-    scan_host(&app).into_iter().find(|i| i.kind == kind && i.name == name)
+    let mut matches = scan_host(&app).into_iter().filter(|i| i.kind == kind && i.name == name);
+    let item = matches.next()?;
+    matches.next().is_none().then_some(item)
 }
 
 /// 启停。配置型的改配置；目录型的移出 / 还原。
@@ -947,6 +984,7 @@ pub fn toggle(id: &str, enable: bool) -> Result<String, String> {
                 config_path: String::new(),
                 config_key: Vec::new(),
                 config_value: Value::Null,
+                config_only: false,
             };
             quarantine(&PathBuf::from(&item.path), &m)?;
             Ok(format!("已把 {} 移进隔离区，可随时还原", item.name))
@@ -969,12 +1007,16 @@ pub fn uninstall(id: &str) -> Result<String, String> {
     if !item.removable {
         return Err("这类扩展只能停用，没有实现卸载".into());
     }
+    let mut pending_config = None;
     let mut config_path = String::new();
     let mut config_key = Vec::new();
     let mut config_value = Value::Null;
 
     if item.config_bound {
-        let (path, key, value) = remove_config_entry(&item)?;
+        let (path, key, value, cfg) = prepare_config_removal(&item)?;
+        if !key.is_empty() {
+            pending_config = Some((PathBuf::from(&path), cfg));
+        }
         config_path = path;
         config_key = key;
         config_value = value;
@@ -994,8 +1036,12 @@ pub fn uninstall(id: &str) -> Result<String, String> {
         config_path,
         config_key,
         config_value,
+        config_only: item.kind == KIND_MCP,
     };
     quarantine(&PathBuf::from(&item.path), &m)?;
+    if let Some((path, cfg)) = pending_config {
+        write_json_guarded(&path, &cfg)?;
+    }
     Ok(format!("已卸载 {}（原目录进隔离区，可还原）", item.name))
 }
 
@@ -1013,10 +1059,12 @@ fn find_quarantine(id: &str) -> Option<PathBuf> {
 
 /// 配置型扩展的启用/停用。改的是宿主自己的配置文件，写前备份。
 fn set_config_enabled(item: &ExtItem, enable: bool) -> Result<(), String> {
-    match (item.host.as_str(), item.kind.as_str()) {
+    match (item.host_kind.as_str(), item.kind.as_str()) {
         ("antigravity", KIND_PLUGIN) => {
             let path = gemini_config().join("config.json");
-            let mut cfg = read_json(&path).unwrap_or_else(|| json!({}));
+            let mut cfg = if path.try_exists().map_err(|e| e.to_string())? {
+                read_json(&path).filter(Value::is_object).ok_or("宿主设置无法解析，未修改文件")?
+            } else { json!({}) };
             if let Some(obj) = cfg.get_mut("plugins").and_then(Value::as_object_mut) {
                 match obj.get_mut(&item.name) {
                     Some(slot) if slot.is_object() => {
@@ -1039,7 +1087,9 @@ fn set_config_enabled(item: &ExtItem, enable: bool) -> Result<(), String> {
         }
         ("workbuddy", KIND_PLUGIN) | ("workbuddy", KIND_CONNECTOR) => {
             let path = home().join(".workbuddy").join("settings.json");
-            let mut cfg = read_json(&path).unwrap_or_else(|| json!({}));
+            let mut cfg = if path.try_exists().map_err(|e| e.to_string())? {
+                read_json(&path).filter(Value::is_object).ok_or("宿主设置无法解析，未修改文件")?
+            } else { json!({}) };
             let full = format!("{}@{}", item.name, item.source);
             if let Some(obj) = cfg.get_mut("enabledPlugins").and_then(Value::as_object_mut) {
                 obj.insert(full, json!(enable));
@@ -1060,14 +1110,14 @@ fn set_config_enabled(item: &ExtItem, enable: bool) -> Result<(), String> {
             fs::write(&path, updated).map_err(|e| format!("写回 config.toml 失败：{e}"))
         }
         ("antigravity", KIND_MCP) | ("claude", KIND_MCP) => {
-            let path = if item.host == "antigravity" {
+            let path = if item.host_kind == "antigravity" {
                 gemini_config().join("mcp_config.json")
             } else {
                 home().join(".claude.json")
             };
             let mut cfg = read_json(&path).ok_or("读不到 MCP 配置")?;
             // Antigravity 的 mcp_config.json 允许顶层直接放服务器；Claude 固定有 mcpServers
-            let nested = item.host != "antigravity" || cfg.get("mcpServers").is_some();
+            let nested = item.host_kind != "antigravity" || cfg.get("mcpServers").is_some();
             if nested {
                 if !cfg.is_object() {
                     cfg = json!({});
@@ -1102,8 +1152,8 @@ fn set_config_enabled(item: &ExtItem, enable: bool) -> Result<(), String> {
 }
 
 /// 卸载时把宿主配置里那一项删掉，返回（配置文件、键路径、原值）供还原
-fn remove_config_entry(item: &ExtItem) -> Result<(String, Vec<String>, Value), String> {
-    match (item.host.as_str(), item.kind.as_str()) {
+fn prepare_config_removal(item: &ExtItem) -> Result<(String, Vec<String>, Value, Value), String> {
+    match (item.host_kind.as_str(), item.kind.as_str()) {
         ("antigravity", KIND_PLUGIN) => {
             let path = gemini_config().join("config.json");
             let mut cfg = read_json(&path).ok_or("读不到 Antigravity 配置")?;
@@ -1112,8 +1162,8 @@ fn remove_config_entry(item: &ExtItem) -> Result<(String, Vec<String>, Value), S
                 .and_then(Value::as_object_mut)
                 .and_then(|o| o.remove(&item.name))
                 .unwrap_or(Value::Null);
-            write_json_guarded(&path, &cfg)?;
-            Ok((path.to_string_lossy().into_owned(), vec!["plugins".into(), item.name.clone()], old))
+            if old.is_null() { return Ok((String::new(), Vec::new(), old, cfg)); }
+            Ok((path.to_string_lossy().into_owned(), vec!["plugins".into(), item.name.clone()], old, cfg))
         }
         ("workbuddy", KIND_PLUGIN) | ("workbuddy", KIND_CONNECTOR) => {
             let path = home().join(".workbuddy").join("settings.json");
@@ -1124,8 +1174,8 @@ fn remove_config_entry(item: &ExtItem) -> Result<(String, Vec<String>, Value), S
                 .and_then(Value::as_object_mut)
                 .and_then(|o| o.remove(&full))
                 .unwrap_or(Value::Null);
-            write_json_guarded(&path, &cfg)?;
-            Ok((path.to_string_lossy().into_owned(), vec!["enabledPlugins".into(), full], old))
+            if old.is_null() { return Ok((String::new(), Vec::new(), old, cfg)); }
+            Ok((path.to_string_lossy().into_owned(), vec!["enabledPlugins".into(), full], old, cfg))
         }
         ("claude", KIND_MCP) => {
             let path = home().join(".claude.json");
@@ -1135,8 +1185,8 @@ fn remove_config_entry(item: &ExtItem) -> Result<(String, Vec<String>, Value), S
                 .and_then(Value::as_object_mut)
                 .and_then(|o| o.remove(&item.name))
                 .unwrap_or(Value::Null);
-            write_json_guarded(&path, &cfg)?;
-            Ok((path.to_string_lossy().into_owned(), vec!["mcpServers".into(), item.name.clone()], old))
+            if old.is_null() { return Ok((String::new(), Vec::new(), old, cfg)); }
+            Ok((path.to_string_lossy().into_owned(), vec!["mcpServers".into(), item.name.clone()], old, cfg))
         }
         ("antigravity", KIND_MCP) => {
             let path = gemini_config().join("mcp_config.json");
@@ -1155,8 +1205,8 @@ fn remove_config_entry(item: &ExtItem) -> Result<(String, Vec<String>, Value), S
                     .unwrap_or(Value::Null);
                 (vec![item.name.clone()], old)
             };
-            write_json_guarded(&path, &cfg)?;
-            Ok((path.to_string_lossy().into_owned(), key, old))
+            if old.is_null() { return Ok((String::new(), Vec::new(), old, cfg)); }
+            Ok((path.to_string_lossy().into_owned(), key, old, cfg))
         }
         _ => Err(format!("{} 的 {} 没有可删除的配置项", item.host_name, item.kind)),
     }
@@ -1191,7 +1241,10 @@ pub async fn extensions_action(payload: Value) -> Result<Value, String> {
     if id.is_empty() {
         return Ok(json!({ "ok": false, "msg": "缺少扩展 ID" }));
     }
-    let result = tauri::async_runtime::spawn_blocking(move || match action.as_str() {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = WRITE.lock().map_err(|_| "上一次扩展操作异常结束")?;
+        match action.as_str() {
         "toggle" => toggle(&id, enable),
         "uninstall" => uninstall(&id),
         "restore" => restore(&id),
@@ -1199,6 +1252,7 @@ pub async fn extensions_action(payload: Value) -> Result<Value, String> {
         // 从哪拉」谈清楚再实现，现在点下去会明确回一句还没做。
         "update" => Err("更新功能还没实现：要先确定这个宿主从哪里查新版本".into()),
         _ => Err("未知操作".into()),
+        }
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1213,6 +1267,25 @@ pub async fn extensions_action(payload: Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_restore_preserves_siblings_and_rejects_replaced_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("archive");
+        fs::create_dir(&dir).unwrap();
+        let cfg = temp.path().join("config.json");
+        let manifest = json!({"id":"test","host":"claude","host_name":"Claude","kind":"mcp",
+            "name":"a","orig_path":cfg,"quarantined_at":0,"reason":"uninstalled",
+            "config_path":cfg,"config_key":["mcpServers","a"],"config_value":{"command":"old"},
+            "config_only":true});
+        fs::write(manifest_path(&dir), manifest.to_string()).unwrap();
+        fs::write(&cfg, r#"{"mcpServers":{"a":{"command":"new"},"b":{}}}"#).unwrap();
+        assert!(restore_dir(&dir).is_err());
+        assert_eq!(read_json(&cfg).unwrap()["mcpServers"]["a"]["command"], "new");
+        fs::write(&cfg, r#"{"mcpServers":{"b":{}}}"#).unwrap();
+        restore_dir(&dir).unwrap();
+        assert_eq!(read_json(&cfg).unwrap(), json!({"mcpServers":{"a":{"command":"old"},"b":{}}}));
+    }
 
     #[test]
     fn id_roundtrips_through_names_with_dots_and_at() {

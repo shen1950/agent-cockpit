@@ -9169,6 +9169,11 @@ def doubao_quota_overview(cookie):
     ⚠ `quota_balance_overview.top_items` 只有 3 条且 has_more=true，翻页参数试了十来个
       （offset/cursor/page/page_size/item_limit…）都不变——它就是"最紧的几条"，
       逐包全量要从 `incentive_quota_entitlements` 取。
+    ⚠ 「套餐」档不在 incentive 里（2026-12-01 补）：付费/体验套餐（如「小豆体验套餐」
+      7,200）挂在 `package_entitlement_groups[].entitlements[]`，字段同一套
+      （total_amount / used_amount / end_time），但 `entitlement_id` 恒为 0，
+      身份要拿 `subscription_id`。App「可用额度」页顶部那个总数 = 套餐 + 赠送两段之和，
+      只读 incentive 会少算一截（实测 22,278 只读出 15,078）。
     """
     d, e = _doubao_req(DOUBAO_QUOTA_OVERVIEW, cookie, {"product_line": "membership"},
                        tag="doubao overview")
@@ -9197,7 +9202,31 @@ def doubao_quota_overview(cookie):
             "used_percent": x.get("total_used_percent"),
         })
     packs.sort(key=lambda p: p["exp_ms"] or 2 ** 62)
-    return {"packs": packs, "raw": d}, None
+    # 套餐档（小豆体验套餐等）：同一接口的另一半。没有 start_time，
+    # granted_on 只能留空； entitlement_id 恒 0，身份用 subscription_id。
+    plan_packs = []
+    for grp in (d.get("package_entitlement_groups") or []):
+        if not isinstance(grp, dict):
+            continue
+        for x in (grp.get("entitlements") or []):
+            if not isinstance(x, dict):
+                continue
+            t = _doubao_num(x.get("total_amount"))
+            u = _doubao_num(x.get("used_amount"))
+            if t <= 0:
+                continue
+            exp_ms = int(x.get("end_time") or x.get("subscription_end_time") or 0)
+            label = str((x.get("display") or {}).get("title") or "").strip() or "套餐额度"
+            plan_packs.append({
+                "label": label, "total": t, "used": u, "left": max(0.0, t - u),
+                "expires_on": dt_text(exp_ms) if exp_ms else EXPIRY_UNKNOWN,
+                "exp_ms": exp_ms, "status": x.get("status"),
+                "resource_id": str(x.get("subscription_id") or x.get("entitlement_id") or ""),
+                "granted_on": dt_text_full(int(x["start_time"])) if str(x.get("start_time") or "").isdigit() and len(str(x["start_time"])) == 13 else "",
+                "used_percent": x.get("total_used_percent"),
+            })
+    plan_packs.sort(key=lambda p: p["exp_ms"] or 2 ** 62)
+    return {"packs": packs, "plan_packs": plan_packs, "raw": d}, None
 
 
 def doubao_quota_wallet(cookie):
@@ -9245,6 +9274,38 @@ def doubao_quota_wallet(cookie):
                        "total": tot, "used": used, "remaining": left,
                        "used_known": True, "expiresAt": exp_min,
                        "pack_count": count, "items": items})
+    # 套餐档的聚合窗口兜底（2026-12-01 补）：「小豆体验套餐」7,200 挂在
+    # window_limit_section（feature_group=monthly_quota），不在 incentive 里。
+    # overview 接口拿到逐包时会覆盖 groups，这份只是 overview 挂掉时的底线。
+    plan_sec = d.get("window_limit_section") or {}
+    plan_count = int(plan_sec.get("entitlement_count") or 0)
+    for g in (plan_sec.get("window_limit_groups") or []):
+        name = str(g.get("feature_group_name") or "").strip() or "套餐额度"
+        items, tot, used, left = [], 0.0, 0.0, 0.0
+        pexp_min = 0
+        for w in (g.get("window_limits") or []):
+            t = _doubao_num(w.get("total_amount"))
+            u = _doubao_num(w.get("used_amount"))
+            exp = int(w.get("end_time") or 0)
+            if not t and not u:
+                continue
+            items.append({"label": name, "total": t, "used": u,
+                          "left": max(0.0, t - u), "expires_on": dt_text(exp),
+                          "unit": "额度", "aggregate": True,
+                          "detail": "套餐聚合窗口 · 逐包明细走 overview 接口"})
+            tot += t
+            used += u
+            left += max(0.0, t - u)
+            if exp and (not pexp_min or exp < pexp_min):
+                pexp_min = exp
+        if not items:
+            continue
+        groups.append({"name": name, "category": "套餐基础积分", "unit": "额度",
+                       "total": tot, "used": used, "remaining": left,
+                       "used_known": True, "expiresAt": pexp_min,
+                       "pack_count": plan_count, "items": items})
+        if pexp_min and (not exp_min or pexp_min < exp_min):
+            exp_min = pexp_min
     disp = ((d.get("current_subscription") or {}).get("display") or {})
     return {"groups": groups, "expires_at": exp_min, "pack_count": count,
             "plan": str(disp.get("short_name") or "")}, None
@@ -9300,8 +9361,32 @@ def doubao_credit(profile=None, live=True):
     ov, oe = doubao_quota_overview(cookie)
     if ov is None and not base["vendorGroups"]:
         return {"error": oe or we or "额度接口未返回数据"}
-    if ov is not None and (ov["packs"] or not base["vendorGroups"]):
+    if ov is not None and (ov["packs"] or ov.get("plan_packs") or not base["vendorGroups"]):
         packs = ov["packs"]
+        groups = []
+        # 套餐档（小豆体验套餐等）：App「可用额度」页顶部「套餐」那一段，
+        # 归 WorkBuddy 三档口径里的「套餐基础积分」。
+        plan_packs = ov.get("plan_packs") or []
+        plan_tot = plan_used = 0.0
+        plan_exp_min = 0
+        if plan_packs:
+            pitems = [{"label": p["label"], "total": p["total"], "used": p["used"],
+                       "left": p["left"], "unit": "额度", "expires_on": p["expires_on"],
+                       "resource_id": p["resource_id"], "granted_on": p["granted_on"],
+                       "granted_src": "effective" if p["granted_on"] else "",
+                       "detail": ""} for p in plan_packs]
+            plan_tot = sum(p["total"] for p in plan_packs)
+            plan_used = sum(p["used"] for p in plan_packs)
+            plan_exp_min = min((p["exp_ms"] for p in plan_packs if p["exp_ms"]), default=0)
+            names = {p["label"] for p in plan_packs}
+            groups.append({
+                "name": next(iter(names)) if len(names) == 1 else "套餐额度",
+                "category": "套餐基础积分", "unit": "额度",
+                "total": plan_tot, "used": plan_used,
+                "remaining": max(0.0, plan_tot - plan_used),
+                "used_known": True, "expiresAt": plan_exp_min,
+                "pack_count": len(plan_packs), "items": pitems,
+            })
         items = [{"label": "活动赠送额度", "total": p["total"], "used": p["used"],
                   "left": p["left"], "unit": "额度", "expires_on": p["expires_on"],
                   "resource_id": p["resource_id"], "granted_on": p["granted_on"],
@@ -9310,16 +9395,22 @@ def doubao_credit(profile=None, live=True):
         ptot = sum(p["total"] for p in packs)
         pused = sum(p["used"] for p in packs)
         exp_min = min((p["exp_ms"] for p in packs if p["exp_ms"]), default=0)
-        base["vendorGroups"] = [{
-            "name": "活动赠送额度", "category": "平台奖励积分", "unit": "额度",
-            "total": ptot, "used": pused, "remaining": max(0.0, ptot - pused),
-            "used_known": True, "expiresAt": exp_min,
-            "pack_count": len(packs), "items": items,
-        }] if packs else []
-        base["expiresAt"] = exp_min or base.get("expiresAt") or 0
-        out["doubao"].update({"available": max(0.0, ptot - pused), "total": ptot,
-                               "used": pused, "pack_count": len(packs),
-                               "nearest_expiry": dt_text(exp_min)})
+        if packs:
+            groups.append({
+                "name": "活动赠送额度", "category": "平台奖励积分", "unit": "额度",
+                "total": ptot, "used": pused, "remaining": max(0.0, ptot - pused),
+                "used_known": True, "expiresAt": exp_min,
+                "pack_count": len(packs), "items": items,
+            })
+        base["vendorGroups"] = groups
+        all_tot = plan_tot + ptot
+        all_used = plan_used + pused
+        near = [e for e in (exp_min, plan_exp_min) if e]
+        base["expiresAt"] = min(near) if near else (base.get("expiresAt") or 0)
+        out["doubao"].update({"available": max(0.0, all_tot - all_used),
+                               "total": all_tot, "used": all_used,
+                               "pack_count": len(packs) + len(plan_packs),
+                               "nearest_expiry": dt_text(base["expiresAt"])})
 
     # ② 签到进度（连签 / 今天领没领 / 累计获得）：签到页要用
     try:

@@ -88,6 +88,8 @@ fn open_login() -> Value {
         None => return json!({ "ok": false, "msg": "没找到妙手主程序（妙手.exe）" }),
     };
     let mut c = std::process::Command::new(&exe);
+    // 妙手是 Electron 壳：宿主终端的 ELECTRON_RUN_AS_NODE 会让它跑成 Node 空转
+    crate::procs::scrub_env_pub(&mut c);
     c.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

@@ -337,6 +337,19 @@ test('明细陈旧与账号身份不匹配仍显示余额，但标为数据待�
   }
 });
 
+test('账号卡隐藏是总开关：临期提醒跟着藏（她 2026-12-01）', () => {
+  const data = state([item('visible', '2026-11-23')]);
+  data.instances.push({
+    app: 'qoder', name: '藏起来的号', hidden: true,
+    quota: { user_id: 'user-b', left: 500, stale: false, detail_stale: false,
+      groups: [{ name: '平台奖励积分', gid: 'bonus-b', unit: 'credits',
+        items: [item('hidden-one', '2026-11-24')] }] },
+  });
+  // 「实例卡片隐藏了其他都隐藏」：藏掉账号卡，它的临期提醒也不出现
+  assert.deepEqual(plain(api().collect(data, now).map(r => r.resourceId)), ['visible']);
+  // 反过来不成立：只藏临期那一笔（localStorage）不会影响账号卡，见下面 createHiddenStore 用例
+});
+
 test('有明细时不重复加入credits和分组汇总，无明细时保留汇总来源', () => {
   const detailed = state([item('one', '2026-11-23')], { credits: [item('dup', '2026-11-23')] });
   assert.equal(api().collect(detailed, now).length, 1);

@@ -679,11 +679,16 @@ fn proxy_address(value: &str) -> Option<String> {
 }
 
 /// 带代理的 Agent：先试环境变量代理，再读 Windows 系统代理。
-/// Google 的端点在大陆必须走代理，否则直连超时。
+/// Google 的端点在大陆**多数网络**必须走代理，但本机实测（2026-12-01）直连反而通：
+/// cloudcode-pa 的 DNS 返回 7 条 IPv6 + 1 条 IPv4，IPv6 全是死路——裸 ureq 逐地址
+/// 停等，25 秒超时被掐，界面就一直「正在读…」。所以解析复用 httpclient 的
+/// IPv4 优先 resolver（拿它的 AgentConfig 换回 Builder 以便挂代理），
+/// 代理逻辑保留：环境变量/系统代理在就照走。
 fn agent() -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(25))
-        .timeout_connect(Duration::from_secs(10))
+        .timeout_connect(crate::httpclient::CONNECT_TIMEOUT.min(Duration::from_secs(25)))
+        .resolver(crate::httpclient::resolve_ipv4_first)
         .try_proxy_from_env(true);
     let env_proxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
         .iter()
@@ -923,22 +928,142 @@ fn read_quota_on(host: &str, access_token: &str, version: &str) -> Result<(Strin
     Ok((tier, portions))
 }
 
-/// 读额度：换 token → loadCodeAssist → fetchAvailableModels → retrieveUserQuotaSummary。
+/// 新版响应的兜底聚合（2026-12-01 prod 实测）：prod 的 retrieveUserQuotaSummary
+/// 不再给 gemini-5h/gemini-weekly/3p-5h/3p-weekly 四个聚合 id，改成按模型拆
+/// （gemini-3.8-flash-high/…、claude-sonnet-4-6、gpt-oss-120b-medium…），且说明里写明
+/// 「每组各带 per-week 与 per-5-hour 两道帽，这里只显示最接近用满的那一档」。
+/// 按 bucketId 前缀分成 Gemini / 3p 两池，每池取 remainingFraction 最小的那笔，
+/// 用它的 resetTime 当该池窗口到期——与旧四档的「最紧一档」口径一致。
+/// 沙箱端点若哪天也改掉，这条照样兜得住。
+fn aggregate_model_buckets(buckets: &[Value]) -> Option<Vec<Value>> {
+    // 有任何旧聚合 id 就不用这条兜底（read_quota_on 已按旧口径出数）
+    if buckets.iter().any(|b| {
+        matches!(
+            b["bucketId"].as_str(),
+            Some("gemini-5h") | Some("gemini-weekly") | Some("3p-5h") | Some("3p-weekly")
+        )
+    }) {
+        return None;
+    }
+    // 只认带 window 字段的新结构；完全没有 window 就不猜，避免把别的形状误聚合
+    let with_window: Vec<&Value> = buckets
+        .iter()
+        .filter(|b| b["window"].as_str().is_some())
+        .collect();
+    if with_window.is_empty() {
+        return None;
+    }
+    let pools: [(&str, &str, &[&str]); 2] = [
+        ("Gemini 模型", "gemini", &["gemini"]),
+        ("Claude / GPT 模型", "3p", &["claude", "gpt", "3p"]),
+    ];
+    let mut out = Vec::new();
+    for (label, _short, prefixes) in pools {
+        let pool_buckets: Vec<&Value> = with_window
+            .iter()
+            .copied()
+            .filter(|b| {
+                let id = b["bucketId"].as_str().unwrap_or("").to_lowercase();
+                prefixes.iter().any(|p| id.starts_with(p))
+            })
+            .collect();
+        if pool_buckets.is_empty() {
+            continue;
+        }
+        // 同池内按 window 分组（weekly / 5h），各取最紧的一笔
+        for (window, win_label) in [("weekly", "每周额度"), ("5h", "5 小时额度")] {
+            let best = pool_buckets
+                .iter()
+                .filter(|b| b["window"].as_str() == Some(window))
+                .filter_map(|b| {
+                    let frac = b["remainingFraction"].as_f64()?;
+                    Some((frac, b))
+                })
+                .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            if let Some((frac, b)) = best {
+                let left = (frac * 100.0).round().clamp(0.0, 100.0);
+                out.push(json!({
+                    "label": format!("{label} · {win_label}"),
+                    "pool": format!("{label} · {win_label}"),
+                    "left": left,
+                    "total": 100.0,
+                    "used": 100.0 - left,
+                    "unit": "%",
+                    "expires_on": format_reset_time(&b["resetTime"]),
+                }));
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// 读额度：换 token → loadCodeAssist → retrieveUserQuotaSummary。
+/// prod（cloudcode-pa）在 2026-12-01 后只给按模型的 bucket，旧四档 id 匹配不上时
+/// 全是 null——不能把这种「成功但全空」当结果返回，要降级去试沙箱端点
+/// （daily 仍保留旧四档），两边都拿不到再试新结构聚合兜底。
 fn read_quota(payload: &Payload) -> Result<(String, Vec<Value>), String> {
     let rt = payload.clean_refresh_token();
     if rt.is_empty() {
         return Err("凭据里没有 refresh_token".into());
     }
     let (access, _, _) = refresh_access_token(rt)?;
-    let mut last_err = String::new();
     let version = detect_ide_version();
+    let mut last_err = String::new();
+    let mut portions_any = false;
     for host in CODE_ASSIST_HOSTS {
         match read_quota_on(host, &access, &version) {
-            Ok(v) => return Ok(v),
+            Ok((tier, portions)) => {
+                // 旧口径有数：直接用（daily 或未来恢复的 prod 都走这条）
+                if portions.iter().any(|p| p["left"].as_f64().is_some()) {
+                    return Ok((tier, portions));
+                }
+                // prod 返回 200 但四档全空：留着这次结果，先试下一个 host
+                if !portions_any {
+                    portions_any = true;
+                    last_err = format!(
+                        "{host} 返回 200 但四档额度全空（疑似新版按模型 bucket），已降级重试"
+                    );
+                }
+            }
             Err(e) => last_err = e,
         }
     }
-    Err(last_err)
+    // 全部 host 都没给旧四档：按新版结构聚合（window 字段分组取最紧）
+    let mut fallback_buckets = Vec::new();
+    for host in CODE_ASSIST_HOSTS {
+        // 摘要请求单独重打：read_quota_on 里拿过但没把原始 buckets 带出来
+        if let Ok(summary) = http_post_json(
+            &format!("{host}/v1internal:retrieveUserQuotaSummary"),
+            &access,
+            &json!({}),
+            &version,
+        ) {
+            collect_buckets(&summary, &mut fallback_buckets);
+        }
+        if !fallback_buckets.is_empty() {
+            break;
+        }
+    }
+    if let Some(portions) = aggregate_model_buckets(&fallback_buckets) {
+        let tier = CODE_ASSIST_HOSTS
+            .iter()
+            .find_map(|host| {
+                load_code_assist(host, &access, &version)
+                    .ok()
+                    .and_then(|loaded| {
+                        ["paidTier", "currentTier"]
+                            .iter()
+                            .find_map(|k| loaded[*k]["name"].as_str().filter(|s| !s.is_empty()).map(str::to_string))
+                    })
+            })
+            .unwrap_or_default();
+        return Ok((tier, portions));
+    }
+    Err(if last_err.is_empty() {
+        "两个端点都没有返回可用的额度数据".into()
+    } else {
+        last_err
+    })
 }
 
 /// 命令入口：读某张卡的额度并写回。
@@ -1389,6 +1514,50 @@ mod tests {
         assert_eq!(oauth_status(id2, false)["status"], "cancelled");
     }
 
+    /// 2026-12-01 prod 实测的新结构：按模型拆 bucket（无旧四档 id），
+    /// 带 window 字段。聚合应按「池 × window」出四档，各取最紧一笔。
+    #[test]
+    fn model_buckets_aggregate_into_the_four_legacy_tiers() {
+        let buckets = vec![
+            json!({"bucketId":"gemini-3.8-flash-high","window":"5h","remainingFraction":0.9,"resetTime":"2026-12-01T17:30:11Z"}),
+            json!({"bucketId":"gemini-3.8-flash-low","window":"5h","remainingFraction":0.5,"resetTime":"2026-12-01T17:30:11Z"}),
+            json!({"bucketId":"gemini-3.8-flash-medium","window":"weekly","remainingFraction":0.95,"resetTime":"2026-12-08T06:19:04Z"}),
+            json!({"bucketId":"claude-sonnet-4-6","window":"5h","remainingFraction":1,"resetTime":"2026-12-01T17:30:11Z"}),
+            json!({"bucketId":"claude-opus-4-6-thinking","window":"weekly","remainingFraction":0.5538384,"resetTime":"2026-12-02T06:58:13Z"}),
+            json!({"bucketId":"gpt-oss-120b-medium","window":"weekly","remainingFraction":0.7,"resetTime":"2026-12-02T06:58:13Z"}),
+        ];
+        let out = aggregate_model_buckets(&buckets).expect("should aggregate");
+        assert_eq!(out.len(), 4, "两池 × 两窗 = 四档");
+        let by_label = |name: &str| out.iter().find(|p| p["label"].as_str() == Some(name)).cloned().unwrap();
+        // Gemini 5h：0.9 与 0.5 取最紧的 0.5
+        assert_eq!(by_label("Gemini 模型 · 5 小时额度")["left"].as_f64(), Some(50.0));
+        // Gemini weekly：只有一笔 0.95
+        assert_eq!(by_label("Gemini 模型 · 每周额度")["left"].as_f64(), Some(95.0));
+        // 3p weekly：0.5538 与 0.7 取最紧 ≈ 55.38 → round = 55
+        assert_eq!(by_label("Claude / GPT 模型 · 每周额度")["left"].as_f64(), Some(55.0));
+        // 3p 5h：只有 1.0
+        assert_eq!(by_label("Claude / GPT 模型 · 5 小时额度")["left"].as_f64(), Some(100.0));
+    }
+
+    /// 旧四档还在（daily 端点形状）时**不许**聚合兜底插手，保持原口径。
+    #[test]
+    fn legacy_buckets_skip_the_model_aggregation() {
+        let buckets = vec![
+            json!({"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.9495}),
+            json!({"bucketId":"gemini-5h","window":"5h","remainingFraction":0.983}),
+            json!({"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.5538}),
+            json!({"bucketId":"3p-5h","window":"5h","remainingFraction":1.0}),
+        ];
+        assert!(aggregate_model_buckets(&buckets).is_none());
+    }
+
+    /// 完全没有 window 字段的形状不猜，避免误聚合未知接口。
+    #[test]
+    fn shape_without_window_is_not_aggregated() {
+        let buckets = vec![json!({"bucketId":"weird-bucket","remainingFraction":0.5})];
+        assert!(aggregate_model_buckets(&buckets).is_none());
+    }
+
     fn stub_token() -> Token {
         Token {
             access_token: String::new(),
@@ -1525,5 +1694,36 @@ mod tests {
     fn b64url_encode(bytes: &[u8]) -> String {
         let std = secrets::b64_encode(bytes);
         std.trim_end_matches('=').replace('+', "-").replace('/', "_")
+    }
+
+    /// 真机端到端：拿保管箱里的真实凭据跑一遍 read_quota。
+    /// 需要网络 + 已解锁的保管箱，默认忽略；改了降级/聚合逻辑后手动跑一次验收：
+    /// `cargo test --bin agent-cockpit antigravity::tests::live_read_quota -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_read_quota() {
+        crate::secrets::load();
+        let email = std::env::var("AG_LIVE_EMAIL")
+            .unwrap_or_else(|_| "irshadbintaj@gmail.com".to_string());
+        let payload = snapshot_for_email(&email).expect("保管箱里应有该账号凭据");
+        let (tier, portions) = read_quota(&payload).expect("应能读到额度");
+        println!("tier = {tier}");
+        for p in &portions {
+            println!(
+                "  {} | left={:?} | expires={}",
+                p["label"].as_str().unwrap_or("?"),
+                p["left"].as_f64(),
+                p["expires_on"].as_str().unwrap_or("")
+            );
+        }
+        // 四档必须都拿到数：prod 按模型 bucket 时靠 daily 降级 + 新结构聚合兜底
+        assert_eq!(portions.len(), 4, "应出四档额度");
+        for p in &portions {
+            assert!(
+                p["left"].as_f64().is_some(),
+                "「{}」这一档没有数值",
+                p["label"].as_str().unwrap_or("?")
+            );
+        }
     }
 }

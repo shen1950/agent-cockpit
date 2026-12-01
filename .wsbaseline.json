@@ -1,5 +1,5 @@
 {
-  "ts": "2026-12-01T18:04:41",
+  "ts": "2026-12-01T22:40:14",
   "root_stray": [
     "_ci_intl_smoke.cjs",
     "_dbg.js",
@@ -56,6 +56,7 @@
     "_scratch/2026-11-25/uplan-meter/verify.py",
     "_scratch/2026-11-25/uplan-ui/stage.ps1",
     "_scratch/2026-11-25/uplan-ui/verify.py",
+    "_scratch/2026-12-01/astudio-replay/app.js",
     "deploy.ps1",
     "legacy-python/build_exe.bat",
     "pre_deploy.ps1",

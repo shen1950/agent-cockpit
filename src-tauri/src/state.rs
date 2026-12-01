@@ -437,7 +437,13 @@ pub fn home_state(proxy: &Proxy) -> Value {
             // 就会出现「余额 849 完全正确、卡片却顶着 ⚠ 读不到服务端」（2026-11-26 实测）。
             // 这一档只把 live_error 当明细提示用，不参与 stale 判定。
             let partial = m["quota_source"].as_str().unwrap_or("") == "partial";
-            let quota_stale = !account_only && !partial
+            // 只读客户端缓存的产品（小爱）单独处理：它的 snap_at 是**客户端自己**上次联网
+            // 的时刻，不是"我们读到它"的时刻，几天不动也不会变旧。拿 6 小时那道阈值去卡，
+            // 只会让卡片整天顶着「⚠ 读不到服务端 · 下面是旧缓存」——而服务端这条路它压根没有
+            // （2026-12-01 实测横幅）。它该说的是"打开一次客户端才会更新"，
+            // 由 quota_sync_hint / quota_syncing 单独表达，不并进 stale。
+            let readonly_cache = identity_only;
+            let quota_stale = !account_only && !partial && !readonly_cache
                 && (!live_error.is_empty()
                     || snap_at <= 0.0
                     || (now as f64) - snap_at > STALE_ALERT_SEC);
@@ -846,6 +852,9 @@ pub fn home_state(proxy: &Proxy) -> Value {
                 // 已让位：这份档案现在登的是别的号，这张卡只留历史记录（额度还能看）
                 "released": m["released"].as_bool().unwrap_or(false),
                 "released_to": m["released_to"].as_str().unwrap_or(""),
+                // 账号卡页的「隐藏」标记（她 2026-12-01）：藏的是这张账号卡本身，
+                // 顺带让它的签到行与临期提醒一起消失。档案目录、登录包、换号记录一概不动。
+                "hidden": m["hidden"].as_bool().unwrap_or(false),
                 // 早期 adopt 搬进 instances/ 的那些：非空就表示可以一键搬回这个路径
                 "rehome_to": if identity_only { String::new() } else { rehome_slot(&app.id, &m)
                     .map(|p| p.to_string_lossy().into_owned())
@@ -900,6 +909,17 @@ pub fn home_state(proxy: &Proxy) -> Value {
                     // 数据来源：server = 服务端实时；local-cache = 客户端旧缓存（stale=true 时不可信）
                     "source": m["quota_source"].as_str().unwrap_or(""),
                     "stale": quota_stale,
+                    // 只读客户端缓存的产品（小爱）：这份数有多旧、该不该提示"打开客户端同步"。
+                    // 与上面的 stale 分开——stale 是"这数不可信"，这里是"这数有点旧了，
+                    // 打开一次客户端才会变新"，两件事不能混成一件事。
+                    "sync_hint": if identity_only {
+                        let observed = m["quota_fetched_at"].as_f64().unwrap_or(0.0);
+                        crate::machine::xiaoai::sync_hint(&m.clone(), observed)["quota_syncing"].clone()
+                    } else { Value::Bool(false) },
+                    "cached_age": if identity_only {
+                        let observed = m["quota_fetched_at"].as_f64().unwrap_or(0.0);
+                        crate::machine::xiaoai::sync_hint(&m.clone(), observed)["quota_cached_age"].clone()
+                    } else { Value::Null },
                     // 只有登录账号、没有余额接口的店（MiMo/Antigravity/Coze）：
                     // live_error 是解释不是警告，话术层据此换一套说法（见 quotaMiss/staleNote）
                     "account_only": account_only,

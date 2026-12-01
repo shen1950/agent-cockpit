@@ -210,12 +210,23 @@ pub fn windowed_count(pids: &[u32], vis: &std::collections::HashSet<u32>) -> usi
 /// 一律剥掉，让"从终端启动"和"从开始菜单启动"是同一个干净环境。
 const POISON_PREFIX: &[&str] = &["QODER", "CODEX", "CLAUDE", "TRAE", "GEMINI", "ANTIGRAVITY"];
 
+/// 宿主（WorkBuddy 等）注入的**运行时开关**：不按产品前缀命名，所以单独列。
+/// `ELECTRON_RUN_AS_NODE=1` 会把 Electron 客户端退化成纯 Node——不建窗口、
+/// 跑完即退、退出码还是 0（2026-12-01 实测 Qoder 国际版因此"点了启动没反应"，
+/// 而 `Qoder.exe --help` 打印的是 Node 帮助）。`NODE_OPTIONS=--require=...`
+/// 会把宿主自己的 shim 注入进客户端进程。两者都必须剥掉。
+const POISON_EXACT: &[&str] = &["ELECTRON_RUN_AS_NODE", "NODE_OPTIONS"];
+
 fn poisoned(key: &str) -> bool {
     let k = key.to_uppercase();
-    POISON_PREFIX.iter().any(|p| k.starts_with(p))
+    POISON_PREFIX.iter().any(|p| k.starts_with(p)) || POISON_EXACT.iter().any(|p| k == *p)
 }
 
 fn scrub_env(c: &mut Command) {
+    // 精确项无条件移除：env_remove 对不存在的键是 no-op，不必先判断有没有设过。
+    for key in POISON_EXACT {
+        c.env_remove(*key);
+    }
     for (k, _) in std::env::vars_os() {
         if poisoned(&k.to_string_lossy()) {
             c.env_remove(k);
@@ -680,6 +691,30 @@ mod launch_arg_tests {
         std::fs::write(&exe, b"fixture only").unwrap();
         let c = plain_command(&exe, &[]);
         assert_eq!(c.get_args().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod env_scrub_tests {
+    use super::*;
+
+    /// 宿主的运行时开关必须被剥掉：否则从 agent 终端里启动驾驶舱时，
+    /// Electron 客户端会被 ELECTRON_RUN_AS_NODE 变成 Node 空转（无窗口、秒退、
+    /// 退出码 0），NODE_OPTIONS 则会把宿主的 shim 注入客户端进程。
+    #[test]
+    fn runtime_switches_are_scrubbed_from_children() {
+        let mut c = Command::new("cmd");
+        c.env("ELECTRON_RUN_AS_NODE", "1")
+            .env("NODE_OPTIONS", "--require=host-shim.cjs");
+        scrub_env(&mut c);
+        let leftover: Vec<String> = c
+            .get_envs()
+            .filter(|(k, v)| {
+                v.is_some() && POISON_EXACT.iter().any(|p| k.to_string_lossy().to_uppercase() == *p)
+            })
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(leftover.is_empty(), "这些运行时开关没被剥掉：{leftover:?}");
     }
 }
 

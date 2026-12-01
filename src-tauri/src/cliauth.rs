@@ -78,7 +78,9 @@ fn run(data_dir: &Path, args: &[&str]) -> Result<String, String> {
         Some(e) => e,
         None => return Err("找不到 Codex 可执行文件".into()),
     };
-    let out = Command::new(&exe)
+    let mut c = Command::new(&exe);
+    crate::procs::scrub_env_pub(&mut c);
+    let out = c
         .args(args)
         .env("CODEX_HOME", data_dir)
         .stdin(Stdio::null())
@@ -99,7 +101,9 @@ pub fn login_apikey(data_dir: &Path, key: &str) -> Result<String, String> {
         return Err("API Key 是空的".into());
     }
     let exe = codex_exe().ok_or("找不到 Codex 可执行文件")?;
-    let mut child = Command::new(&exe)
+    let mut c = Command::new(&exe);
+    crate::procs::scrub_env_pub(&mut c);
+    let mut child = c
         .args(["login", "--with-api-key"])
         .env("CODEX_HOME", data_dir)
         .stdin(Stdio::piped())

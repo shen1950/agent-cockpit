@@ -33,6 +33,9 @@
     const warnDays = Math.max(1, Math.min(365, number(data.settings?.quota?.warn_days) ?? 30));
     const names = new Map((data.apps || []).map(app => [app.id, app.name]));
     for (const instance of data.instances || []) {
+      // 账号卡隐藏是总开关（她 2026-12-01：「实例卡片隐藏了其他都隐藏」）：藏掉一张账号卡，
+      // 它的临期提醒也跟着藏。反过来不成立——在临期提醒里单独藏一笔，账号卡照旧摆着。
+      if (instance.hidden === true) continue;
       const quota = instance.quota || {};
       const accountFresh = !quota.stale && !quota.bound_mismatch;
       const summaryEnd = quota.detail_stale && accountFresh
