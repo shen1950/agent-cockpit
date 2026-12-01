@@ -619,13 +619,13 @@ pub fn home_state(proxy: &Proxy) -> Value {
                     nearest_left = g["left"].as_f64();
                     nearest_unknown = nearest_left.is_none();
                 }
+                let official_pool = g["official_pool"] == true;
                 groups_out.push(json!({
                     // 档名与单位一律照厂商自己的（Trae 的「每日签到」、AStudio 的
                     // 「星火专属积分」、ZCode 的 token），界面不许再套固定三档
                     "name": g["name"].as_str().unwrap_or("其他").to_string(),
                     "unit": g["unit"].as_str().unwrap_or("credits").to_string(),
                     "scope": g["scope"].as_str().unwrap_or("").to_string(),
-                let official_pool = g["official_pool"] == true;
                     "official_pool": official_pool,
                     "left": if !official_pool && dead_n > 0 && items.iter().filter(|it| it["expired"] != true).all(|it| it["left"].is_number()) {
                         Some(live_left)

@@ -9546,6 +9546,8 @@ def credit_buckets(d):
              "expires": exp_text(eff), "category": category}
         # 「已用」厂商没给时（used_known=False）不许拿 total−remaining 反推：
         # 那是两个不同口径相减，算出来的数只会让人算不平（2026-11-12 审查）。
+        if q.get("official_pool"):
+            b["official_pool"] = True
         if "used_known" in q:
             b["used_known"] = q.get("used_known")
         # 厂商给的"历次发放累加"：与"当前余额"分开存，界面能区分哪个是厂商口径
@@ -9628,6 +9630,8 @@ def credit_groups(buckets, now=None):
         name = b.get("category") or "其他"
         g = merged.setdefault(name, {"name": name, "unit": b.get("unit") or "credits",
                                      "left": 0.0, "total": 0.0, "used": 0.0, "items": []})
+        if b.get("official_pool"):
+            g["official_pool"] = True
         if b.get("scope") and not g.get("scope"):
             g["scope"] = b["scope"]
         t, r = _f(b.get("total")), _f(b.get("remaining"))
@@ -9637,8 +9641,6 @@ def credit_groups(buckets, now=None):
         if used_known is False:
             u = 0.0
             g["used_known"] = False
-        if q.get("official_pool"):
-            b["official_pool"] = True
         else:
             u = _f(b.get("used")) or max(0.0, t - r)
         # 厂商给的「历次发放累加」：与「当前余额」分开存，界面能区分口径
@@ -9721,8 +9723,6 @@ def credit_groups(buckets, now=None):
         g.update({
             "live_count": len(live),
             "expired_count": len(dead),
-        if b.get("official_pool"):
-            g["official_pool"] = True
             "usable_count": len(usable),
             "live_left": r4(g_left if g.get("official_pool") or not known_left else sum(known_left)),
             "expires": exp_dates[0] if exp_dates else EXPIRY_UNKNOWN,
@@ -10103,6 +10103,20 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
             rec["expired"] = it.get("expired") is True
             if it.get("voided") is not None:
                 rec["voided"] = it["voided"]
+            elif product == "astudio":
+                rec.pop("voided", None)
+            if product == "astudio":
+                # 只延续本版核实过的终态；旧算法的作废/已用绝不能跨版本回填。
+                settled = rec.get("astudio_settled")
+                if it.get("used") is not None and it.get("left") is not None:
+                    if it.get("expired") or (it["left"] == 0 and it["used"] == it.get("total")):
+                        rec["astudio_settled"] = {k: it.get(k) for k in ("used", "left", "voided")}
+                    else:
+                        rec.pop("astudio_settled", None)
+                elif settled and it.get("total") == settled["left"] + settled["used"]:
+                    for k, v in settled.items():
+                        if v is not None:
+                            it[k] = rec[k] = v
             source = it.get("granted_src") or ("estimate" if it.get("granted_est") else "vendor")
             stored_source = rec.get("granted_src") or ("estimate" if rec.get("granted_est") else "vendor")
             rank = {"first_seen": 0, "estimate": 1, "effective": 2, "vendor": 3}
@@ -10189,25 +10203,13 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
 
 def _ledger_item(rec, gname, unit=None):
     """台账里的一条记录 → 一笔「已过期」明细。"""
+    if rec.get("product") == "astudio" and not rec.get("astudio_settled"):
+        rec = {k: v for k, v in rec.items() if k not in ("used", "left", "voided")}
     it = {
         "label": rec.get("label") or gname,
         "total": rec.get("total"), "used": rec.get("used"),
         "left": rec.get("left"), "unit": rec.get("unit") or unit,
         "expires_on": str(rec.get("expires_on") or ""),
-            elif product == "astudio":
-                rec.pop("voided", None)
-            if product == "astudio":
-                # 只延续本版核实过的终态；旧算法的作废/已用绝不能跨版本回填。
-                settled = rec.get("astudio_settled")
-                if it.get("used") is not None and it.get("left") is not None:
-                    if it.get("expired") or (it["left"] == 0 and it["used"] == it.get("total")):
-                        rec["astudio_settled"] = {k: it.get(k) for k in ("used", "left", "voided")}
-                    else:
-                        rec.pop("astudio_settled", None)
-                elif settled and it.get("total") == settled["left"] + settled["used"]:
-                    for k, v in settled.items():
-                        if v is not None:
-                            it[k] = rec[k] = v
         # 这一笔哪天被扣光；自然到期 / 厂商没给就是空串（界面写 ——）
         "ended_on": str(rec.get("ended_on") or ""),
         "detail": "台账记录 · 厂商已不再返回这一笔",
@@ -10294,8 +10296,6 @@ def _ci_req(url, headers, body=None, timeout=15, tag="", tries=2):
                 full = e.read().decode("utf-8", "replace")
             except Exception:       # noqa: BLE001
                 full = ""
-    if rec.get("product") == "astudio" and not rec.get("astudio_settled"):
-        rec = {k: v for k, v in rec.items() if k not in ("used", "left", "voided")}
             txt = full[:150]
             CI_RAW.append({"tag": tag, "url": url, "err": f"HTTP {e.code} {txt}".strip()})
             # 这类网关会把业务结论放在 4xx 的正文里（WorkBuddy 用 HTTP 400 回
