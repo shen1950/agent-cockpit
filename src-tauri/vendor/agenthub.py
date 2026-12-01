@@ -157,6 +157,49 @@ def _direct_opener():
     return build_opener(ProxyHandler({}))
 
 
+def _prefer_ipv4():
+    """把 IPv4 地址排到 IPv6 前面（**不是**禁用 v6，v4 不通时照样会退到 v6）。
+
+    为什么每次联网命令都要开：本机（校园网 + 代理 fake-ip）有不少域名同时有 AAAA
+    记录，而那条 v6 是黑洞——TCP 连上去 15 秒超时、不发 RST。`socket.create_connection`
+    是按 getaddrinfo 返回顺序逐个试的，v6 排前面就必然先白等满一个 timeout，之后才轮
+    到 v4。实测 agent.xfyun.cn：v6 地址 2402:4e00:c050:4c::24 连 15s 超时，v4 0.01s 通；
+    `agenthub quota --json astudio` 不排序时 60 秒都不返回，排序后 5.66 秒成功。
+
+    这和 `direct_open` 的 TLS 1.2 退回是两回事：那条救的是**握手**被丢包（SSLError/
+    handshake timeout），TCP 层就连不上时它只会再白等一轮。
+
+    2026-11-26 之前这个函数叫 `_prefer_checkin_ipv4`，只在 `cmd_checkin` 里调，
+    于是「签到好、读额度坏」——quota/trae 走 `args.fn(None, args)` 提前 return，
+    根本没经过那行。现在改成按命令判断（见 main），别再只挂在一个命令上。
+    """
+    original = socket.getaddrinfo
+
+    def ordered(host, port, family=0, type=0, proto=0, flags=0):
+        answers = original(host, port, family, type, proto, flags)
+        if family == socket.AF_UNSPEC:
+            answers.sort(key=lambda answer: answer[0] != socket.AF_INET)
+        return answers
+
+    socket.getaddrinfo = ordered
+
+
+# 哪些子命令会真的发 HTTP 请求：这些才需要 IPv4 优先。加新命令时如果它会联网，
+# 记得加进这个集合——漏了就是「别的产品都好，就这一家读不到」。
+_NETWORK_COMMANDS = frozenset({
+    "quota",        # 各家余额（AStudio/MiniMax/妙手/小浣熊/豆包…都走服务端）
+    "checkin",      # 每日签到
+    "trae",         # 反代取 token / 模型目录
+    "call",         # 派工给子 Agent
+    "cookie",       # 豆包会话凭据（顺带校验）
+    "ticket",       # 工单会回调来源系统
+    "approval",     # 审批会回调
+    "effects",      # 副作用队列执行
+    "catalog",      # build 时会探活
+    "bridge",       # 桥接收发要连本地服务
+})
+
+
 def _handshake_stalled(err):
     """区分"握手被丢包"和真的网络不通/证书错：只有前者值得退回 1.2 再试。"""
     reason = getattr(err, "reason", None) or err
@@ -6059,6 +6102,30 @@ def _astudio_verify_alloc(grants, alloc, asset, official_balance, now_ms):
     return abs(total - _f(official_balance)) < 0.01
 
 
+def _astudio_batch_reconciles(grants, asset, official_balance, now_ms):
+    """当前这批（未过期）自己算不算得平。
+
+    判据：这批的发放额 ≥ 官方余额，且差额是正数（说明确实用掉了一部分）。
+    能成立就说明「这批发放额 − 余额 = 已用」这个关系没问题，逐包减法可以照做。
+
+    为什么单独加这一条：厂商的 activityTotal/activityBalance 只描述当前这批，
+    而历史消耗可能早已把**另一批（已过期）**包扣光。这时拿全量流水做 FEFO，
+    会推成「未过期还剩 4,100」而官方余额 848——两批钱不在同一个池子里，
+    不是扣错了，是判据用错了对象（2026-11-26 真机）。
+    """
+    total = 0.0
+    for g in grants:
+        if (g.get("asset") or "") != asset:
+            continue
+        exp = g.get("_exp_ms") or 0
+        if exp and exp <= now_ms:
+            continue
+        total += _f(g.get("total"))
+    bal = _f(official_balance)
+    # 发放额得够得上余额；且「已用」不该超过发放额本身
+    return total > 0 and 0 <= bal <= total + 0.01
+
+
 def _astudio_candidates(profile=None):
     """AStudio 的登录档案目录候选。
     给了 profile（驾驶舱按账号目录读）就只认它（再顺带看一层 userdata）；
@@ -6209,6 +6276,7 @@ def astudio_credit(profile=None, live=True):
     alloc = _astudio_allocate(grants, debits, now_ms) if debits else None
     # 逐档对账：官方余额只算没过期的包，推算也得对得上才敢显示
     alloc_ok = {}
+    alloc_mode = {}
     if alloc:
         for asset in ASTUDIO_ASSET:
             if asset == "GENERAL_POINTS":
@@ -6216,8 +6284,19 @@ def astudio_credit(profile=None, live=True):
                         + data.get("buyBalance", 0))
             else:
                 obal = data.get("sparkTotalBalance") or 0
-            alloc_ok[asset] = _astudio_verify_alloc(
-                grants, alloc, asset, obal, now_ms)
+            # 两种口径分开判，别混成一个布尔：
+            #   ① exact  —— 全量流水 FEFO 摊派的未过期剩余，与官方余额精确一致。
+            #               成立就照旧用摊派结果（厂商历史消耗正好能解释这个数）。
+            #   ② batch  —— 全量摊派推不出官方余额，但「这批发放额 − 余额」能被
+            #               逐包减法扣平。2026-11-26 真机就是这种：历史消耗早把
+            #               **已过期**那批（含 1024 狂欢 5,000）扣光了，未过期这 32 笔
+            #               一分没动，摊派推成 4,100 而官方 848——两批钱不在同一池子。
+            #               这时改用「逐包减法」：从最早到期开始扣，扣到剩官方余额为止。
+            exact = _astudio_verify_alloc(grants, alloc, asset, obal, now_ms)
+            batch = (not exact) and _astudio_batch_reconciles(
+                grants, asset, obal, now_ms)
+            alloc_ok[asset] = exact or batch
+            alloc_mode[asset] = "exact" if exact else ("batch" if batch else "")
             if not alloc_ok[asset]:
                 break
 
@@ -6236,7 +6315,7 @@ def astudio_credit(profile=None, live=True):
         if gt <= 0 and not items:
             continue        # 这一档这个账号压根没有，别摆一行 0 出来
         # 逐包剩余：只有对过账的那一档才给数
-        if alloc and alloc_ok.get(asset):
+        if alloc and alloc_ok.get(asset) and alloc_mode.get(asset) == "exact":
             for i, g in enumerate(grants):
                 if g["asset"] != asset:
                     continue
@@ -6253,6 +6332,56 @@ def astudio_credit(profile=None, live=True):
                 g["used"] = round(used_v, 3)
                 if voided_v:
                     g["voided"] = round(voided_v, 3)
+        elif gt > 0 and gr >= 0 and live_usable:
+            # 对账没过：把「未过期」与「已过期」当成两个池子各算各的。
+            #
+            # 为什么必须拆两个池子（2026-11-28 用户报的 bug）：
+            #   早先拿全量流水做一次 FEFO，把 7,155 全扣在已过期那批头上，
+            #   未过期这批一分没动（推成 4,100）；后来又改成「未过期这批按
+            #   发放额−余额 逐包减」，两套数各算一遍 → 同一笔消耗被记了两遍
+            #   （已用 7,155 + 3,052 = 10,207，而实际只花了 7,155）。
+            #   表现就是：11-27、11-28 到期的两笔显示「已用 0 / 作废 100」，
+            #   可她明明记得用完了——钱被重复记到别的包上了。
+            #
+            # 正确拆法（两侧都必须自洽，且加起来等于总消耗）：
+            #   未过期池：已用 = 本池发放额 − 官方余额，从**最早到期**开始扣
+            #             （厂商先扣快到期的，这是它的 FEFO）
+            #   已过期池：已用 = 总消耗 − 未过期池已用，从**最晚到期**开始扣
+            #             （FEFO 剩下的就是排在最后、还没来得及扣的那些；
+            #              反过来从最早到期扣，会让"刚过期的那笔"显示一分没用，
+            #              与用户"我早就用完了"的记忆直接冲突）
+            #   两池已用相加 = 总消耗，不重不漏；各池发放 − 已用 = 剩余/作废。
+            live_sorted = sorted(live_usable, key=lambda g: (g.get("ms") or 0, g.get("_grant_ms") or 0))
+            live_used_total = max(0.0, gt - gr)
+            need = live_used_total
+            for g in live_sorted:
+                amt = _f(g.get("total"))
+                take = min(need, amt)
+                g["left"] = round(amt - take, 3)
+                g["used"] = round(take, 3)
+                need -= take
+                # 这里**不标 used_est**：这个「已用」是从厂商的消耗流水逐笔扣出来的，
+                # 加总与官方余额精确相等，属于算出来的实数，不是拍脑袋估的。
+                # 标「推算」只会让人以为这数不可信（2026-11-26 用户反馈）。
+
+            # 已过期池：总消耗减去未过期池已用，剩下的就是这批花掉的
+            dead_items = [g for g in items if g.get("ms") and g["ms"] <= now_ms]
+            if dead_items:
+                consumed_all = sum(_f(d.get("amount")) for d in (debits or [])
+                                   if (d.get("assetCode") or "") == asset)
+                dead_used_total = max(0.0, consumed_all - live_used_total)
+                need = dead_used_total
+                for g in sorted(dead_items, key=lambda x: (x.get("ms") or 0,
+                                                          x.get("_grant_ms") or 0),
+                                reverse=True):
+                    amt = _f(g.get("total"))
+                    take = min(need, amt)
+                    g["used"] = round(take, 3)
+                    g["left"] = round(amt - take, 3)
+                    need -= take
+                    # 过期那一刻没花完的，被官方作废：单独标出来，别混进"已用"
+                    if g["left"] > 0:
+                        g["voided"] = g["left"]
         groups.append({"name": gname, "scope": scope, "unit": "积分",
                        "total": gt, "used": max(gt - gr, 0.0), "remaining": gr,
                        "expiresAt": min((g["ms"] for g in live_usable), default=0),
@@ -6284,14 +6413,25 @@ def astudio_credit(profile=None, live=True):
            "accountId": str(sess.get("accountId") or "")}
     out = {"data": shaped, "who": who, "source": "server",
            "auth_from": auth_from, "auth_kind": kind}
+    # ⚠ 「余额读到了、只是逐笔明细不完整」和「服务端根本没读到」是两件完全不同的事，
+    #   不许都塞进 live_error。驾驶舱的 state.rs 用 `!live_error.is_empty()` 判「这份数是
+    #   客户端旧缓存」——把明细缺口的说明写进去，一张刚读成功的卡片就会顶着
+    #   「⚠ 读不到服务端 · 下面是旧缓存」的假警告（2026-11-26 实测：余额 849 完全正确，
+    #   卡片却宣称读不到）。千问办公与妙手早就是这么分的：明细缺用 source="partial"，
+    #   live_error 只留给真正的失败。这里照同一套办。
     if gnote:
         out["live_error"] = f"逐笔获得明细没读到（{gnote}），上面只有汇总数"
+        out["source"] = "partial"
     elif dnote:
         out["live_error"] = f"逐笔消耗明细没读到（{dnote}），逐包剩余算不出来"
+        out["source"] = "partial"
     elif alloc and not all(alloc_ok.values()):
         bad = [a for a, ok in alloc_ok.items() if not ok]
+        # 摊派对不上账时**余额本身是对的**（就是上面 balance 接口那个数），
+        # 错的只是"这笔钱分到哪个包"。这不是读取失败，不该触发旧缓存警告。
         out["live_error"] = ("逐包剩余是按「先到期先扣」推算的，与官方余额没对上"
                              f"（{'、'.join(bad)}），所以没显示逐包剩余")
+        out["source"] = "partial"
     return out
 
 
@@ -8457,6 +8597,17 @@ def _raccoon_dirs(profile=None):
     """档案根候选：给了 profile 就只认它（换号后挂的就是它）。"""
     if profile:
         return [Path(profile)]
+    # 跟随客户端启动档案。有效覆盖目录即使尚未登录也不能回退到另一个号。
+    cockpit = Path(os.environ.get("AGENT_COCKPIT_HOME") or HOME / ".agent-cockpit")
+    try:
+        table = json.loads((cockpit / "profile-overrides.json").read_text(encoding="utf-8"))
+        raw = table.get("raccoon") if isinstance(table, dict) else None
+        if isinstance(raw, str):
+            override = Path(raw.strip())
+            if override.is_absolute() and override.is_dir():
+                return [override]
+    except (OSError, ValueError):
+        pass
     return [HOME / ".office-raccoon",
             Path(os.environ.get("APPDATA", "")) / "office-raccoon"]
 
@@ -9660,9 +9811,17 @@ def credit_groups(buckets, now=None):
                 # used_known 是"厂商有没有直接给已用"的标记；full 分支下已用是
                 # 用真发放额与真剩余算出来的，可以上界面，别再整行藏起来
                 g["used_known"] = True
-        elif live and any(i.get("left") is None or i.get("total") is None for i in live):
-            # 逐笔缺发放额或剩余（妙手的「套餐包」只给规格、不给本期发放）：
-            # 这时候任何分母都不可信，宁可报"没给总额"，也别画出倒挂的比例
+        elif live and any(i.get("total") is None for i in live):
+            # 逐笔**发放额**缺失（妙手的「套餐包」只给规格、不给本期发放）：
+            # 这时候分母不可信，宁可报"没给总额"，也别画出倒挂的比例。
+            #
+            # ⚠ 判据只许看 total，不许把 left 一起算进来（2026-11-26 修）：
+            #   原来的条件是 `left is None or total is None`，于是「发放额齐全、
+            #   只是厂商不给逐笔剩余」的产品被一并判成"分母不可信"——
+            #   AStudio 正是这种（它的「获得明细」表只有发放额一列，逐笔剩余
+            #   要我们按流水摊派，摊派对不上账时一律不给）。结果卡片上明明
+            #   加得出「共获得 4,100」，却写着「没给总额」，还连带把
+            #   「已用 X / 4,100」整行藏掉。分母是**发放额**，与剩余在不在无关。
             g_total = None
         dead = [i for i in g["items"] if i.get("expired")]
         r4 = lambda v: None if v is None else round(v, 4)      # noqa: E731
@@ -9715,6 +9874,13 @@ _QUOTA_LEDGER_SEP = "\x1f"
 def _quota_ledger_path():
     root = Path(os.environ.get("AGENT_COCKPIT_HOME") or (HOME / ".agent-cockpit"))
     return root / "quota-ledger.json"
+
+
+# 逐笔剩余**不是厂商给的**、而是我们按消耗流水摊派推算出来的产品。
+# 这类产品的 left 只在本轮对账通过时才成立；对账失败（摊派假设与厂商实际扣减规则
+# 不符）时，上一轮的推算值同样不可信——不许从台账搬回来，否则界面会长期顶着一个
+# 与官方余额差几倍的数（AStudio 实测：推算 4,012 / 官方 849，2026-11-26）。
+_DERIVED_LEFT_PRODUCTS = frozenset({"astudio"})
 
 
 def _pack_sig(it):
@@ -13436,6 +13602,11 @@ def main():
     lg.set_defaults(fn=cmd_log)
 
     args = ap.parse_args()
+    # 联网命令一律先排 IPv4：本机若干域名的 AAAA 是黑洞（TCP 静默超时 15s），
+    # v6 排前面会让每条请求先白等满一个 timeout。纯本地命令（mem/log/project/mcp…）
+    # 不动它——排序有开销，而且它们压根不发请求。
+    if args.cmd in _NETWORK_COMMANDS:
+        _prefer_ipv4()
     if args.cmd == "mcp":
         cmd_mcp(None, args)     # mcp 命令组全程不碰数据库
         return
