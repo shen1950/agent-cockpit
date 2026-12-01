@@ -96,16 +96,50 @@ fn num_text(v: f64) -> String {
     }
 }
 
+/// Bound read-only status queries even if the resolver stalls.
+fn query_output(mut command: std::process::Command) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| e.to_string())?;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let read = |stream: &mut dyn Read| {
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).map(|_| bytes)
+    };
+    let out = std::thread::spawn(move || read(&mut stdout));
+    let err = std::thread::spawn(move || read(&mut stderr));
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out.join().map_err(|_| "读取签到输出失败")?.map_err(|e| e.to_string())?;
+                let stderr = err.join().map_err(|_| "读取签到错误输出失败")?.map_err(|e| e.to_string())?;
+                return Ok(std::process::Output { status, stdout, stderr });
+            }
+            Ok(None) if started.elapsed() < Duration::from_secs(90) =>
+                std::thread::sleep(Duration::from_millis(100)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(result.err().map(|e| e.to_string()).unwrap_or_else(|| "查询超过 90 秒".into()));
+            }
+        }
+    }
+}
+
 fn run(extra: &[&str]) -> Result<Value, String> {
     let mut args: Vec<&str> = vec!["checkin"];
     args.extend_from_slice(extra);
     args.push("--json");
     let out = match crate::agenthub::command(&args)
-        .and_then(|mut c| c.output().map_err(|e| e.to_string())) {
+        .and_then(|mut c| if extra.contains(&"--claim") { c.output().map_err(|e| e.to_string()) } else { query_output(c) }) {
         Ok(o) => o,
         Err(e) => {
             let msg = format!(
-                "无法启动内置签到后端：{e}"
+                "签到后端调用失败：{e}"
             );
             return Err(msg);
         }
