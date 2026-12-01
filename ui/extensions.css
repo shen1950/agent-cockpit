@@ -75,18 +75,45 @@ tr.ext-row.k-connector td:first-child { box-shadow: inset 2px 0 0 var(--warn) }
 tr.ext-row.k-skill td:first-child { box-shadow: inset 2px 0 0 var(--ok) }
 tr.ext-row.k-mcp td:first-child { box-shadow: inset 2px 0 0 var(--danger) }
 
-/* 四类分区：插件 / 连接器 / MCP / 技能 */
-.exgrid { display: flex; flex-direction: column; gap: 12px; }
-
-.exg-head {
+/* 标签页：插件 | 连接器 | MCP | 技能 */
+.extabs {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin: 2px 0 6px;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 2px 0 10px;
 }
 
-.exg-title { font-size: 13px; font-weight: 600; }
-.exg-n { font-size: 11.5px; color: var(--muted); }
+.extabs .btn.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
 
-.exg > .tbl { margin-bottom: 0; }
+.exttabbody { display: flex; flex-direction: column; gap: 8px; }
+
+.ext-more {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 4px;
+}
+
+/* 列宽拖拽把手：贴在每一列表头的右边缘 */
+.tbl.ext th { position: relative; }
+
+.col-grip {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  user-select: none;
+}
+
+.col-grip:hover, .col-grip.on { background: var(--accent); }
+
+body.col-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
 

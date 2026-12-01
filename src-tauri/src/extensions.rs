@@ -1195,6 +1195,9 @@ pub async fn extensions_action(payload: Value) -> Result<Value, String> {
         "toggle" => toggle(&id, enable),
         "uninstall" => uninstall(&id),
         "restore" => restore(&id),
+        // 更新按钮先在界面上留出来，接口也留好了；等各家的「怎么查新版本、
+        // 从哪拉」谈清楚再实现，现在点下去会明确回一句还没做。
+        "update" => Err("更新功能还没实现：要先确定这个宿主从哪里查新版本".into()),
         _ => Err("未知操作".into()),
     })
     .await

@@ -1,21 +1,27 @@
 /* 外部扩展（插件 / 连接器 / MCP / 技能）。
    两个去处，刻意分开：
-   1. **每个 Agent 自己的**（账号库页选中该 Agent 后，卡片上方那块「已装扩展」）——
-      按 插件 / 连接器 / MCP / 技能 四类分开摆，因为它们的安装位置和开关都不一样。
+   1. **每个 Agent 自己的**（账号库页「接入本地网关」下面那块「已装扩展」）——
+      用 插件 | 连接器 | MCP | 技能 标签页分开，每页默认只露 3 行。
    2. **公共的**（侧边栏「公共技能」页）——跨工具共享的技能（~/.agents/skills），
       不属于任何一个 Agent；扫到了但不归任何已登记 Agent 的扩展也放这里。
    数据由后端 extensions.rs 统一扫，前端只按 hostKind / common 分流。 */
+
 const EXT = {
   items: [],
   loading: false,
   loaded: false,
-  // 公共页的筛选
-  q: '', kind: '', state: '',
+  // 公共页的筛选与标签
+  q: '', kind: '', state: '', commonTab: '', commonExpand: false,
+  // Agent 页的标签
+  agentTab: '', agentExpand: false, agentApp: '',
   busy: new Set(),
 };
 
 const EXT_KIND_LABEL = { plugin: '插件', connector: '连接器', skill: '技能', mcp: 'MCP' };
 const EXT_KIND_ORDER = ['plugin', 'connector', 'skill', 'mcp'];
+
+/* 标签页默认只露这么多行，其余折起来——一屏能看完，又不至于把页面撑长 */
+const EXT_ROW_LIMIT = 3;
 
 /* 与后端 extensions.rs 的 host_kind() 保持一致：
    同一族的多个登记条目（antigravity / antigravity-ide）指向同一个安装 */
@@ -76,6 +82,9 @@ function extActions(item) {
         '把目录移进隔离区，并从宿主配置里删掉登记（可还原）'));
     }
   }
+  // 更新：接口先留好（后端 extensions_action 的 update 分支），具体怎么检测与拉取
+  // 新版本等数据源谈清楚再实现，现在点下去会明确告诉你还没做。
+  acts.push(btn('更新', 'sm', () => extAct('update', item.id), '检查并安装新版本（功能开发中）'));
   if (item.path) {
     acts.push(btn('打开', 'sm', () => invoke('action', {
       payload: { action: 'reveal_dir', dir: item.path },
@@ -108,40 +117,116 @@ function extRow(item, compact) {
   return tr;
 }
 
-function extGroup(kind, items, compact) {
-  const head = el('div', { class: 'exg-head' },
-    el('span', { class: 'exg-title' }, EXT_KIND_LABEL[kind] || kind),
-    el('span', { class: 'exg-n' }, String(items.length)));
+function extGroupTable(items, compact) {
+  const head = el('tr', {},
+    el('th', { class: 'col-name' }, '名称'),
+    el('th', { class: 'col-s' }, '宿主'),
+    el('th', { class: 'col-m' }, '版本'),
+    el('th', { class: 'col-s' }, '状态'),
+    compact ? null : el('th', { class: 'col-num' }, '安装时间'),
+    compact ? null : el('th', { class: 'col-num' }, '大小'),
+    el('th', { class: 'col-path' }, '位置'),
+    el('th', { class: 'col-act' }, ''));
   const table = el('table', { class: 'tbl ext' },
-    el('thead', {}, el('tr', {},
-      el('th', { class: 'col-name' }, '名称'),
-      el('th', { class: 'col-s' }, '宿主'),
-      el('th', { class: 'col-m' }, '版本'),
-      el('th', { class: 'col-s' }, '状态'),
-      compact ? null : el('th', { class: 'col-num' }, '安装时间'),
-      compact ? null : el('th', { class: 'col-num' }, '大小'),
-      el('th', { class: 'col-path' }, '位置'),
-      el('th', { class: 'col-act' }, ''))),
+    el('thead', {}, head),
     el('tbody', {}, items.map((i) => extRow(i, compact))));
-  return el('section', { class: `exg k-${kind}` }, head, table);
+  extResizeInit(table, `extw-${compact ? 'compact' : 'full'}`);
+  return el('div', { class: 'tablewrap' }, table);
+}
+
+/* 列宽可拖，像资源管理器那样。拖某一列的右边缘时，把相邻的下一列一起反向补偿，
+   总宽不变、表格不会被撑出横向滚动条。宽度按「紧凑/完整」两套记在 localStorage。 */
+function extResizeInit(table, key) {
+  const ths = [...table.querySelectorAll('thead th')];
+  if (ths.length < 2) return;
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(key) || 'null'); } catch (_) { saved = null; }
+  if (Array.isArray(saved) && saved.length === ths.length) {
+    ths.forEach((th, i) => { if (Number(saved[i]) > 0) th.style.width = `${Math.round(saved[i])}px`; });
+  }
+  ths.forEach((th, i) => {
+    if (i >= ths.length - 1) return;      // 最后一列（操作）不拖
+    const grip = el('span', { class: 'col-grip', title: '拖动调整这一列的宽度' });
+    th.appendChild(grip);
+    grip.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      const next = ths[i + 1];
+      const w1 = th.getBoundingClientRect().width;
+      const w2 = next.getBoundingClientRect().width;
+      grip.classList.add('on');
+      document.body.classList.add('col-resizing');
+      const move = (ev) => {
+        const d = ev.clientX - startX;
+        th.style.width = `${Math.max(48, Math.round(w1 + d))}px`;
+        next.style.width = `${Math.max(48, Math.round(w2 - d))}px`;
+      };
+      const up = () => {
+        removeEventListener('pointermove', move);
+        removeEventListener('pointerup', up);
+        grip.classList.remove('on');
+        document.body.classList.remove('col-resizing');
+        try {
+          localStorage.setItem(key, JSON.stringify(ths.map((t) => Math.round(t.getBoundingClientRect().width))));
+        } catch (_) { /* 存不下就下次重拖，不影响用 */ }
+      };
+      addEventListener('pointermove', move);
+      addEventListener('pointerup', up);
+    });
+  });
+}
+
+/* 标签页内容：表格 + 「展开其余 N 项」 */
+function extTabBody(items, compact, ctx) {
+  const expanded = ctx === 'common' ? EXT.commonExpand : EXT.agentExpand;
+  const shown = expanded ? items : items.slice(0, EXT_ROW_LIMIT);
+  const wrap = el('div', { class: 'exttabbody' });
+  if (!shown.length) {
+    wrap.appendChild(el('div', { class: 'ext-empty' }, '这一类没有扩展。'));
+    return wrap;
+  }
+  wrap.appendChild(extGroupTable(shown, compact));
+  if (items.length > EXT_ROW_LIMIT) {
+    const rest = items.length - EXT_ROW_LIMIT;
+    const label = expanded ? '收起，只留前 3 项' : `展开其余 ${rest} 项`;
+    wrap.appendChild(el('div', { class: 'ext-more' },
+      btn(label, 'sm', () => {
+        if (ctx === 'common') { EXT.commonExpand = !EXT.commonExpand; renderExtensions(); }
+        else { EXT.agentExpand = !EXT.agentExpand; rerenderAgentExt(); }
+      })));
+  }
+  return wrap;
 }
 
 /* ---------------- 1. 每个 Agent 自己的扩展 ---------------- */
 
 let extPanelSig = '';
 
-/* 账号库页顶部那块。render() 每 4 秒叫一次，所以先算签名：
-   宿主、条目集合、各自的启用/隔离状态都没变就整块不动，
-   否则每次轮询都会把这一页顶部的滚动位置和正在点的按钮冲掉。 */
-function renderAgentExtensions(app) {
+function rerenderAgentExt() {
+  renderAgentExtensions(S.data?.apps.find((a) => a.id === S.cur), true);
+}
+
+/* 账号库页「接入本地网关」下面那块。render() 每 4 秒叫一次，所以先算签名：
+   宿主、标签、折叠状态、条目集合都没变就整块不动，否则每次轮询都会把滚动
+   位置和正在点的按钮冲掉。 */
+function renderAgentExtensions(app, force) {
   const host = $('agent-ext');
   if (!host) return;
   const kind = app ? extHostKind(app.id) : '';
   const mine = kind ? EXT.items.filter((i) => i.hostKind === kind) : [];
-  const sig = `${app?.id || ''}|${kind}|${mine.map((i) => `${i.id}:${i.enabled ? 1 : 0}${i.quarantined ? 'q' : ''}`).join(',')}`;
 
   if (!kind) { host.hidden = true; return; }
-  if (sig === extPanelSig) return;
+  if (app?.id !== EXT.agentApp) { EXT.agentApp = app?.id || ''; EXT.agentTab = ''; }
+
+  const counts = EXT_KIND_ORDER
+    .map((k) => [k, mine.filter((i) => i.kind === k).length])
+    .filter(([, n]) => n > 0);
+  if (!counts.some(([k]) => k === EXT.agentTab)) EXT.agentTab = (counts[0] || [])[0] || '';
+
+  const sig = `${EXT.agentApp}|${EXT.agentTab}|${EXT.agentExpand ? 1 : 0}|`
+    + mine.map((i) => `${i.id}:${i.enabled ? 1 : 0}${i.quarantined ? 'q' : ''}`).join(',');
+  if (!force && sig === extPanelSig) return;
   extPanelSig = sig;
 
   if (!mine.length) {
@@ -159,14 +244,19 @@ function renderAgentExtensions(app) {
   clear(host);
   host.appendChild(el('header', { class: 'panelhead' },
     el('h2', {}, '已装扩展'),
-    el('span', { class: 'sub' }, `${mine.length} 项 · 按类型分`)));
+    el('span', { class: 'sub' }, `${mine.length} 项 · ${EXT_KIND_LABEL[EXT.agentTab] || ''}`)));
 
-  const grid = el('div', { class: 'exgrid' });
-  for (const k of EXT_KIND_ORDER) {
-    const list = mine.filter((i) => i.kind === k);
-    if (list.length) grid.appendChild(extGroup(k, list, true));
-  }
-  host.appendChild(grid);
+  host.appendChild(el('div', { class: 'extabs', role: 'tablist', aria: { label: '扩展类型' } },
+    counts.map(([k, n]) => {
+      const b = btn(`${EXT_KIND_LABEL[k]} ${n}`, EXT.agentTab === k ? 'sm on' : 'sm', () => {
+        EXT.agentTab = k; EXT.agentExpand = false; rerenderAgentExt();
+      });
+      b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', String(EXT.agentTab === k));
+      return b;
+    })));
+
+  host.appendChild(extTabBody(mine.filter((i) => i.kind === EXT.agentTab), true, 'agent'));
 }
 
 /* ---------------- 2. 公共技能与未归属扩展 ---------------- */
@@ -231,10 +321,22 @@ function renderExtensions() {
       EXT.items.some((i) => i.common) ? '当前筛选下没有匹配的公共项。' : '没有公共技能，也没有未归属的扩展。'));
     return;
   }
-  for (const k of EXT_KIND_ORDER) {
-    const list = items.filter((i) => i.kind === k);
-    if (list.length) body.appendChild(extGroup(k, list, false));
-  }
+
+  const counts = EXT_KIND_ORDER
+    .map((k) => [k, items.filter((i) => i.kind === k).length])
+    .filter(([, n]) => n > 0);
+  if (!counts.some(([k]) => k === EXT.commonTab)) EXT.commonTab = (counts[0] || [])[0] || '';
+
+  body.appendChild(el('div', { class: 'extabs', role: 'tablist', aria: { label: '扩展类型' } },
+    counts.map(([k, n]) => {
+      const b = btn(`${EXT_KIND_LABEL[k]} ${n}`, EXT.commonTab === k ? 'sm on' : 'sm', () => {
+        EXT.commonTab = k; EXT.commonExpand = false; renderExtensions();
+      });
+      b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', String(EXT.commonTab === k));
+      return b;
+    })));
+  body.appendChild(extTabBody(items.filter((i) => i.kind === EXT.commonTab), false, 'common'));
 }
 
 /* ---------------- 操作 ---------------- */

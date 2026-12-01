@@ -155,12 +155,14 @@
       </div>
       <div class="pagebody">
       <section class="panel" id="claude-runtime" aria-label="Claude 运行环境" hidden></section>
-      <!-- 这个 Agent 自己装了什么（插件/连接器/MCP/技能）。公共的（跨工具共享技能）
-           不在这一页，在侧边栏「公共技能」里。没装就整块不显示。 -->
-      <section class="panel" id="agent-ext" aria-label="已装扩展" hidden></section>
       <div class="cards" id="cards"></div>
 
       <section class="panel gateway-client" id="gateway-client" aria-label="接入本地网关"></section>
+
+      <!-- 这个 Agent 自己装了什么（插件/连接器/MCP/技能），放在「接入本地网关」下面，
+           不占顶部位置。用标签页分开，每页默认只露 3 行。公共的（跨工具共享技能）
+           不在这里，在侧边栏「公共技能」页。 -->
+      <section class="panel" id="agent-ext" aria-label="已装扩展" hidden></section>
       </div><!-- /pagebody -->
     </div>
 
