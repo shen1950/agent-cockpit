@@ -15,6 +15,7 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src-tauri" / "vendor" / "agenthub.py"
 NAMES = {"_trae_shape", "doubao_quota_overview", "_doubao_num", "_f", "_exp_is_past", "_pack_sig", "_pack_ident", "_quota_ledger_migrate",
+         "_pack_period_rolled", "_pack_archive_period",
          "quota_ledger_merge", "_ledger_item", "credit_groups"}
 ns = {"dt": dt, "_QUOTA_LEDGER_SEP": "\x1f", "EXPIRY_UNKNOWN": "未给出",
       "QUOTA_LEDGER_VERSION": 2,
@@ -201,6 +202,50 @@ for payload, valid in [({}, False), ({"incentive_quota_entitlements":[]}, True)]
     ns["_doubao_req"] = lambda *args, **kw: (payload, None)
     data, error = ns["doubao_quota_overview"]("test")
     check("doubao_empty_contract_" + str(valid), (data is not None) == valid and bool(error) != valid)
+# ⑦ 月度套餐换周期（同一 resource_id，到期日后移、额度回满）：上一周期必须留档
+#    WorkBuddy「套餐基础积分」每月重置、资源 ID 从头到尾不变。12-01 那一轮读数
+#    以前会把 11 月那条**原地改写**——「上个月用完的 500」既不在有效期也不在已过期，
+#    等于凭空消失（2026-12-01 用户截图实测）。
+def wb_group(exp, total, left, used):
+    return [dict(name="套餐基础积分", total=total, left=left, used=used,
+                 items=[dict(label="体验版", total=total, used=used, left=left,
+                             expires_on=exp, unit="credits", resource_id="RID1")])]
+
+
+led7 = {"packs": {}}
+merge("workbuddy", "u1", wb_group("2026-11-30 23:59", 500, 500, 0), dt.datetime(2026, 11, 18, 10, 0), led7)
+merge("workbuddy", "u1", wb_group("2026-11-30 23:59", 500, 0, 500), dt.datetime(2026, 11, 30, 23, 50), led7)
+out7 = merge("workbuddy", "u1", wb_group("2026-12-31 23:59", 500, 500, 0), dt.datetime(2026, 12, 1, 14, 0), led7)
+arcs = [k for k, v in led7["packs"].items() if v.get("period_rolled")]
+check("period_roll_archives_prev", len(arcs) == 1, str(len(arcs)))
+check("period_roll_keeps_current", len(led7["packs"]) == 2, str(len(led7["packs"])))
+check("period_roll_current_is_new_exp",
+      [v for k, v in led7["packs"].items() if not v.get("period_rolled")][0]["expires_on"] == "2026-12-31 23:59")
+dead7 = [i for g in out7 for i in g["items"] if i.get("expired")]
+check("period_roll_shows_expired", len(dead7) == 1 and dead7[0]["used"] == 500, str(dead7))
+check("period_roll_expired_from_ledger", dead7 and dead7[0].get("from_ledger") is True)
+
+# 再跑一轮：不许重复封存，也不许把历史快照当成这一轮的活笔收养走
+out7b = merge("workbuddy", "u1", wb_group("2026-12-31 23:59", 500, 300, 200), dt.datetime(2026, 12, 20, 9, 0), led7)
+check("period_roll_archives_once", len([k for k, v in led7["packs"].items() if v.get("period_rolled")]) == 1)
+check("period_roll_live_count_stays_one", out7b[0]["live_count"] == 1, str(out7b[0]["live_count"]))
+
+# 同周期内正常消费：不许封存
+led8 = {"packs": {}}
+merge("workbuddy", "u2", wb_group("2026-12-31 23:59", 500, 400, 100), dt.datetime(2026, 12, 10, 9, 0), led8)
+merge("workbuddy", "u2", wb_group("2026-12-31 23:59", 500, 250, 250), dt.datetime(2026, 12, 20, 9, 0), led8)
+check("period_roll_not_within_period", not [k for k, v in led8["packs"].items() if v.get("period_rolled")])
+
+# 厂商改期（旧到期日还没过）/ 换了总额：都不许封存
+led9 = {"packs": {}}
+merge("workbuddy", "u3", wb_group("2026-12-31 23:59", 500, 400, 100), dt.datetime(2026, 12, 10, 9, 0), led9)
+merge("workbuddy", "u3", wb_group("2027-01-15 23:59", 500, 500, 0), dt.datetime(2026, 12, 20, 9, 0), led9)
+check("period_roll_not_on_reschedule", not [k for k, v in led9["packs"].items() if v.get("period_rolled")])
+led10 = {"packs": {}}
+merge("workbuddy", "u4", wb_group("2026-11-30 23:59", 500, 0, 500), dt.datetime(2026, 11, 30, 9, 0), led10)
+merge("workbuddy", "u4", wb_group("2026-12-31 23:59", 1000, 1000, 0), dt.datetime(2026, 12, 1, 9, 0), led10)
+check("period_roll_not_on_new_total", not [k for k, v in led10["packs"].items() if v.get("period_rolled")])
+
 print()
 if FAILS:
     print(f"{len(FAILS)} FAILED: {FAILS}")

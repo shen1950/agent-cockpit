@@ -9740,6 +9740,61 @@ def _pack_ident(it):
     return "s" + _QUOTA_LEDGER_SEP + exp + _QUOTA_LEDGER_SEP + ("" if total is None else "%.6f" % total)
 
 
+def _pack_period_rolled(rec, it, now):
+    """同一份资源是不是换了额度周期（月度套餐重置）。
+
+    WorkBuddy 的「套餐基础积分」是**同一个 ResourceId 按月循环**的：每月 1 日
+    到期日往后滚、剩余回满，ID 从头到尾不变。台账按 ID 认人，于是 12-01 这一轮
+    读数会把 11 月那条**原地改写**——「11 月已用 500」的整段历史既不在有效期、
+    也不在已过期里，等于凭空消失（2026-12-01 用户截图实测）。
+
+    认定要四条全中，宁漏不错：
+      · 新旧到期日都有，且新在旧之后；
+      · 旧到期日**已经过去**（厂商改期、续费延期都不会让旧日期落在过去）；
+      · 总额没变（同一份套餐，不是换了个额度）；
+      · 出现回满迹象（剩余变大，或已用变小）。
+    """
+    old_exp = str(rec.get("expires_on") or "")[:16]
+    new_exp = str(it.get("expires_on") or "")[:16]
+    if not old_exp or not new_exp or new_exp <= old_exp:
+        return False
+    if not _exp_is_past(old_exp, now):
+        return False
+    ot, nt = rec.get("total"), it.get("total")
+    if ot is not None and nt is not None and abs(_f(ot) - _f(nt)) > 1e-6:
+        return False
+    old_left = _f(rec.get("left"))
+    new_left = _f(it["left"]) if it.get("left") is not None else old_left
+    old_used = _f(rec.get("used"))
+    new_used = _f(it["used"]) if it.get("used") is not None else old_used
+    return new_left > old_left + 1e-6 or new_used < old_used - 1e-6
+
+
+def _pack_archive_period(packs, key, rec, stamp):
+    """把上一周期的最后一次读数另存成一条「已过期」记录（当前周期那条不动）。
+
+    键是 base 键 + ␟p + 旧到期日，所以一个周期只封存一次；`period_rolled`
+    让 `_adopt` 跳过它——它只是历史快照，不该被当成本轮的活笔收养走。
+    """
+    old_exp = str(rec.get("expires_on") or "")
+    if not old_exp:
+        return None
+    ak = key + _QUOTA_LEDGER_SEP + "p" + old_exp[:16].replace(" ", "T")
+    if ak in packs:
+        return ak
+    arc = dict(rec)
+    arc["expires_on"] = old_exp
+    arc["expired"] = True
+    arc["period_rolled"] = True
+    arc["archived_at"] = stamp
+    # 上一周期最后一次读数就是它最终的用量：剩余为 0 才算「用光」，
+    # 剩着没用完的那部分按厂商口径作废，不冒充已用（和 voided 一个道理）。
+    if _f(arc.get("left")) <= 0 and not arc.get("ended_on"):
+        arc["ended_on"] = old_exp
+    packs[ak] = arc
+    return ak
+
+
 def _quota_ledger_migrate(packs):
     """旧键（产品␟账号␟组名␟到期␟总额␟已用）→ 新键（产品␟账号␟身份）。
 
@@ -9880,15 +9935,19 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
             return not old_id or (old_id == rid if rid else old_id not in incoming_ids)
         if key in packs and key not in matched:
             return key
+        # period_rolled 是上一周期的历史快照（见 _pack_archive_period），
+        # 不参与收养：它是"同一份资源的上个月"，不是本轮返回的这一笔
         cands = [k for k in by_sig.get(_pack_sig(it), [])
-                 if k in packs and k not in matched and k != key and compatible(k)]
+                 if k in packs and k not in matched and k != key and compatible(k)
+                 and not packs[k].get("period_rolled")]
         if not cands:
             # 二级收养：到期日口径变过（活笔周期末 → 历史真实过期日、有→无）时
             # 签名对不上，按 到账时刻+总额 再认一次（发放时刻是不可变字段）
             g = str(it.get("granted_on") or "")[:16]
             if g:
                 cands = [k for k in by_grant.get((g, _pack_sig(it)[1]), [])
-                         if k in packs and k not in matched and k != key and compatible(k)]
+                         if k in packs and k not in matched and k != key and compatible(k)
+                         and not packs[k].get("period_rolled")]
         if not cands:
             return None
         # 没有资源 ID 的旧记录优先（带 ID 的留给它自己那条 ID 读数），
@@ -9929,17 +9988,35 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
                     while key in packs:
                         key = base + _QUOTA_LEDGER_SEP + str(ordinal)
                         ordinal += 1
+            # 同一份资源换了额度周期（月度套餐重置）：先把上一周期那份读数封存成
+            # 一条历史，再让这一轮的读数覆盖当前这条。不封存就是原地改写，
+            # 上个月用掉多少永远查不到（2026-12-01 用户报「上个月用完的 500 没记录」）。
+            if rec and _pack_period_rolled(rec, it, now):
+                _pack_archive_period(packs, key, rec, stamp)
             # 「已用」取**最近一次读数**，不是历史最大值（max(旧,新) 会把
             # 任何一轮的小读数永久冻住，2026-11-17 用户报的"64 变 25"）。
+            # ⚠ used 与 left 是同一对推算值（AStudio 的 _astudio_allocate 同时产出
+            #   "这包还剩多少 / 这包用掉多少"），所以对推算型产品必须**一起**处理：
+            #   只修 left 不修 used，界面就会出现「剩 849 / 用掉 0」——
+            #   明明花了 3,251，逐笔却全写 0（2026-11-26 用户截图实测）。
             u = it.get("used")
             if u is not None:
                 rec["used"] = u
-            elif rec.get("used") is not None:
+            elif rec.get("used") is not None and product not in _DERIVED_LEFT_PRODUCTS:
                 it["used"] = rec["used"]
+            elif rec.get("used") is not None:
+                rec.pop("used", None)
             if it.get("left") is not None:
                 rec["left"] = it["left"]
-            elif rec.get("left") is not None:
+            elif rec.get("left") is not None and product not in _DERIVED_LEFT_PRODUCTS:
+                # 逐笔剩余是厂商真给的（WorkBuddy / 小浣熊…）：这轮没给就沿用上次。
+                # AStudio 例外，见 _DERIVED_LEFT_PRODUCTS——它的 left 是我们按 FEFO
+                # 推算的，这轮摊派对不上账就不该把上轮那个数搬回来。
                 it["left"] = rec["left"]
+            elif rec.get("left") is not None:
+                # 推算值且本轮算不出来：旧值同样不可信，连台账里那条一起清掉，
+                # 否则下一轮又会从台账捞回来（4,012 就是这么反复复活的）。
+                rec.pop("left", None)
             if it.get("total") is None and rec.get("total") is not None:
                 it["total"] = rec["total"]
             rid = str(it.get("resource_id") or "").strip()
