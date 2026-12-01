@@ -2,25 +2,27 @@
    两个去处，刻意分开：
    1. **每个 Agent 自己的**（账号库页「接入本地网关」下面那块「已装扩展」）——
       用 插件 | 连接器 | MCP | 技能 标签页分开，每页默认只露 3 行。
-   2. **公共的**（侧边栏「公共技能」页）——跨工具共享的技能（~/.agents/skills），
-      不属于任何一个 Agent；扫到了但不归任何已登记 Agent 的扩展也放这里。
+   2. **公共的**（侧边栏「扩展管理」页）——不属于任何一个 Agent 的公共扩展。
+      目前本机的公共源是跨工具共享技能（~/.agents/skills，驾驶舱与 agenthub/AgentFind
+      共用）。公共扩展由各自的共享目录统一维护，这一页只读，不给启停/卸载。
    数据由后端 extensions.rs 统一扫，前端只按 hostKind / common 分流。 */
 
 const EXT = {
   items: [],
   loading: false,
   loaded: false,
-  // 公共页的筛选与标签
-  q: '', kind: '', state: '', commonTab: '', commonExpand: false,
-  // Agent 页的标签
+  // 公共页：搜索词 + 当前标签
+  q: '', commonTab: '',
+  // Agent 页：标签 + 折叠 + 当前 Agent
   agentTab: '', agentExpand: false, agentApp: '',
   busy: new Set(),
 };
 
 const EXT_KIND_LABEL = { plugin: '插件', connector: '连接器', skill: '技能', mcp: 'MCP' };
-const EXT_KIND_ORDER = ['plugin', 'connector', 'skill', 'mcp'];
+/* 标签页顺序：插件 → 连接器 → MCP → 技能（与后端四类一致） */
+const EXT_KIND_ORDER = ['plugin', 'connector', 'mcp', 'skill'];
 
-/* 标签页默认只露这么多行，其余折起来——一屏能看完，又不至于把页面撑长 */
+/* Agent 页标签页默认只露这么多行，其余折起来——一屏能看完，又不至于把页面撑长 */
 const EXT_ROW_LIMIT = 3;
 
 /* 与后端 extensions.rs 的 host_kind() 保持一致：
@@ -199,17 +201,15 @@ function extResizeInit(table, key) {
   });
 }
 
-/* 清掉记住的列宽，下一帧重画就回到默认。ctx 决定重画哪一页。 */
-function extResetWidths(compact, ctx) {
-  try { localStorage.removeItem(`extw-${compact ? 'compact' : 'full'}`); } catch (_) {}
-  if (ctx === 'common') renderExtensions();
-  else rerenderAgentExt();
+/* 清掉 Agent 页记住的列宽，下一帧重画就回到默认。 */
+function extResetWidths() {
+  try { localStorage.removeItem('extw-compact'); } catch (_) {}
+  rerenderAgentExt();
 }
 
-/* 标签页内容：表格 + 底部工具条（重置列宽 + 展开/收起） */
-function extTabBody(items, compact, ctx) {
-  const expanded = ctx === 'common' ? EXT.commonExpand : EXT.agentExpand;
-  const shown = expanded ? items : items.slice(0, EXT_ROW_LIMIT);
+/* Agent 页标签内容：表格 + 底部工具条（重置列宽 + 展开/收起） */
+function extTabBody(items, compact) {
+  const shown = EXT.agentExpand ? items : items.slice(0, EXT_ROW_LIMIT);
   const wrap = el('div', { class: 'exttabbody' });
   if (!shown.length) {
     wrap.appendChild(el('div', { class: 'ext-empty' }, '这一类没有扩展。'));
@@ -218,14 +218,14 @@ function extTabBody(items, compact, ctx) {
   wrap.appendChild(extGroupTable(shown, compact));
 
   const foot = el('div', { class: 'ext-foot' },
-    btn('重置列宽', 'sm', () => extResetWidths(compact, ctx),
+    btn('重置列宽', 'sm', () => extResetWidths(),
       '把这一页的列宽恢复成默认'));
   if (items.length > EXT_ROW_LIMIT) {
     const rest = items.length - EXT_ROW_LIMIT;
     foot.appendChild(el('span', { class: 'sp' }));
-    foot.appendChild(btn(expanded ? '收起，只留前 3 项' : `展开其余 ${rest} 项`, 'sm', () => {
-      if (ctx === 'common') { EXT.commonExpand = !EXT.commonExpand; renderExtensions(); }
-      else { EXT.agentExpand = !EXT.agentExpand; rerenderAgentExt(); }
+    foot.appendChild(btn(EXT.agentExpand ? '收起，只留前 3 项' : `展开其余 ${rest} 项`, 'sm', () => {
+      EXT.agentExpand = !EXT.agentExpand;
+      rerenderAgentExt();
     }));
   }
   wrap.appendChild(foot);
@@ -289,46 +289,65 @@ function renderAgentExtensions(app, force) {
       return b;
     })));
 
-  host.appendChild(extTabBody(mine.filter((i) => i.kind === EXT.agentTab), true, 'agent'));
+  host.appendChild(extTabBody(mine.filter((i) => i.kind === EXT.agentTab), true));
 }
 
-/* ---------------- 2. 公共技能与未归属扩展 ---------------- */
+/* ---------------- 2. 扩展管理（公共扩展） ---------------- */
 
 function ensureExtBar() {
   const bar = $('ext-bar');
   if (!bar || bar.dataset.built) return;
   bar.dataset.built = '1';
 
-  const q = el('input', { id: 'ext-q', class: 'ext-q', placeholder: '搜索名称 / 来源 / 路径',
+  const q = el('input', { id: 'ext-q', class: 'ext-q', placeholder: '搜索名称 / 描述 / 路径',
     autocomplete: 'off', spellcheck: 'false' });
   q.value = EXT.q;
   q.addEventListener('input', () => { EXT.q = q.value; renderExtensions(); });
 
-  const kindSel = el('select', { id: 'ext-kind', class: 'ext-sel' },
-    el('option', { value: '' }, '全部类型'),
-    EXT_KIND_ORDER.map((k) => el('option', { value: k }, EXT_KIND_LABEL[k])));
-  kindSel.value = EXT.kind;
-  kindSel.addEventListener('change', () => { EXT.kind = kindSel.value; renderExtensions(); });
-
-  const stateSel = el('select', { id: 'ext-state', class: 'ext-sel' },
-    el('option', { value: '' }, '全部状态'),
-    el('option', { value: 'on' }, '启用'),
-    el('option', { value: 'off' }, '停用 / 已卸载'));
-  stateSel.value = EXT.state;
-  stateSel.addEventListener('change', () => { EXT.state = stateSel.value; renderExtensions(); });
-
-  bar.appendChild(el('div', { class: 'extbar' }, q, kindSel, stateSel));
+  bar.appendChild(el('div', { class: 'extbar' }, q));
 }
 
 function extCommonItems() {
   const q = EXT.q.trim().toLowerCase();
   return EXT.items.filter((i) => {
     if (!i.common) return false;
-    if (EXT.kind && i.kind !== EXT.kind) return false;
-    if (EXT.state && extStateOf(i) !== EXT.state) return false;
-    if (q && !`${i.name} ${i.source} ${i.path} ${i.version}`.toLowerCase().includes(q)) return false;
+    if (q) {
+      const hay = `${i.name} ${i.detail || ''} ${i.source || ''} ${i.path || ''} ${i.version || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
     return true;
   });
+}
+
+function extCommonRow(item) {
+  const nameKids = [el('div', { class: 'ext-name', title: item.name }, item.name)];
+  if (item.detail) nameKids.push(el('div', { class: 'ext-detail', title: item.detail }, item.detail));
+  return el('tr', { class: `ext-row k-${item.kind}` },
+    el('td', { class: 'col-name' }, ...nameKids),
+    el('td', { class: 'mono col-m' }, item.version || '—'),
+    el('td', { class: 'col-num' }, fmtMb(item.sizeBytes)),
+    el('td', { class: 'col-num' }, fmtExtTime(item.installTime)),
+    el('td', { class: 'col-path', title: item.path || '' }, item.path || '—'),
+    el('td', { class: 'col-act' },
+      el('div', { class: 'rowacts' },
+        btn('打开', 'sm', () => invoke('action', {
+          payload: { action: 'reveal_dir', dir: item.path },
+        }).catch(() => null), '在资源管理器里打开所在文件夹'))));
+}
+
+/* 公共页的表格：表头和数据行同一处生成，整张表放在普通 div 里。
+   （以前把它塞进 index.html 的 <tbody>，非法嵌套导致列宽整张塌掉。） */
+function extCommonTable(items) {
+  return el('div', { class: 'tablewrap' },
+    el('table', { class: 'tbl ext ext-common' },
+      el('thead', {}, el('tr', {},
+        el('th', { class: 'col-name' }, '名称'),
+        el('th', { class: 'col-m' }, '版本'),
+        el('th', { class: 'col-num' }, '大小'),
+        el('th', { class: 'col-num' }, '安装时间'),
+        el('th', { class: 'col-path' }, '位置'),
+        el('th', { class: 'col-act' }, ''))),
+      el('tbody', {}, items.map((i) => extCommonRow(i)))));
 }
 
 function tickExtView() {
@@ -338,41 +357,56 @@ function tickExtView() {
   if (!EXT.loaded) void ensureExtItems();
 }
 
-function renderExtensions() {
+/* render() 每 4 秒调一次；数据与筛选都没变就整块不动，
+   避免把正在悬停的行和刚滚动到的位置冲掉。 */
+let extCommonSig = '';
+
+function renderExtensions(force = false) {
   const body = $('ext-body');
   if (!body) return;
+  const all = EXT.loaded ? extCommonItems() : [];
+  const sig = `${EXT.loaded ? 1 : 0}|${EXT.q}|${EXT.commonTab}|`
+    + all.map((i) => `${i.id}:${i.installTime}:${i.sizeBytes}`).join(',');
+  if (!force && sig === extCommonSig) return;
+  extCommonSig = sig;
+
   clear(body);
-  const items = extCommonItems();
-  const on = items.filter((i) => extStateOf(i) === 'on').length;
-  $('ext-count').textContent = `${items.length} 项 · 启用 ${on}`;
-  if (!EXT.loaded && EXT.loading) {
-    body.appendChild(el('div', { class: 'ext-empty' }, '正在扫描…'));
-    return;
-  }
-  if (!items.length) {
+  if (!EXT.loaded) {
+    $('ext-count').textContent = '正在扫描…';
     body.appendChild(el('div', { class: 'ext-empty' },
-      EXT.items.some((i) => i.common) ? '当前筛选下没有匹配的公共项。' : '没有公共技能，也没有未归属的扩展。'));
+      EXT.loading ? '正在扫描…' : '还没有扫描结果，点右上角「重新扫描」。'));
     return;
   }
 
-  const counts = EXT_KIND_ORDER
-    .map((k) => [k, items.filter((i) => i.kind === k).length])
-    .filter(([, n]) => n > 0);
-  if (!counts.some(([k]) => k === EXT.commonTab)) EXT.commonTab = (counts[0] || [])[0] || '';
+  $('ext-count').textContent = EXT.q.trim() ? `筛出 ${all.length} 项` : `${all.length} 项`;
+  if (!EXT.commonTab) {
+    const total = EXT.items.filter((i) => i.common);
+    EXT.commonTab = EXT_KIND_ORDER.find((k) => total.some((i) => i.kind === k)) || 'skill';
+  }
 
+  const counts = EXT_KIND_ORDER.map((k) => [k, all.filter((i) => i.kind === k).length]);
   body.appendChild(el('div', { class: 'extabs', role: 'tablist', aria: { label: '扩展类型' } },
     counts.map(([k, n]) => {
       const b = btn(`${EXT_KIND_LABEL[k]} ${n}`, EXT.commonTab === k ? 'sm on' : 'sm', () => {
-        EXT.commonTab = k; EXT.commonExpand = false; renderExtensions();
+        EXT.commonTab = k; renderExtensions(true);
       });
       b.setAttribute('role', 'tab');
       b.setAttribute('aria-selected', String(EXT.commonTab === k));
       return b;
     })));
-  body.appendChild(extTabBody(items.filter((i) => i.kind === EXT.commonTab), false, 'common'));
+
+  const shown = all.filter((i) => i.kind === EXT.commonTab);
+  if (!shown.length) {
+    body.appendChild(el('div', { class: 'ext-empty' },
+      EXT.q.trim()
+        ? '当前搜索下这一类没有匹配项。'
+        : '这一类还没有公共扩展。各 Agent 自己装的扩展，在左边选中该 Agent 后的账号库页顶部看。'));
+    return;
+  }
+  body.appendChild(extCommonTable(shown));
 }
 
-/* ---------------- 操作 ---------------- */
+/* ---------------- 操作（Agent 页） ---------------- */
 
 async function extAct(action, id, enable = true) {
   if (EXT.busy.has(id)) return;

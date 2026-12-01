@@ -13,11 +13,6 @@
   min-width: 160px;
 }
 
-.extbar .ext-sel {
-  width: auto;
-  min-width: 110px;
-}
-
 /* 默认列宽。名称和位置两列吃剩余空间（width:auto），其余固定——
    拖拽只影响被拖的那列，表格始终是 100% 宽，不会整列塌陷。 */
 .tbl.ext .col-name { width: auto; min-width: 150px }
@@ -27,6 +22,13 @@
 .tbl.ext .col-num { width: 100px; text-align: right; color: var(--muted) }
 .tbl.ext .col-path { width: auto; min-width: 150px }
 .tbl.ext .col-act { width: 240px }
+
+/* 公共页（#view-ext）的表格：只有「打开」一个操作，操作列收窄；
+   位置列固定比例，名称吃剩余，描述再长也不撑破表格。 */
+.tbl.ext-common .col-m { width: 100px }
+.tbl.ext-common .col-num { width: 96px }
+.tbl.ext-common .col-path { width: 30% }
+.tbl.ext-common .col-act { width: 88px }
 
 /* 面板里的表格不要 tablewrap 的负边距（那会顶到面板边线外面） */
 .panel .tablewrap { margin: 0 }

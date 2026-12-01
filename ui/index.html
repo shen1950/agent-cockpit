@@ -161,7 +161,7 @@
 
       <!-- 这个 Agent 自己装了什么（插件/连接器/MCP/技能），放在「接入本地网关」下面，
            不占顶部位置。用标签页分开，每页默认只露 3 行。公共的（跨工具共享技能）
-           不在这里，在侧边栏「公共技能」页。 -->
+           不在这里，在侧边栏「扩展管理」页。 -->
       <section class="panel" id="agent-ext" aria-label="已装扩展" hidden></section>
       </div><!-- /pagebody -->
     </div>
@@ -389,38 +389,23 @@
       </div>
     </div>
 
-    <!-- ================= 公共技能与未归属扩展 =================
+    <!-- ================= 扩展管理（公共扩展） =================
          每个 Agent 自己装的扩展在各自的账号库页顶部；这一页只放**不属于任何单个
-         Agent** 的东西：跨工具共享技能（~/.agents/skills），以及扫到了但不归任何
-         已登记 Agent 的扩展。 -->
+         Agent** 的公共扩展，按 插件 / 连接器 / MCP / 技能 四类分开。目前本机的
+         公共源是跨工具共享技能（~/.agents/skills）。
+         #ext-body 必须是普通 div：表头和数据行全部由 extensions.js 生成，
+         往 <tbody> 里塞第二张表格会把整张表的列宽摊坏。 -->
     <div id="view-ext" class="view" hidden>
       <div class="toolbar">
         <button class="btn sm back-agents" title="返回账号列表">← 返回</button>
-        <h1>公共技能<span class="ihelp" data-tip="这里只放不属于任何单个 Agent 的扩展：跨工具共享技能（~/.agents/skills），以及未归属的扩展。每个 Agent 自己装的插件/连接器/MCP/技能，在左边选中该 Agent 后的账号库页顶部看。">?</span></h1>
+        <h1>扩展管理<span class="ihelp" data-tip="公共扩展的集中视图：插件 / 连接器 / MCP / 技能。这里只放不属于任何单个 Agent 的共享扩展（跨工具共享技能在 ~/.agents/skills）；每个 Agent 自己装的扩展，在左边选中该 Agent 后的账号库页顶部看。">?</span></h1>
         <span class="count" id="ext-count"></span>
         <span class="sp"></span>
         <button class="btn" id="btn-ext-rescan" title="重新扫一遍各宿主的扩展目录与启用配置">重新扫描</button>
       </div>
       <div class="pagebody">
         <div id="ext-bar"></div>
-        <div class="tablewrap">
-          <table class="tbl">
-            <thead>
-              <tr>
-                <th class="col-name">名称</th>
-                <th class="col-s">类型</th>
-                <th class="col-s">宿主</th>
-                <th class="col-m">版本</th>
-                <th class="col-s">状态</th>
-                <th class="col-num">安装时间</th>
-                <th class="col-num">大小</th>
-                <th class="col-path">位置</th>
-                <th class="col-act"></th>
-              </tr>
-            </thead>
-            <tbody id="ext-body"></tbody>
-          </table>
-        </div>
+        <div id="ext-body"></div>
       </div>
     </div>
 

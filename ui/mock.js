@@ -766,6 +766,40 @@ window.__TAURI__ = {
         DATA.apps = DATA.apps.filter((a) => a.id !== args.app);
         return Promise.resolve({ ok: true, msg: '已从列表移除，账号目录原样保留' });
       }
+      if (cmd === 'extensions_list') {
+        // 形状照 extensions.rs 的 ExtItem：公共页只关心 common=true 的条目。
+        // 技能造 12 条够验满页布局；插件/连接器/MCP 各一条，验标签页切换与空状态。
+        const mk = (kind, name, extra = {}) => ({
+          id: `common\u001f${kind}\u001f${name}`, host: 'common', hostName: '公共',
+          hostKind: 'common', common: true, kind, name, version: '', source: '跨工具共享',
+          enabled: true, quarantined: false, configBound: false, removable: false,
+          installTime: Math.floor(now) - 86400, sizeBytes: 120000, hasBinaries: false,
+          path: `D:\\AIHome\\.agents\\skills\\${name}`, detail: '', note: '', ...extra,
+        });
+        const items = [
+          mk('skill', 'agent-sync', { detail: '多对话协同编译部署编排', sizeBytes: 35900 }),
+          mk('skill', 'agent-cockpit-workflow', { detail: 'AgentCockpit 的开发与发布工作流' }),
+          mk('skill', 'agent-collab', { detail: '跨 Agent 共享记忆与子 Agent 派工' }),
+          mk('skill', 'unified-skill-management', { detail: '整理、归纳、汇总本机多个 Agent 的 Skill' }),
+          mk('skill', 'workspace-hygiene', { detail: '一次性脚本与项目目录卫生' }),
+          mk('skill', 'human-writing', { detail: '通用中文创作与改稿' }),
+          mk('skill', 'easyunslop', { detail: '去除已有中英文文本中的 AI 味' }),
+          mk('skill', 'gzh-design', { detail: '微信公众号文章排版引擎' }),
+          mk('skill', 'deep-research', { detail: '13-agent 深度研究流水线' }),
+          mk('skill', 'nature-figure', { detail: '投稿级科研配图', sizeBytes: 2_400_000 }),
+          mk('skill', 'lark-base', { detail: '飞书多维表格操作' }),
+          mk('skill', 'browser-act', { detail: '浏览器自动化 CLI' }),
+          mk('plugin', 'shared-tools-demo', { source: '演示市场', version: '1.2.0' }),
+          mk('connector', 'feishu-demo', { source: '演示市场', version: '0.9.1' }),
+          mk('mcp', 'shared-mcp-demo', {
+            path: 'D:\\AIHome\\.agents\\mcp.json', detail: 'http://127.0.0.1:3000/sse',
+          }),
+        ];
+        return Promise.resolve({ ok: true, items, hosts: ['公共'], scannedAt: Math.floor(now) });
+      }
+      if (cmd === 'extensions_action') {
+        return Promise.resolve({ ok: true, msg: '演示模式：扩展操作未实际执行' });
+      }
       if (cmd === 'action' && (args.payload || {}).action === 'refresh_all') {
         // 真后端是起后台任务 + 4 秒轮询进度；mock 里直接给一份"刚跑完"的，形状保持一致
         DATA.alljob = {
