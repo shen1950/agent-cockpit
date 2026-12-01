@@ -1320,7 +1320,7 @@ function ciAction(it, name) {
   // 名下账号卡全被藏起来的产品行：它签的是"本机现在登着的那个号"，而那个号正是被藏的一个。
   // 按钮不能装成还能点——先让她把要签的号恢复出来。
   if (it.product === 'workbuddy-intl') {
-    return el('span', {}, '请在官方客户端使用');
+    return btn('启动', 'primary sm', () => run('launch_app', { app: it.product }), '打开当前登录的 WorkBuddy 国际版客户端');
   }
   if (it.all_hidden === true) {
     return btn('名下账号已隐藏', 'sm', () => {},
