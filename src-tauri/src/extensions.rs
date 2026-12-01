@@ -28,6 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::registry::AppDef;
 
 const KIND_PLUGIN: &str = "plugin";
+const KIND_CONNECTOR: &str = "connector";
 const KIND_SKILL: &str = "skill";
 const KIND_MCP: &str = "mcp";
 
@@ -58,7 +59,15 @@ pub struct ExtItem {
     pub id: String,
     pub host: String,
     pub host_name: String,
-    /// plugin | skill | mcp
+    /// 宿主族：antigravity / claude / codex / workbuddy / vscode / common。
+    /// 界面按这个把扩展挂到 Agent 页上——同一族的多个登记条目（如 antigravity
+    /// 与 antigravity-ide）指向同一个安装，只扫一次但两边都要能看到。
+    #[serde(default)]
+    pub host_kind: String,
+    /// 公共项：不属于任何单个 Agent（跨工具公共技能、未归属扩展）
+    #[serde(default)]
+    pub common: bool,
+    /// plugin | connector | skill | mcp
     pub kind: String,
     pub name: String,
     #[serde(default)]
@@ -100,6 +109,8 @@ impl ExtItem {
             id: make_id(&app.id, kind, name),
             host: app.id.clone(),
             host_name: app.name.clone(),
+            host_kind: host_kind(&app.id).unwrap_or_default().to_string(),
+            common: false,
             kind: kind.into(),
             name: name.into(),
             version: String::new(),
@@ -120,6 +131,32 @@ impl ExtItem {
 
 pub fn make_id(host: &str, kind: &str, name: &str) -> String {
     format!("{host}{ID_SEP}{kind}{ID_SEP}{name}")
+}
+
+/// 公共项（跨工具共享技能、未归属扩展）：不挂在任何 Agent 名下，
+/// 所以没有启停可言，界面上只给「打开目录」。
+fn common_item(kind: &str, name: &str) -> ExtItem {
+    ExtItem {
+        id: make_id("common", kind, name),
+        host: "common".into(),
+        host_name: "公共".into(),
+        host_kind: "common".into(),
+        common: true,
+        kind: kind.into(),
+        name: name.into(),
+        version: String::new(),
+        source: "跨工具共享".into(),
+        enabled: true,
+        quarantined: false,
+        config_bound: false,
+        removable: false,
+        install_time: 0,
+        size_bytes: 0,
+        has_binaries: false,
+        path: String::new(),
+        detail: String::new(),
+        note: String::new(),
+    }
 }
 
 /// 拆回三段；名字里理论上不会有 ID_SEP，但真出现时按最后一段切，保证可逆。
@@ -283,6 +320,10 @@ struct Manifest {
     id: String,
     host: String,
     host_name: String,
+    #[serde(default)]
+    host_kind: String,
+    #[serde(default)]
+    common: bool,
     kind: String,
     name: String,
     #[serde(default)]
@@ -679,11 +720,20 @@ fn scan_workbuddy(app: &AppDef) -> Vec<ExtItem> {
             }
             let short = id.split('@').next().unwrap_or(id);
             let market = id.split('@').nth(1).unwrap_or("").to_string();
-            let mut item = ExtItem::new(app, KIND_PLUGIN, short);
+            // workbuddy-connector-plugins-official 这个市场装的是**连接器**，
+            // 和内置插件不是一类，界面上要分开摆
+            let kind = if market == "workbuddy-connector-plugins-official" {
+                KIND_CONNECTOR
+            } else {
+                KIND_PLUGIN
+            };
+            let mut item = ExtItem::new(app, kind, short);
             item.source = market;
             item.version = last["version"].as_str().unwrap_or("").to_string();
             item.config_bound = true;
-            item.enabled = enabled_map.get(id).and_then(Value::as_bool).unwrap_or(false);
+            // enabledPlugins 只记「被显式开/关过的」，没写到的就是默认启用——
+            // 早先按 false 兜底，结果 44 个插件里大半被误报成「停用」。
+            item.enabled = enabled_map.get(id).and_then(Value::as_bool).unwrap_or(true);
             item.install_time = last["installedAt"]
                 .as_str()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -768,19 +818,58 @@ fn scan_host(app: &AppDef) -> Vec<ExtItem> {
 
 // ---------------------------------------------------------------- 扫描入口
 
-/// 扫描所有「已安装或数据目录还在」的宿主。没装的内置条目不扫，
-/// 否则每次进页面都要等一遍无谓的目录探测。
+/// 每个宿主族的「数据根」。同一个数据根只扫一次——`antigravity` 与
+/// `antigravity-ide` 是同一个安装的两条登记，扫两遍会在界面上出现一模一样的重复行。
+fn scan_key(app_id: &str) -> Option<PathBuf> {
+    match host_kind(app_id)? {
+        "antigravity" => Some(gemini_config()),
+        "claude" => Some(home().join(".claude")),
+        "codex" => Some(home().join(".codex")),
+        "workbuddy" => Some(home().join(".workbuddy")),
+        "vscode" => Some(home().join(format!(".{app_id}.extensions"))),
+        _ => None,
+    }
+}
+
+/// 扫描所有「已安装或数据目录还在」的宿主，外加跨工具公共技能。
+/// 没装的内置条目不扫，否则每次进页面都要等一遍无谓的目录探测。
 pub fn scan() -> Vec<ExtItem> {
     let mut items: Vec<ExtItem> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for app in crate::registry::all_apps_raw() {
+        let Some(key) = scan_key(&app.id) else { continue };
+        if !seen.insert(key) {
+            continue;
+        }
         if crate::registry::resolve_exe(&app).is_none() && !host_data_present(&app.id) {
             continue;
         }
         items.extend(scan_host(&app));
     }
+    items.extend(scan_common_skills());
     items.extend(scan_quarantine());
     items.sort_by(|a, b| b.install_time.cmp(&a.install_time));
     items
+}
+
+/// 跨工具公共技能：`~/.agents/skills`（catalog 里写明驾驶舱与 agenthub/AgentFind 共用）。
+/// 它们不属于任何一个 Agent，统一放在「公共」那一页。
+fn scan_common_skills() -> Vec<ExtItem> {
+    let mut out = Vec::new();
+    let dir = home().join(".agents").join("skills");
+    for d in list_subdirs(&dir) {
+        let Some(name) = d.file_name().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        let mut item = common_item(KIND_SKILL, &name);
+        let (_fm_name, desc) = read_skill_md(&d);
+        item.detail = desc;
+        item.install_time = mtime_secs(&d);
+        let (size, binaries) = dir_size(&d);
+        item.size_bytes = size;
+        item.has_binaries = binaries;
+        item.path = d.to_string_lossy().into_owned();
+        out.push(item);
+    }
+    out
 }
 
 /// 数据目录还在、但 exe 已经找不到的（比如 CLI 被卸了、配置还留着）也值得列出来
@@ -806,6 +895,8 @@ fn scan_quarantine() -> Vec<ExtItem> {
             id: m.id.clone(),
             host: m.host.clone(),
             host_name: m.host_name.clone(),
+            host_kind: m.host_kind.clone(),
+            common: m.common,
             kind: m.kind.clone(),
             name: m.name.clone(),
             version: m.version.clone(),
@@ -845,6 +936,8 @@ pub fn toggle(id: &str, enable: bool) -> Result<String, String> {
                 id: item.id.clone(),
                 host: item.host.clone(),
                 host_name: item.host_name.clone(),
+                host_kind: item.host_kind.clone(),
+                common: item.common,
                 kind: item.kind.clone(),
                 name: item.name.clone(),
                 version: item.version.clone(),
@@ -890,6 +983,8 @@ pub fn uninstall(id: &str) -> Result<String, String> {
         id: item.id.clone(),
         host: item.host.clone(),
         host_name: item.host_name.clone(),
+        host_kind: item.host_kind.clone(),
+        common: item.common,
         kind: item.kind.clone(),
         name: item.name.clone(),
         version: item.version.clone(),
@@ -942,7 +1037,7 @@ fn set_config_enabled(item: &ExtItem, enable: bool) -> Result<(), String> {
             }
             write_json_guarded(&path, &cfg)
         }
-        ("workbuddy", KIND_PLUGIN) => {
+        ("workbuddy", KIND_PLUGIN) | ("workbuddy", KIND_CONNECTOR) => {
             let path = home().join(".workbuddy").join("settings.json");
             let mut cfg = read_json(&path).unwrap_or_else(|| json!({}));
             let full = format!("{}@{}", item.name, item.source);
@@ -1020,7 +1115,7 @@ fn remove_config_entry(item: &ExtItem) -> Result<(String, Vec<String>, Value), S
             write_json_guarded(&path, &cfg)?;
             Ok((path.to_string_lossy().into_owned(), vec!["plugins".into(), item.name.clone()], old))
         }
-        ("workbuddy", KIND_PLUGIN) => {
+        ("workbuddy", KIND_PLUGIN) | ("workbuddy", KIND_CONNECTOR) => {
             let path = home().join(".workbuddy").join("settings.json");
             let mut cfg = read_json(&path).ok_or("读不到 WorkBuddy 设置")?;
             let full = format!("{}@{}", item.name, item.source);
@@ -1193,6 +1288,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (name, desc) = read_skill_md(dir.path());
         assert!(name.is_empty() && desc.is_empty());
+    }
+
+    #[test]
+    fn same_installation_is_scanned_once() {
+        // antigravity 与 antigravity-ide 是同一个安装的两条登记，
+        // 数据根相同 → 只扫一次，否则界面上一模一样的两行
+        assert_eq!(scan_key("antigravity"), scan_key("antigravity-ide"));
+        assert_ne!(scan_key("antigravity"), scan_key("claude"));
+        assert_eq!(host_kind("antigravity-ide"), Some("antigravity"));
+        assert_eq!(host_kind("qoder"), None, "没适配的宿主不要硬塞一个族");
+    }
+
+    #[test]
+    fn common_items_belong_to_no_agent_and_have_no_switch() {
+        let it = common_item(KIND_SKILL, "agent-sync");
+        assert!(it.common);
+        assert_eq!(it.host_kind, "common");
+        assert_eq!(it.host, "common");
+        assert!(!it.config_bound, "公共项没有宿主配置可改");
+        assert!(!it.removable);
     }
 
     #[test]

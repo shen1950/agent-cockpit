@@ -71,5 +71,22 @@ tr.ext-row.busy .rowacts .btn { pointer-events: none }
 
 /* 类型分色的一条细边，扫一眼就能把插件和技能分开 */
 tr.ext-row.k-plugin td:first-child { box-shadow: inset 2px 0 0 var(--accent) }
+tr.ext-row.k-connector td:first-child { box-shadow: inset 2px 0 0 var(--warn) }
 tr.ext-row.k-skill td:first-child { box-shadow: inset 2px 0 0 var(--ok) }
-tr.ext-row.k-mcp td:first-child { box-shadow: inset 2px 0 0 var(--warn) }
+tr.ext-row.k-mcp td:first-child { box-shadow: inset 2px 0 0 var(--danger) }
+
+/* 四类分区：插件 / 连接器 / MCP / 技能 */
+.exgrid { display: flex; flex-direction: column; gap: 12px; }
+
+.exg-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 2px 0 6px;
+}
+
+.exg-title { font-size: 13px; font-weight: 600; }
+.exg-n { font-size: 11.5px; color: var(--muted); }
+
+.exg > .tbl { margin-bottom: 0; }
+

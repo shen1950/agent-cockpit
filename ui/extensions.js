@@ -1,121 +1,70 @@
-/* 外部扩展（插件 / 技能 / MCP）管理。
-   数据全部来自后端 extensions.rs：那里按宿主适配器扫各家的扩展目录与启用配置，
-   前端只负责列出来、把点的那一下传回去。两类启停机制（改配置 / 移进隔离区）
-   对界面是同一件事——「停用」和「还原」，具体走哪条由后端按扩展类型决定。 */
+/* 外部扩展（插件 / 连接器 / MCP / 技能）。
+   两个去处，刻意分开：
+   1. **每个 Agent 自己的**（账号库页选中该 Agent 后，卡片上方那块「已装扩展」）——
+      按 插件 / 连接器 / MCP / 技能 四类分开摆，因为它们的安装位置和开关都不一样。
+   2. **公共的**（侧边栏「公共技能」页）——跨工具共享的技能（~/.agents/skills），
+      不属于任何一个 Agent；扫到了但不归任何已登记 Agent 的扩展也放这里。
+   数据由后端 extensions.rs 统一扫，前端只按 hostKind / common 分流。 */
 const EXT = {
   items: [],
-  hosts: [],
-  q: '',
-  host: '',
-  kind: '',
-  state: '',
   loading: false,
+  loaded: false,
+  // 公共页的筛选
+  q: '', kind: '', state: '',
   busy: new Set(),
 };
 
-const EXT_KIND_LABEL = { plugin: '插件', skill: '技能', mcp: 'MCP' };
+const EXT_KIND_LABEL = { plugin: '插件', connector: '连接器', skill: '技能', mcp: 'MCP' };
+const EXT_KIND_ORDER = ['plugin', 'connector', 'skill', 'mcp'];
+
+/* 与后端 extensions.rs 的 host_kind() 保持一致：
+   同一族的多个登记条目（antigravity / antigravity-ide）指向同一个安装 */
+function extHostKind(appId) {
+  return {
+    'antigravity': 'antigravity', 'antigravity-ide': 'antigravity',
+    'claude': 'claude', 'codex': 'codex',
+    'workbuddy': 'workbuddy', 'workbuddy-intl': 'workbuddy',
+    'cursor': 'vscode', 'windsurf': 'vscode', 'zed': 'vscode', 'kiro': 'vscode',
+  }[appId] || '';
+}
 
 function extStateOf(item) {
   if (item.quarantined) return 'off';
   return item.enabled ? 'on' : 'off';
 }
 
-async function loadExtensions(force = false) {
-  if (EXT.loading) return;
-  if (!force && EXT.items.length) return;
+async function ensureExtItems(force = false) {
+  if (EXT.loading || (!force && EXT.loaded)) return;
   EXT.loading = true;
   try {
     const r = await invoke('extensions_list');
     EXT.items = Array.isArray(r?.items) ? r.items : [];
-    EXT.hosts = Array.isArray(r?.hosts) ? r.hosts : [];
+    EXT.loaded = true;
   } catch (e) {
     toast(`读取扩展清单失败：${e?.message || e}`, false);
-    EXT.items = [];
-    EXT.hosts = [];
   } finally {
     EXT.loading = false;
-    extLoadedAt = Date.now();
-    if (S.view === 'ext') { ensureExtBar(); renderExtensions(); }
+    if (S.data) render();
   }
 }
 
-/* 筛选条只在第一次（和手动重新扫描）时建：render() 每 4 秒叫一次，
-   重建会把搜索框里的焦点和正在输入的内容一起清掉。 */
-function ensureExtBar() {
-  const bar = $('ext-bar');
-  if (!bar || bar.dataset.built) return;
-  bar.dataset.built = '1';
-  bar.appendChild(extBar());
+/* ---------------- 共用的小件 ---------------- */
+
+function fmtExtTime(sec) {
+  if (!sec) return '—';
+  const d = new Date(sec * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function extFiltered() {
-  const q = EXT.q.trim().toLowerCase();
-  return EXT.items.filter((it) => {
-    if (EXT.host && it.host !== EXT.host) return false;
-    if (EXT.kind && it.kind !== EXT.kind) return false;
-    if (EXT.state && extStateOf(it) !== EXT.state) return false;
-    if (q) {
-      const hay = `${it.name} ${it.hostName} ${it.source} ${it.path} ${it.version}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
+function fmtMb(bytes) {
+  if (!bytes) return '—';
+  if (bytes > 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  if (bytes > 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
 }
 
-function extBar() {
-  // 宿主下拉的值必须是后端主键 host（id），显示用 hostName；两者别混用，
-  // 否则筛选会静默失配（名字一样但 id 不同时就筛不出东西）
-  const hosts = [];
-  const seen = new Set();
-  for (const it of EXT.items) {
-    if (seen.has(it.host)) continue;
-    seen.add(it.host);
-    hosts.push([it.host, it.hostName]);
-  }
-  hosts.sort((a, b) => a[1].localeCompare(b[1]));
-  const hostSel = el('select', { id: 'ext-host', class: 'ext-sel' },
-    el('option', { value: '' }, '全部宿主'),
-    hosts.map(([v, label]) => el('option', { value: v }, label)));
-  hostSel.value = EXT.host;
-  hostSel.addEventListener('change', () => { EXT.host = hostSel.value; renderExtensions(); });
-
-  const kindSel = el('select', { id: 'ext-kind', class: 'ext-sel' },
-    el('option', { value: '' }, '全部类型'),
-    Object.entries(EXT_KIND_LABEL).map(([v, t]) => el('option', { value: v }, t)));
-  kindSel.value = EXT.kind;
-  kindSel.addEventListener('change', () => { EXT.kind = kindSel.value; renderExtensions(); });
-
-  const stateSel = el('select', { id: 'ext-state', class: 'ext-sel' },
-    el('option', { value: '' }, '全部状态'),
-    el('option', { value: 'on' }, '启用'),
-    el('option', { value: 'off' }, '停用 / 已卸载'));
-  stateSel.value = EXT.state;
-  stateSel.addEventListener('change', () => { EXT.state = stateSel.value; renderExtensions(); });
-
-  const q = el('input', { id: 'ext-q', class: 'ext-q', placeholder: '搜索名称 / 宿主 / 来源 / 路径',
-    autocomplete: 'off', spellcheck: 'false' });
-  q.value = EXT.q;
-  q.addEventListener('input', () => { EXT.q = q.value; renderExtensions(); });
-
-  return el('div', { class: 'extbar' }, q, kindSel, hostSel, stateSel);
-}
-
-function extRow(item) {
-  const state = extStateOf(item);
-  const cells = [
-    el('td', { class: 'col-name' },
-      el('div', { class: 'ext-name' }, item.name),
-      item.detail ? el('div', { class: 'ext-detail', title: item.detail }, item.detail) : null),
-    el('td', {}, EXT_KIND_LABEL[item.kind] || item.kind),
-    el('td', {}, item.hostName),
-    el('td', { class: 'mono' }, item.version || '—'),
-    el('td', {},
-      el('span', { class: `tag st-${state}` },
-        item.quarantined ? (item.note || '已停用') : state === 'on' ? '启用' : '停用')),
-    el('td', { class: 'col-num' }, fmtExtTime(item.installTime)),
-    el('td', { class: 'col-num' }, item.sizeBytes ? fmtMb(item.sizeBytes) : '—'),
-    el('td', { class: 'col-path', title: item.path }, item.path || '—'),
-  ];
+function extActions(item) {
   const acts = [];
   if (item.quarantined) {
     acts.push(btn('还原', 'sm', () => extAct('restore', item.id)));
@@ -132,44 +81,163 @@ function extRow(item) {
       payload: { action: 'reveal_dir', dir: item.path },
     }).catch(() => null), item.quarantined ? '打开隔离区里这份副本' : '在资源管理器里打开所在文件夹'));
   }
-  cells.push(el('td', { class: 'col-act' }, el('div', { class: 'rowacts' }, acts)));
+  return el('div', { class: 'rowacts' }, acts);
+}
 
+function extRow(item, compact) {
+  const state = extStateOf(item);
+  const kids = [el('div', { class: 'ext-name' }, item.name)];
+  if (item.detail) kids.push(el('div', { class: 'ext-detail', title: item.detail }, item.detail));
+  else if (!compact) kids.push(el('div', { class: 'ext-detail' }, item.hostName));
+
+  const cells = [
+    el('td', { class: 'col-name' }, ...kids),
+    el('td', {}, item.hostName),
+    el('td', { class: 'mono' }, item.version || '—'),
+    el('td', {}, el('span', { class: `tag st-${state}` },
+      item.quarantined ? (item.note || '已停用') : state === 'on' ? '启用' : '停用')),
+  ];
+  if (!compact) {
+    cells.push(el('td', { class: 'col-num' }, fmtExtTime(item.installTime)));
+    cells.push(el('td', { class: 'col-num' }, fmtMb(item.sizeBytes)));
+  }
+  cells.push(el('td', { class: 'col-path', title: item.path }, item.path || '—'));
+  cells.push(el('td', { class: 'col-act' }, extActions(item)));
   const tr = el('tr', { class: `ext-row k-${item.kind}` }, ...cells);
   if (EXT.busy.has(item.id)) tr.classList.add('busy');
   return tr;
 }
 
-function fmtExtTime(sec) {
-  if (!sec) return '—';
-  const d = new Date(sec * 1000);
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+function extGroup(kind, items, compact) {
+  const head = el('div', { class: 'exg-head' },
+    el('span', { class: 'exg-title' }, EXT_KIND_LABEL[kind] || kind),
+    el('span', { class: 'exg-n' }, String(items.length)));
+  const table = el('table', { class: 'tbl ext' },
+    el('thead', {}, el('tr', {},
+      el('th', { class: 'col-name' }, '名称'),
+      el('th', { class: 'col-s' }, '宿主'),
+      el('th', { class: 'col-m' }, '版本'),
+      el('th', { class: 'col-s' }, '状态'),
+      compact ? null : el('th', { class: 'col-num' }, '安装时间'),
+      compact ? null : el('th', { class: 'col-num' }, '大小'),
+      el('th', { class: 'col-path' }, '位置'),
+      el('th', { class: 'col-act' }, ''))),
+    el('tbody', {}, items.map((i) => extRow(i, compact))));
+  return el('section', { class: `exg k-${kind}` }, head, table);
 }
 
-function fmtMb(bytes) {
-  if (bytes > 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  if (bytes > 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${bytes} B`;
+/* ---------------- 1. 每个 Agent 自己的扩展 ---------------- */
+
+let extPanelSig = '';
+
+/* 账号库页顶部那块。render() 每 4 秒叫一次，所以先算签名：
+   宿主、条目集合、各自的启用/隔离状态都没变就整块不动，
+   否则每次轮询都会把这一页顶部的滚动位置和正在点的按钮冲掉。 */
+function renderAgentExtensions(app) {
+  const host = $('agent-ext');
+  if (!host) return;
+  const kind = app ? extHostKind(app.id) : '';
+  const mine = kind ? EXT.items.filter((i) => i.hostKind === kind) : [];
+  const sig = `${app?.id || ''}|${kind}|${mine.map((i) => `${i.id}:${i.enabled ? 1 : 0}${i.quarantined ? 'q' : ''}`).join(',')}`;
+
+  if (!kind) { host.hidden = true; return; }
+  if (sig === extPanelSig) return;
+  extPanelSig = sig;
+
+  if (!mine.length) {
+    // 扫完了还没有 → 整块不显示（大多数 Agent 都没装第三方扩展，
+    // 挨个挂一句「没装」只是噪音）。还在扫就先留个占位。
+    if (EXT.loaded) { host.hidden = true; return; }
+    host.hidden = false;
+    clear(host);
+    host.appendChild(el('header', { class: 'panelhead' }, el('h2', {}, '已装扩展'),
+      el('span', { class: 'sub' }, '正在扫描…')));
+    return;
+  }
+
+  host.hidden = false;
+  clear(host);
+  host.appendChild(el('header', { class: 'panelhead' },
+    el('h2', {}, '已装扩展'),
+    el('span', { class: 'sub' }, `${mine.length} 项 · 按类型分`)));
+
+  const grid = el('div', { class: 'exgrid' });
+  for (const k of EXT_KIND_ORDER) {
+    const list = mine.filter((i) => i.kind === k);
+    if (list.length) grid.appendChild(extGroup(k, list, true));
+  }
+  host.appendChild(grid);
+}
+
+/* ---------------- 2. 公共技能与未归属扩展 ---------------- */
+
+function ensureExtBar() {
+  const bar = $('ext-bar');
+  if (!bar || bar.dataset.built) return;
+  bar.dataset.built = '1';
+
+  const q = el('input', { id: 'ext-q', class: 'ext-q', placeholder: '搜索名称 / 来源 / 路径',
+    autocomplete: 'off', spellcheck: 'false' });
+  q.value = EXT.q;
+  q.addEventListener('input', () => { EXT.q = q.value; renderExtensions(); });
+
+  const kindSel = el('select', { id: 'ext-kind', class: 'ext-sel' },
+    el('option', { value: '' }, '全部类型'),
+    EXT_KIND_ORDER.map((k) => el('option', { value: k }, EXT_KIND_LABEL[k])));
+  kindSel.value = EXT.kind;
+  kindSel.addEventListener('change', () => { EXT.kind = kindSel.value; renderExtensions(); });
+
+  const stateSel = el('select', { id: 'ext-state', class: 'ext-sel' },
+    el('option', { value: '' }, '全部状态'),
+    el('option', { value: 'on' }, '启用'),
+    el('option', { value: 'off' }, '停用 / 已卸载'));
+  stateSel.value = EXT.state;
+  stateSel.addEventListener('change', () => { EXT.state = stateSel.value; renderExtensions(); });
+
+  bar.appendChild(el('div', { class: 'extbar' }, q, kindSel, stateSel));
+}
+
+function extCommonItems() {
+  const q = EXT.q.trim().toLowerCase();
+  return EXT.items.filter((i) => {
+    if (!i.common) return false;
+    if (EXT.kind && i.kind !== EXT.kind) return false;
+    if (EXT.state && extStateOf(i) !== EXT.state) return false;
+    if (q && !`${i.name} ${i.source} ${i.path} ${i.version}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+function tickExtView() {
+  if (S.view !== 'ext') return;
+  ensureExtBar();
+  renderExtensions();
+  if (!EXT.loaded) void ensureExtItems();
 }
 
 function renderExtensions() {
   const body = $('ext-body');
   if (!body) return;
   clear(body);
-  const items = extFiltered();
-  const on = EXT.items.filter((i) => extStateOf(i) === 'on').length;
-  $('ext-count').textContent = `${EXT.items.length} 项 · 启用 ${on} · 停用 ${EXT.items.length - on}`;
-  if (!EXT.items.length && !EXT.loading) {
-    body.appendChild(el('tr', {}, el('td', { class: 'ext-empty', colspan: '9' },
-      '没扫到任何扩展。宿主的插件/技能目录是空的，或者这个宿主还不支持。')));
+  const items = extCommonItems();
+  const on = items.filter((i) => extStateOf(i) === 'on').length;
+  $('ext-count').textContent = `${items.length} 项 · 启用 ${on}`;
+  if (!EXT.loaded && EXT.loading) {
+    body.appendChild(el('div', { class: 'ext-empty' }, '正在扫描…'));
     return;
   }
   if (!items.length) {
-    body.appendChild(el('tr', {}, el('td', { class: 'ext-empty', colspan: '9' }, '当前筛选下没有匹配的扩展。')));
+    body.appendChild(el('div', { class: 'ext-empty' },
+      EXT.items.some((i) => i.common) ? '当前筛选下没有匹配的公共项。' : '没有公共技能，也没有未归属的扩展。'));
     return;
   }
-  for (const it of items) body.appendChild(extRow(it));
+  for (const k of EXT_KIND_ORDER) {
+    const list = items.filter((i) => i.kind === k);
+    if (list.length) body.appendChild(extGroup(k, list, false));
+  }
 }
+
+/* ---------------- 操作 ---------------- */
 
 async function extAct(action, id, enable = true) {
   if (EXT.busy.has(id)) return;
@@ -182,30 +250,16 @@ async function extAct(action, id, enable = true) {
     + (item?.configBound ? '\n\n这一项改的是宿主自己的配置文件（写前会自动备份）。宿主正在运行时可能把它再写回去，改完建议重启一次宿主。' : ''),
     { title: '停用扩展', okText: '停用' })) return;
   EXT.busy.add(id);
-  renderExtensions();
+  if (S.data) render();
   try {
     const r = await invoke('extensions_action', { payload: { action, id, enable } });
     if (!r?.ok) throw new Error(r?.msg || '操作没有成功');
     toast(r.msg, true);
-    await loadExtensions(true);
+    EXT.busy.delete(id);
+    await ensureExtItems(true);
   } catch (e) {
     toast(String(e?.message || e), false);
     EXT.busy.delete(id);
-    renderExtensions();
+    if (S.data) render();
   }
-}
-
-let extWasOpen = false;
-
-/* 这一页的数据不在 4 秒一轮的 state 里，得自己扫。
-   但 render() 每 4 秒就把这个函数叫一次，无脑重扫会把后端压垮；
-    筛选条重建还会让搜索框每 4 秒丢一次焦点。所以：
-    只在**刚切进这一页**（和手动「重新扫描」）时扫，平时只重画表格。 */
-function tickExtView() {
-  if (S.view !== 'ext') { extWasOpen = false; return; }
-  const entered = !extWasOpen;
-  extWasOpen = true;
-  ensureExtBar();
-  renderExtensions();
-  if ((entered || !EXT.items.length) && !EXT.loading) void loadExtensions(true);
 }

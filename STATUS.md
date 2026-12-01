@@ -1,4 +1,20 @@
-## 扩展管理页（插件 / 技能 / MCP）· 2026-12-01
+## 扩展按 Agent 归类 + 公共技能页 · 2026-12-01（第二版）
+
+- 第一版做成了「以扩展为主线」的一张大清单，方向错了：改成**以 Agent 为主线**。
+- 每个 Agent 自己的扩展：账号库页选中该 Agent 后，账号卡片上方多出一块「已装扩展」，
+  按 **插件 / 连接器 / MCP / 技能** 四类分区显示（各自的安装位置与开关都不同，混在一张表里没法看）。
+- 公共的：侧边栏入口改名「公共技能」，只放跨工具共享技能（`~/.agents/skills`，87 个）
+  与扫到了但不归任何已登记 Agent 的扩展。
+- 修三处实测问题：
+  1. `antigravity` 与 `antigravity-ide` 是同一个安装的两条登记，原来扫两遍 → 界面上一模一样的重复行。
+     现在按「数据根」去重（`scan_key`），同一数据根只扫一次，两个 Agent 页都能看到（`hostKind` 相同）。
+  2. WorkBuddy 的 `enabledPlugins` 只记被显式开/关过的，原来按 `false` 兜底 → 44 个插件大半被误报「停用」。
+     改成缺席即默认启用。
+  3. WorkBuddy `workbuddy-connector-plugins-official` 市场装的是**连接器**，与内置插件分开归类。
+- 前端 `ui/extensions.js` 重写：`renderAgentExtensions()` 带签名守卫（`render()` 每 4 秒调一次，
+  签名不变就整块不动，否则滚动位置和正在点的按钮都会被冲掉）。
+
+## 扩展管理页（插件 / 技能 / MCP）· 2026-12-01（第一版，已被上一节取代）
 
 - 新增 `src-tauri/src/extensions.rs`：把各 AI 客户端**内部**的第三方扩展统一成一张清单。
   已适配 Antigravity（`~/.gemini/config/plugins` + `config.json` 的 `plugins.<名>.enabled`）、

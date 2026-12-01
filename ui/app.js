@@ -617,6 +617,8 @@ function render() {
   $('btn-settings').setAttribute('aria-current', String(S.view === 'settings'));
   if (S.view === 'home') { renderHome(d); renderPerks(d); renderProcs(d); }
   if (S.view === 'agents') {
+    // 扩展清单不在 4 秒 state 里，第一次进这一页（或刚点过重新扫描）时自己拉一次
+    ensureExtItems();
     // 卡片每轮都整块重建：清空的那一瞬间 scrollHeight 没了，浏览器把 scrollTop 夹回 0——
     // 看起来就是"点一下按钮，整个页面跳回最上面"（4 秒轮询同样会跳）
     // （「福利活动」「运行中的进程」已经搬到首页，不再跟着这一页重建）
@@ -2283,6 +2285,8 @@ async function ensureCollab(force) {
 function renderToolbar(d) {
   const app = d.apps.find((a) => a.id === S.cur);
   renderClaudeRuntime(app, d.apps);
+  // 这个 Agent 自己装了什么扩展（插件/连接器/MCP/技能分开列），在账号卡片上方
+  renderAgentExtensions(app);
   const tool = isLaunchTool(app);
   const direct = tool || app?.id === 'claude-desktop';
   $('cur-title').textContent = isClaudeRuntime(app) ? 'Claude' : app?.name || '程序';
@@ -11276,8 +11280,8 @@ const SIDE_MENU_ITEMS = {
   checkin: ['每日签到', () => { S.view = 'checkin'; }],
   // 远程控制是独立一整页（跟密钥管理 / 模型反代并列），不再挂在设置里当一节
   remote: ['远程控制', () => { S.view = 'remote'; }],
-  // 扩展管理：管的是各 AI 程序内部又装了什么（插件 / 技能 / MCP）
-  ext: ['扩展管理', () => { S.view = 'ext'; }],
+  // 公共技能：只放跨工具共享技能与未归属扩展；各 Agent 自己的在账号库页
+  ext: ['公共技能', () => { S.view = 'ext'; }],
 };
 const GEAR_MENU_ITEMS = {
   settings: ['设置', () => { setSection = 'general'; S.view = 'settings'; }],
@@ -11445,10 +11449,11 @@ function bind() {
   bindProxyNums();
   $('btn-remote-refresh')?.addEventListener('click', () => loadRemoteView(true));
   $('btn-ext-rescan')?.addEventListener('click', () => {
-    EXT.q = ''; EXT.host = ''; EXT.kind = ''; EXT.state = '';
+    EXT.q = ''; EXT.kind = ''; EXT.state = '';
     const bar = $('ext-bar');
     if (bar) { bar.dataset.built = ''; clear(bar); }
-    void loadExtensions(true);
+    extPanelSig = '';                 // Agent 页那块也强制重画
+    void ensureExtItems(true);
   });
   $('c-alerts').addEventListener('click', showAlerts);
   bindCtx();

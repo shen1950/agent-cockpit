@@ -155,6 +155,9 @@
       </div>
       <div class="pagebody">
       <section class="panel" id="claude-runtime" aria-label="Claude 运行环境" hidden></section>
+      <!-- 这个 Agent 自己装了什么（插件/连接器/MCP/技能）。公共的（跨工具共享技能）
+           不在这一页，在侧边栏「公共技能」里。没装就整块不显示。 -->
+      <section class="panel" id="agent-ext" aria-label="已装扩展" hidden></section>
       <div class="cards" id="cards"></div>
 
       <section class="panel gateway-client" id="gateway-client" aria-label="接入本地网关"></section>
@@ -384,14 +387,14 @@
       </div>
     </div>
 
-    <!-- ================= 外部扩展（插件 / 技能 / MCP） =================
-         管的是「这些 AI 程序内部又装了哪些第三方扩展」：Antigravity 插件、
-         Claude/Codex/WorkBuddy 的技能、各家的 MCP 服务器。数据由后端按宿主适配，
-         停用/卸载先入隔离区，可还原。 -->
+    <!-- ================= 公共技能与未归属扩展 =================
+         每个 Agent 自己装的扩展在各自的账号库页顶部；这一页只放**不属于任何单个
+         Agent** 的东西：跨工具共享技能（~/.agents/skills），以及扫到了但不归任何
+         已登记 Agent 的扩展。 -->
     <div id="view-ext" class="view" hidden>
       <div class="toolbar">
         <button class="btn sm back-agents" title="返回账号列表">← 返回</button>
-        <h1>扩展管理<span class="ihelp" data-tip="盘点各 AI 程序内部安装的插件、技能与 MCP 服务器。停用/卸载都先移进隔离区，可一键还原；不会直接删。">?</span></h1>
+        <h1>公共技能<span class="ihelp" data-tip="这里只放不属于任何单个 Agent 的扩展：跨工具共享技能（~/.agents/skills），以及未归属的扩展。每个 Agent 自己装的插件/连接器/MCP/技能，在左边选中该 Agent 后的账号库页顶部看。">?</span></h1>
         <span class="count" id="ext-count"></span>
         <span class="sp"></span>
         <button class="btn" id="btn-ext-rescan" title="重新扫一遍各宿主的扩展目录与启用配置">重新扫描</button>
