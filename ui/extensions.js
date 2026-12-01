@@ -101,9 +101,9 @@ function extRow(item, compact) {
 
   const cells = [
     el('td', { class: 'col-name' }, ...kids),
-    el('td', {}, item.hostName),
-    el('td', { class: 'mono' }, item.version || '—'),
-    el('td', {}, el('span', { class: `tag st-${state}` },
+    el('td', { class: 'col-host' }, item.hostName),
+    el('td', { class: 'mono col-m' }, item.version || '—'),
+    el('td', { class: 'col-s' }, el('span', { class: `tag st-${state}` },
       item.quarantined ? (item.note || '已停用') : state === 'on' ? '启用' : '停用')),
   ];
   if (!compact) {
@@ -120,7 +120,7 @@ function extRow(item, compact) {
 function extGroupTable(items, compact) {
   const head = el('tr', {},
     el('th', { class: 'col-name' }, '名称'),
-    el('th', { class: 'col-s' }, '宿主'),
+    el('th', { class: 'col-host' }, '宿主'),
     el('th', { class: 'col-m' }, '版本'),
     el('th', { class: 'col-s' }, '状态'),
     compact ? null : el('th', { class: 'col-num' }, '安装时间'),
@@ -134,15 +134,30 @@ function extGroupTable(items, compact) {
   return el('div', { class: 'tablewrap' }, table);
 }
 
+/* 每列允许拖到的最小宽度。名称/位置是「一定要看得见」的两列，给足；
+   操作列要放得下四个按钮，也不能拖没。 */
+function extColMin(th) {
+  const c = th.className || '';
+  if (c.includes('col-name')) return 150;
+  if (c.includes('col-path')) return 150;
+  if (c.includes('col-act')) return 240;
+  if (c.includes('col-num')) return 96;
+  if (c.includes('col-host') || c.includes('col-m')) return 80;
+  return 56;
+}
+
 /* 列宽可拖，像资源管理器那样。拖某一列的右边缘时，把相邻的下一列一起反向补偿，
-   总宽不变、表格不会被撑出横向滚动条。宽度按「紧凑/完整」两套记在 localStorage。 */
+   总宽不变、表格不会被撑出横向滚动条。宽度按「紧凑/完整」两套记在 localStorage。
+   存之前先按最小宽度筛一遍——被拖到快没的列不恢复，避免一坏就一直坏。 */
 function extResizeInit(table, key) {
   const ths = [...table.querySelectorAll('thead th')];
   if (ths.length < 2) return;
+  const mins = ths.map((th) => extColMin(th));
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(key) || 'null'); } catch (_) { saved = null; }
-  if (Array.isArray(saved) && saved.length === ths.length) {
-    ths.forEach((th, i) => { if (Number(saved[i]) > 0) th.style.width = `${Math.round(saved[i])}px`; });
+  if (Array.isArray(saved) && saved.length === ths.length
+      && saved.every((w, i) => Number(w) >= mins[i])) {
+    ths.forEach((th, i) => { th.style.width = `${Math.round(Number(saved[i]))}px`; });
   }
   ths.forEach((th, i) => {
     if (i >= ths.length - 1) return;      // 最后一列（操作）不拖
@@ -155,12 +170,16 @@ function extResizeInit(table, key) {
       const next = ths[i + 1];
       const w1 = th.getBoundingClientRect().width;
       const w2 = next.getBoundingClientRect().width;
+      const total = w1 + w2;
+      const lo1 = mins[i];
+      const lo2 = mins[i + 1];
       grip.classList.add('on');
       document.body.classList.add('col-resizing');
       const move = (ev) => {
         const d = ev.clientX - startX;
-        th.style.width = `${Math.max(48, Math.round(w1 + d))}px`;
-        next.style.width = `${Math.max(48, Math.round(w2 - d))}px`;
+        const n1 = Math.min(Math.max(lo1, Math.round(w1 + d)), Math.round(total - lo2));
+        th.style.width = `${n1}px`;
+        next.style.width = `${Math.round(total - n1)}px`;
       };
       const up = () => {
         removeEventListener('pointermove', move);
@@ -168,7 +187,10 @@ function extResizeInit(table, key) {
         grip.classList.remove('on');
         document.body.classList.remove('col-resizing');
         try {
-          localStorage.setItem(key, JSON.stringify(ths.map((t) => Math.round(t.getBoundingClientRect().width))));
+          const widths = ths.map((t) => Math.round(t.getBoundingClientRect().width));
+          // 拖完仍小于最小值的列不写回去（这种情况只可能来自别的列被拖没）
+          if (widths.every((w, i) => w >= mins[i])) localStorage.setItem(key, JSON.stringify(widths));
+          else localStorage.removeItem(key);
         } catch (_) { /* 存不下就下次重拖，不影响用 */ }
       };
       addEventListener('pointermove', move);
@@ -177,7 +199,14 @@ function extResizeInit(table, key) {
   });
 }
 
-/* 标签页内容：表格 + 「展开其余 N 项」 */
+/* 清掉记住的列宽，下一帧重画就回到默认。ctx 决定重画哪一页。 */
+function extResetWidths(compact, ctx) {
+  try { localStorage.removeItem(`extw-${compact ? 'compact' : 'full'}`); } catch (_) {}
+  if (ctx === 'common') renderExtensions();
+  else rerenderAgentExt();
+}
+
+/* 标签页内容：表格 + 底部工具条（重置列宽 + 展开/收起） */
 function extTabBody(items, compact, ctx) {
   const expanded = ctx === 'common' ? EXT.commonExpand : EXT.agentExpand;
   const shown = expanded ? items : items.slice(0, EXT_ROW_LIMIT);
@@ -187,15 +216,19 @@ function extTabBody(items, compact, ctx) {
     return wrap;
   }
   wrap.appendChild(extGroupTable(shown, compact));
+
+  const foot = el('div', { class: 'ext-foot' },
+    btn('重置列宽', 'sm', () => extResetWidths(compact, ctx),
+      '把这一页的列宽恢复成默认'));
   if (items.length > EXT_ROW_LIMIT) {
     const rest = items.length - EXT_ROW_LIMIT;
-    const label = expanded ? '收起，只留前 3 项' : `展开其余 ${rest} 项`;
-    wrap.appendChild(el('div', { class: 'ext-more' },
-      btn(label, 'sm', () => {
-        if (ctx === 'common') { EXT.commonExpand = !EXT.commonExpand; renderExtensions(); }
-        else { EXT.agentExpand = !EXT.agentExpand; rerenderAgentExt(); }
-      })));
+    foot.appendChild(el('span', { class: 'sp' }));
+    foot.appendChild(btn(expanded ? '收起，只留前 3 项' : `展开其余 ${rest} 项`, 'sm', () => {
+      if (ctx === 'common') { EXT.commonExpand = !EXT.commonExpand; renderExtensions(); }
+      else { EXT.agentExpand = !EXT.agentExpand; rerenderAgentExt(); }
+    }));
   }
+  wrap.appendChild(foot);
   return wrap;
 }
 
