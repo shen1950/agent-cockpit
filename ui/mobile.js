@@ -286,6 +286,12 @@
     if (!items.length) { list.append(el('div', { class: 'empty' }, txt('还没有签到数据'))); }
     for (const x of items) {
       if (x.supported === false) continue;
+      if (x.product === 'workbuddy-intl') {
+        list.append(el('div', { class: 'row' },
+          el('div', { class: 'grow' }, txt(x.name || 'WorkBuddy 国际版')),
+          pill('grey', x.signed_today ? '今天已活跃' : '仅提醒 · 请在官方客户端使用')));
+        continue;
+      }
       const state = x.claimed ? 'ok'
         : x.claimable ? 'blue'
         : 'grey';

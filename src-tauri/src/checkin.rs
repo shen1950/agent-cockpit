@@ -729,6 +729,15 @@ pub(crate) fn store_visible(store: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) const INTL_REMINDER: &str = "请在 WorkBuddy 国际版官方客户端手动发起任务";
+
+fn apply_reminder_policy(item: &mut Value) {
+    if item["product"] == "workbuddy-intl" {
+        item["auto"] = json!(false);
+        item["claimable"] = json!(false);
+    }
+}
+
 /// 产品行按可见性过滤；账号行跟着它的 parent 走。
 pub(crate) fn filter_items(items: Vec<Value>, visible: &dyn Fn(&str) -> bool) -> Vec<Value> {
     items
@@ -740,6 +749,10 @@ pub(crate) fn filter_items(items: Vec<Value>, visible: &dyn Fn(&str) -> bool) ->
             }
             let parent = it["parent"].as_str().unwrap_or("");
             !parent.is_empty() && visible(parent)
+        })
+        .map(|mut item| {
+            apply_reminder_policy(&mut item);
+            item
         })
         .collect()
 }
@@ -1080,6 +1093,7 @@ pub fn refresh_one(store: &str, acct: Option<(&str, &str)>) -> Value {
     }
     soften_item(&mut item);
     apply_workbuddy_status(&mut item, &load_state());
+    apply_reminder_policy(&mut item);
     // 并进缓存：只换掉同一条，别的行原样留着。**不动 fetched_at**——
     // 那是"整张表最后一次查于"，动它会让别的行看起来也刚查过。
     {
@@ -1104,6 +1118,9 @@ pub fn refresh_one(store: &str, acct: Option<(&str, &str)>) -> Value {
 /// 领一家。返回 agenthub 那一条结果，并把缓存作废（领完状态必然变了）。
 /// `acct` 给了就按那个账号领（先用它自己的登录包铺临时档案），否则照旧领"当前登着的号"。
 pub fn claim(store: &str, acct: Option<(&str, &str)>) -> Value {
+    if store == "workbuddy-intl" {
+        return json!({"ok": false, "msg": INTL_REMINDER, "result": {"error": INTL_REMINDER}});
+    }
     let _claim_guard = CLAIM_WRITE.lock().unwrap();
     if store.is_empty() {
         return json!({ "ok": false, "msg": "没说要给哪家签到" });
@@ -1112,7 +1129,7 @@ pub fn claim(store: &str, acct: Option<(&str, &str)>) -> Value {
     // （产品行的 account 字段是"本机现在登着的那个号"），照着它去铺登录包会直接报
     // "还没存过登录态"——AStudio 那次点「确认领取」就是这么失败的（2026-10-17）。
     let resolved;
-    let acct = if matches!(store, "workbuddy" | "workbuddy-intl") && acct.is_none() {
+    let acct = if store == "workbuddy" && acct.is_none() {
         let app = crate::local_quota::app_for_store(store).unwrap_or(store);
         resolved = crate::authpack::live_identity(app)
             .and_then(|(a, u)| crate::authpack::card_for_login(app, &a, &u));
@@ -1130,15 +1147,6 @@ pub fn claim(store: &str, acct: Option<(&str, &str)>) -> Value {
         {
             return json!({"ok": false, "result": {
                 "error": "这个号已隐藏：先在签到页把它「恢复」出来再签"}});
-        }
-    }
-    if store == "workbuddy-intl" {
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let key = format!("{store}@{}", acct.map(|(_, n)| n).unwrap_or(""));
-        let state = load_state();
-        if state["done"][&key].as_str() == Some(today.as_str()) {
-            return json!({"ok": true, "result": {"already": true, "today": today,
-                "message": "这个账号今天已活跃；到账进度按该账号单独追踪"}});
         }
     }
     let mut staged: Option<std::path::PathBuf> = None;
@@ -1883,6 +1891,9 @@ pub fn tick(app: &tauri::AppHandle) {
                 Some(s) => s,
                 None => continue,
             };
+            if store == "workbuddy-intl" {
+                continue;
+            }
             let scope = it["scope"].as_str().unwrap_or("product");
             // 隐藏的行：不查、不领；名下账号卡全藏的产品行同理
             if it["hidden"].as_bool() == Some(true) || it["all_hidden"].as_bool() == Some(true) {
@@ -2029,10 +2040,17 @@ pub fn tick(app: &tauri::AppHandle) {
             // 隐藏的号不催：她 2026-11-12 把它们藏起来，正是为了不再被"今天还没领"点一次
             it["hidden"].as_bool() != Some(true)
                 && it["all_hidden"].as_bool() != Some(true)
-                && it["claimable"].as_bool().unwrap_or(false)
+                && (if it["product"] == "workbuddy-intl" {
+                    it["scope"] != "account" && it["signed_today"] != true
+                } else {
+                    it["claimable"].as_bool().unwrap_or(false)
+                })
                 && !mute.get(it["product"].as_str().unwrap_or("")).and_then(|v| v.as_bool()).unwrap_or(false)
         })
         .map(|it| {
+            if it["product"] == "workbuddy-intl" {
+                return INTL_REMINDER.to_string();
+            }
             let n = it["name"].as_str().unwrap_or("");
             match it["reward"].as_u64() {
                 Some(v) => format!("{}（{}）", if n.is_empty() { "?" } else { n }, v),
@@ -2050,7 +2068,7 @@ pub fn tick(app: &tauri::AppHandle) {
     if pending.is_empty() {
         return;
     }
-    let body = format!("今天还没领：{}。点开「每日签到」看一眼。", pending.join("、"));
+    let body = format!("今日签到提醒：{}。", pending.join("、"));
     let _ = app
         .notification()
         .builder()
@@ -2321,6 +2339,17 @@ mod tests {
     }
 
     /// 提醒时间解析：填错要退回默认，不能把提醒整个关掉
+    #[test]
+    fn intl_legacy_claim_is_read_only() {
+        let mut old = json!({"product":"workbuddy-intl","auto":true,"claimable":true});
+        apply_reminder_policy(&mut old);
+        assert_eq!(old["claimable"], false);
+        assert_eq!(old["auto"], false);
+        for account in [None, Some(("workbuddy-intl", "saved"))] {
+            assert_eq!(claim("workbuddy-intl", account)["result"]["error"], INTL_REMINDER);
+        }
+    }
+
     #[test]
     fn remind_time_parses_and_falls_back() {
         assert_eq!(hhmm_to_min("10:05"), 605);

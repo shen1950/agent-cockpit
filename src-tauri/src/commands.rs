@@ -2140,6 +2140,9 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
         // 同步等会把整条命令锁占住，界面上别的按钮全得排队。
         "checkin_login_claim" => {
             let store = payload["store"].as_str().unwrap_or("");
+            if store == "workbuddy-intl" {
+                return Some(err(crate::checkin::INTL_REMINDER));
+            }
             let acct = payload["account"].as_str().unwrap_or("");
             // 这一组动作不挂某个"当前选中产品"（app_free 里没有 app_id），
             // 所以 app id 必须由界面显式带上：store 名与 app id 不是一回事
