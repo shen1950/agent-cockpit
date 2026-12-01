@@ -31,6 +31,7 @@ dependencies = [
  "ureq",
  "webview2-com",
  "windows 0.62.2",
+ "winreg",
  "zip",
 ]
 

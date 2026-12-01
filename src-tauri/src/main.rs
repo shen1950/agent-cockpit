@@ -4,6 +4,7 @@
 #![recursion_limit = "256"]
 
 mod agenthub;
+mod appcache;
 mod ai;
 mod brand;
 mod antigravity;
@@ -29,6 +30,7 @@ mod gateway_monitor;
 mod gateway_dispatch;
 mod gateway_routes;
 mod gateway_vision;
+mod httpclient;
 mod icons;
 mod identity;
 mod ingress;
@@ -42,6 +44,9 @@ mod mmproxy;
 mod model_caps;
 mod opencode;
 mod pawbridge;
+// 订阅套餐（coding plan）的额度：和「Agent 实例」「密钥站点」并列的第三种实体，
+// 理由见 plans.rs 文件头
+mod plans;
 mod procs;
 mod proxy;
 mod proxy_ledger;
@@ -245,6 +250,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             brand::set_brand_icon,
             commands::get_state,
+            commands::get_startup_catalog,
+            commands::get_proxy_details,
+            commands::startup_painted,
             commands::usage_dashboard,
             commands::usage_request_monitor,
             commands::action,
@@ -553,6 +561,12 @@ fn legacy_catpaw_binding_is_scoped_to_saved_numeric_web_slot() {
 }
 
 fn autofetch_once() {
+    // 订阅套餐先刷：它只有一次 HTTP，几秒钟就完。放在最后会被上面几十个账号的
+    // 官网读取/重试拖上几分钟（2026-11-23 实测 4 分钟还没轮到），表现成
+    // "套餐那张卡一直是旧数"。只刷「联网来源 + 超过间隔没读成」的，
+    // 手工登记的一律跳过（没有接口可读，硬刷只会写一条假错误）。
+    let mins = settings::auto_fetch_min(&settings::get()).max(5) as f64;
+    plans::fetch_due(mins * 60.0);
     for app_def in registry::all_apps() {
         // 能本机直读的产品优先走本机：不联网、拿到的就是客户端里那个真数
         if let Some(store) = local_quota::store_for(&app_def.id) {
@@ -688,7 +702,7 @@ fn now_ts() -> f64 {
 
 fn notify_alerts(app: &tauri::AppHandle) {
     let proxy = app.state::<commands::AppState>().proxy.clone();
-    let st = state::build_state(&proxy);
+    let st = state::home_state(&proxy);
     let alerts = st["alerts"].as_array().cloned().unwrap_or_default();
     if alerts.is_empty() {
         return;

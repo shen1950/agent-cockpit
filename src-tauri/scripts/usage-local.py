@@ -15,10 +15,12 @@ import shutil
 import subprocess
 import sys
 
-CACHE_VERSION = 11
+CACHE_VERSION = 13
 METRICS = ("tokens", "exact_tokens", "estimated_tokens", "input_tokens", "output_tokens",
-           "cached_tokens", "requests", "failures", "timed_output_tokens", "duration_ms",
-           "timing_samples", "ttft_ms", "ttft_samples")
+           "cached_tokens", "cache_read_tokens", "cache_write_tokens", "uncached_input_tokens",
+           "cache_samples", "requests", "failures", "timed_output_tokens", "duration_ms",
+           "timing_samples", "ttft_ms", "ttft_samples",
+           "cost_usd", "cost_priced_requests", "cost_unpriced_requests")
 
 
 def number(value):
@@ -100,19 +102,28 @@ def estimate(text):
     return math.ceil(cjk + (len(text) - cjk) / 4) if text else 0
 
 
+def usage_cache_parts(usage):
+    if not isinstance(usage, dict):
+        return None, None
+    read = recorded_field(usage, "cached_input_tokens", "cache_read_input_tokens", "cacheReadTokens", "cacheRead", "cached_tokens")
+    write = recorded_field(usage, "cache_creation_input_tokens", "cacheWriteTokens", "cacheWrite")
+    if read is None:
+        read = recorded_field(usage.get("cache"), "read")
+    if write is None:
+        write = recorded_field(usage.get("cache"), "write")
+    for key in ("prompt_tokens_details", "input_tokens_details", "inputTokensDetails"):
+        if read is None:
+            read = recorded_field(usage.get(key), "cached_tokens", "cacheReadTokens")
+    return read, write
+
+
 def usage_tokens(usage, style="standard"):
     if not isinstance(usage, dict):
         return (0, 0, 0, 0)
     i = first_number(usage, "input_tokens", "prompt_tokens", "inputTokens", "input")
     o = first_number(usage, "output_tokens", "completion_tokens", "outputTokens", "output")
-    cache = usage.get("cache") if isinstance(usage.get("cache"), dict) else {}
-    read = first_number(usage, "cached_input_tokens", "cache_read_input_tokens", "cacheReadTokens", "cacheRead")
-    write = first_number(usage, "cache_creation_input_tokens", "cacheWriteTokens", "cacheWrite")
-    read = read or number(cache.get("read"))
-    write = write or number(cache.get("write"))
-    details = usage.get("prompt_tokens_details") or usage.get("inputTokensDetails") or {}
-    if isinstance(details, dict):
-        read = read or first_number(details, "cached_tokens", "cacheReadTokens")
+    read, write = usage_cache_parts(usage)
+    read, write = read or 0, write or 0
     total = first_number(usage, "total_tokens", "totalTokens", "total")
     if total <= 0:
         # Anthropic/Claude and OpenCode split cache out; OpenAI and Codex include it in input.
@@ -175,6 +186,12 @@ def event(identity, session, timestamp, model="", provider="", usage=None, style
           duration=None, ttft=None, status=None, status_code=None, started_at=None,
           record_basis="usage_record", dedup_key=None):
     i, o, cache, total = usage_tokens(usage, style)
+    cache_read, cache_write = usage_cache_parts(usage)
+    exclusive_cache = style in ("claude", "opencode", "minimax", "dsh")
+    input_count = recorded_field(usage, "input_tokens", "prompt_tokens", "inputTokens", "input")
+    uncached_input = input_count
+    if not exclusive_cache:
+        uncached_input = max(0, i - cache_read) if input_count is not None and cache_read is not None else None
     exact = total
     if total <= 0 and estimated:
         total, i, o = estimated, input_estimate, output_estimate
@@ -190,6 +207,9 @@ def event(identity, session, timestamp, model="", provider="", usage=None, style
                model=safe_label(model, "未记录模型"), provider=safe_label(provider, "未记录供应商"),
                tokens=total, exact_tokens=exact, estimated_tokens=total if not exact else 0,
                input_tokens=i, output_tokens=o, cached_tokens=cache,
+               cache_read_tokens=cache_read, cache_write_tokens=cache_write,
+               uncached_input_tokens=uncached_input,
+               cache_samples=int(cache_read is not None and uncached_input is not None),
                requests=requests, failures=int(resolved == "failed"), outcome=resolved,
                request_duration_ms=wall, first_content_ms=first, observed_output_tokens=output,
                request_started_at=precise_timestamp(started_at), status_code=code,
@@ -226,6 +246,7 @@ def json_lines(path):
 def codex_file(path):
     records = []
     session, previous, previous_output_known = path.stem, None, False
+    previous_cache = (None, None)
     model, provider = "", ""
     for index, item in enumerate(json_lines(path)):
         payload = item.get("payload") or {}
@@ -243,12 +264,21 @@ def codex_file(path):
         current, last = info.get("total_token_usage"), info.get("last_token_usage")
         current_tokens = usage_tokens(current, "codex") if isinstance(current, dict) else None
         current_output_known = recorded_field(current, "output_tokens", "completion_tokens", "outputTokens", "output") is not None
+        current_cache = usage_cache_parts(current)
         if current_tokens is not None and current_tokens == previous:
+            previous_cache = current_cache
             previous_output_known = previous_output_known or current_output_known
             continue
         if current_tokens is not None and previous is not None and current_tokens[3] >= previous[3]:
             values = [max(0, a - b) for a, b in zip(current_tokens, previous)]
             increment = dict(zip(("input_tokens", "output_tokens", "cached_input_tokens", "total_tokens"), values))
+            increment.pop("cached_input_tokens")
+            for key, now_value, old_value, last_value in zip(
+                    ("cached_input_tokens", "cache_creation_input_tokens"), current_cache, previous_cache, usage_cache_parts(last)):
+                if now_value is not None and old_value is not None and now_value >= old_value:
+                    increment[key] = now_value - old_value
+                elif last_value is not None:
+                    increment[key] = last_value
             output_known = current_output_known and previous_output_known
         elif isinstance(last, dict) and usage_tokens(last)[3] > 0:
             increment = dict(last)
@@ -262,7 +292,7 @@ def codex_file(path):
             for key in ("output_tokens", "completion_tokens", "outputTokens", "output"):
                 increment.pop(key, None)
         if current_tokens is not None:
-            previous, previous_output_known = current_tokens, current_output_known
+            previous, previous_output_known, previous_cache = current_tokens, current_output_known, current_cache
         if usage_tokens(increment)[3] <= 0:
             continue
         identity = "%s:%s:%s" % (session, item.get("timestamp", index), json.dumps(current or increment, sort_keys=True))
@@ -681,13 +711,15 @@ def aggregate(records, source, source_key, files, errors=0):
         if row["date"]:
             buckets.append(days.setdefault(row["date"], blank_bucket()))
         for bucket in buckets:
-            for field in METRICS:
-                bucket[field] += row[field]
             bucket["_sessions"].add(row["session"])
             key = (row["model"], row["provider"])
             model = bucket["models"].setdefault(key, dict.fromkeys(METRICS, 0.0))
             for field in METRICS:
-                model[field] += row[field]
+                if field in ("cache_read_tokens", "uncached_input_tokens") and not row["cache_samples"]:
+                    continue
+                value = row[field] or 0
+                bucket[field] += value
+                model[field] += value
     def finish(bucket):
         bucket["sessions"] = len(bucket.pop("_sessions"))
         bucket["models"] = [dict(model=k[0], provider=k[1], **v) for k, v in sorted(bucket["models"].items())]
@@ -710,7 +742,7 @@ def aggregate(records, source, source_key, files, errors=0):
                 first_content_records=sum(r.get("first_content_ms") is not None for r in unique.values()),
                 usage_records=sum(bool(r.get("usage_recorded")) for r in unique.values()),
                 has_usage=any(r.get("usage_recorded") or r["estimated_tokens"] > 0 for r in unique.values()),
-                _records=[{k: v for k, v in r.items() if k not in METRICS or v != 0}
+                _records=[{k: v for k, v in r.items() if k not in METRICS or v != 0 or k in ("cache_read_tokens", "uncached_input_tokens")}
                           for r in unique.values()],
                 requests_basis="模型用量记录数；日志事件未必与 HTTP 请求或用户轮次一一对应")
 

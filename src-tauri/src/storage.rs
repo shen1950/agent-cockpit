@@ -996,7 +996,7 @@ pub fn migrate(target_raw: &str) -> Value {
     let old_s = old.to_string_lossy().to_string();
     let new_s = target.to_string_lossy().to_string();
     let fixed = rewrite_json_under(&target.join("instances"), &old_s, &new_s)
-        + ["config.json", "inventory.json", "apikeys.json", "perks.json", "vault.json"]
+        + ["config.json", "inventory.json", "discovery-state.json", "discovery-rules.json", "apikeys.json", "perks.json", "vault.json"]
             .iter()
             .map(|f| rewrite_json_at(&target.join(f), &old_s, &new_s))
             .sum::<usize>();

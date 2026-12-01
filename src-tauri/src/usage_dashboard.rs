@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod machine_requests;
 static REQUEST_SCAN: AtomicBool = AtomicBool::new(false);
 
+/// 采集周期（秒）。本机账号档案合计四十多万个文件，一轮全扫要 5 秒以上；
+/// 15 秒一轮等于让空载 CPU 常驻在一颗核上。60 秒一轮足够反映用量变化。
+pub const COLLECT_INTERVAL_SEC: f64 = 60.0;
+
 #[derive(Default)]
 struct Cache {
     document: Value,
@@ -209,7 +213,9 @@ fn decorate(mut trend: Value, app: &str, name: &str, instance: &str, id: &str) -
 }
 
 const METRICS: &[&str] = &["tokens", "exact_tokens", "estimated_tokens", "input_tokens", "output_tokens",
-    "cached_tokens", "requests", "failures", "timed_output_tokens", "duration_ms", "timing_samples", "ttft_ms", "ttft_samples"];
+    "cached_tokens", "cache_read_tokens", "cache_write_tokens", "uncached_input_tokens", "cache_samples",
+    "requests", "failures", "timed_output_tokens", "duration_ms", "timing_samples", "ttft_ms", "ttft_samples",
+    "cost_usd", "cost_priced_requests", "cost_unpriced_requests"];
 #[derive(Default)]
 struct Bucket {
     values: BTreeMap<String, f64>,
@@ -223,6 +229,9 @@ impl Bucket {
             record["provider"].as_str().unwrap_or("未记录供应商").to_string());
         let model_values = self.models.entry(model).or_default();
         for key in METRICS {
+            if matches!(*key, "cache_read_tokens" | "uncached_input_tokens") && number(&record["cache_samples"]) == 0.0 {
+                continue;
+            }
             let n = number(&record[*key]);
             *self.values.entry((*key).into()).or_default() += n;
             *model_values.entry((*key).into()).or_default() += n;
@@ -322,7 +331,9 @@ fn prepare_narrow_views(sources: &mut [Value]) {
         let (history, coverage) = app_history.remove(&index).unwrap_or_else(|| (Vec::new(),json!({"timed_events":0,"without_time_events":0})));
         source["app_historical_5m"] = json!(history);
         source["app_historical_coverage"] = coverage;
-        source["source_days"] = source["days"].clone();
+        source["source_days"] = if source["id"].as_str().is_some_and(|id| id.ends_with("|proxy-ledger")) {
+            json!(finished.get(&index).cloned().unwrap_or_default())
+        } else { source["days"].clone() };
         source["source_status"] = source["status"].clone();
         source["app_days"] = json!(finished.remove(&index).unwrap_or_default());
         source["app_status"] = json!(if original > 0 && retained.get(&index).copied().unwrap_or(0) == 0 { "duplicate" } else { "ready" });
@@ -439,7 +450,7 @@ fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, Str
             // Same canonical directory, including junction aliases, is counted once.
             let mut local_error = None;
             let local = if let Some(t) = profiles.get(&key).cloned() { Some(t) }
-                else { match crate::usage::collect_with_error(if app.id == "codex-desktop" { "chatgpt" } else { &app.id }, &dir.to_string_lossy()) {
+                else { match crate::usage::collect_with_records(if app.id == "codex-desktop" { "chatgpt" } else { &app.id }, &dir.to_string_lossy()) {
                     Ok(t) => t,
                     Err(reason) => {
                         profile_errors.insert(key.clone(), reason.clone());
@@ -536,7 +547,7 @@ fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, Str
     ] {
         let dir=crate::registry::home().join(relative);
         if !dir.is_dir() || sources.iter().any(|s|s["app_id"]==app && s["source_key"].as_str().is_some_and(|p|path_key(Path::new(p))==path_key(&dir))){continue;}
-        match crate::usage::collect_with_error(app,&dir.to_string_lossy()) {
+        match crate::usage::collect_with_records(app,&dir.to_string_lossy()) {
             Ok(Some(trend)) if trend["_records"].as_array().is_some_and(|r|!r.is_empty())=>{
                 let id=format!("{app}|{}",trend["source_key"].as_str().unwrap_or(relative));
                 let has_tokens=number(&trend["total"])>0.0;
@@ -679,7 +690,7 @@ pub fn snapshot(force: bool) -> Value {
     };
     {
         let c = cache().lock().unwrap();
-        if !force && now() - c.sampled_at < 15.0 { return c.document.clone(); }
+        if !force && now() - c.sampled_at < COLLECT_INTERVAL_SEC { return c.document.clone(); }
     }
     let (sources, profiles, profile_errors, requests) = collect_sources();
     let timestamp = now();
@@ -738,7 +749,8 @@ pub fn snapshot(force: bool) -> Value {
 /// Read cached whole-machine metadata; collection runs asynchronously, never in the IPC read.
 pub fn requests_snapshot(gateway: Value) -> Value {
     let (frame, sampled)={let c=cache().lock().unwrap();(c.requests.clone(),c.sampled_at)};
-    if now()-sampled>=15.0 && REQUEST_SCAN.compare_exchange(false,true,Ordering::AcqRel,Ordering::Relaxed).is_ok() {
+    // 触发条件跟采集周期一致：接口每 4 秒被调一次，按 15 秒判断等于每轮都拉后台采集。
+    if now()-sampled>=COLLECT_INTERVAL_SEC && REQUEST_SCAN.compare_exchange(false,true,Ordering::AcqRel,Ordering::Relaxed).is_ok() {
         if std::thread::Builder::new().name("machine-usage-refresh".into()).spawn(||{
             let _=std::panic::catch_unwind(||snapshot(false));REQUEST_SCAN.store(false,Ordering::Release);
         }).is_err(){REQUEST_SCAN.store(false,Ordering::Release);}
@@ -748,14 +760,14 @@ pub fn requests_snapshot(gateway: Value) -> Value {
 
 pub fn trend_for(app: &str, dir: &str) -> Option<Value> {
     if dir.trim().is_empty() { return None; }
-    cache().lock().ok()?.profiles.get(&profile_key(app, Path::new(dir))).cloned()
+    CACHE.get()?.lock().ok()?.profiles.get(&profile_key(app, Path::new(dir))).cloned()
 }
 
 /// Separate actual read failures from the absence of usage records. Returned
 /// messages contain no local paths, credentials, or conversation text.
 pub fn error_for(app: &str, dir: &str) -> Option<String> {
     if dir.trim().is_empty() { return None; }
-    cache().lock().ok()?.profile_errors.get(&profile_key(app, Path::new(dir))).cloned()
+    CACHE.get()?.lock().ok()?.profile_errors.get(&profile_key(app, Path::new(dir))).cloned()
 }
 pub fn reason_for(app: &str, dir: &str) -> String {
     error_for(app, dir).unwrap_or_else(|| unavailable_reason(app).to_string())
@@ -766,7 +778,7 @@ pub fn watch() {
     std::thread::sleep(std::time::Duration::from_secs(12));
     loop {
         snapshot(false);
-        std::thread::sleep(std::time::Duration::from_secs(15));
+        std::thread::sleep(std::time::Duration::from_secs(COLLECT_INTERVAL_SEC as u64));
     }
 }
 

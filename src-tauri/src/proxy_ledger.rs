@@ -27,52 +27,36 @@ pub fn ledger_path() -> std::path::PathBuf {
     crate::registry::base_dir().join("gateway-usage.jsonl")
 }
 
-fn number(v: &Value) -> f64 {
-    v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(0.0)
-}
-
 /// 每条调用一行记录，形状与 usage-local.py 聚合出的事件一致，
 /// 这样 `usage_dashboard` 的去重/按日分桶逻辑可以原样复用。
 pub fn records() -> Vec<Value> {
     let Ok(file) = fs::File::open(ledger_path()) else { return Vec::new(); };
+    let settings = crate::gateway_dispatch::load().ok();
     let mut out = Vec::new();
     for (index, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
         // 账本是追加写；进程被杀可能留下半行，坏行跳过即可，不能让整本失效。
-        let Ok(call) = serde_json::from_str::<Value>(&line) else { continue; };
-        let model = call["model"].as_str().unwrap_or("");
+        let Ok(call) = serde_json::from_str::<crate::gateway_cost::Call>(&line) else { continue; };
+        let model = &call.model;
         let Some((owner, bare)) = model.split_once('/') else { continue; };
         let owner = owner.trim();
         if owner.is_empty() || bare.trim().is_empty() {
             continue;
         }
-        let Some(usage) = call["usage"].as_object() else { continue; };
-        let input = number(&usage["input"]);
-        let output = number(&usage["output"]);
-        let cache_read = number(&usage["cache_read"]);
-        let cache_write = number(&usage["cache_write"]);
-        let tokens = input + output + cache_read + cache_write;
-        if tokens <= 0.0 {
-            continue;
-        }
-        let ts = call["ts"].as_i64().unwrap_or(0);
-        let Some(stamp) = chrono::Local.timestamp_opt(ts, 0).single() else { continue; };
-        out.push(json!({
+        let Some(stamp) = chrono::Local.timestamp_opt(call.ts, 0).single() else { continue; };
+        let mut record = call.metrics(settings.as_ref());
+        let metadata = json!({
             "id": format!("gateway-{index}"),
             "session": format!("gateway-{}", stamp.format("%Y-%m-%d")),
             "date": stamp.format("%Y-%m-%d").to_string(),
-            "timestamp": ts as f64,
+            "timestamp": call.ts,
             "model": bare.trim(),
             "provider": owner,
             "app_id": app_for_owner(owner),
-            "tokens": tokens,
-            // 反代拿到的是上游自己回报的 usage，不是按文本估的。
-            "exact_tokens": tokens,
-            "estimated_tokens": 0.0,
-            "input_tokens": input,
-            "output_tokens": output,
-            "cached_tokens": cache_read + cache_write,
-            "requests": 1.0,
-        }));
+            "requests": 1, "estimated_tokens": 0, "request_started_at": call.ts,
+            "record_basis": "gateway_ledger",
+        });
+        record.as_object_mut().unwrap().extend(metadata.as_object().unwrap().clone());
+        out.push(record);
     }
     out
 }

@@ -28,7 +28,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const APP: &str = "antigravity";
-static LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static LOCK: Mutex<()> = Mutex::new(());
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -69,7 +69,8 @@ fn plain(path: &Path) -> Result<(), String> {
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Antigravity 数据路径无效".into());
     }
-    if path.ancestors().any(reg::is_reparse_point) {
+    // 同上：整体搬家产生的入口链接放行，指向档案库内部的联接仍视为串号残留。
+    if path.ancestors().any(|p| reg::is_reparse_point(p) && !reg::is_relocation_link(p)) {
         return Err("Antigravity 数据目录包含旧链接，请保留资料后单独处理".into());
     }
     Ok(())

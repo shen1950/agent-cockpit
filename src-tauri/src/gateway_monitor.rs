@@ -1,5 +1,6 @@
 //! Bounded, process-local request telemetry. Never stores bodies, keys, URLs or accounts.
 use serde_json::{json, Value};
+use crate::gateway_cost::Call;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{atomic::{AtomicU64, Ordering}, Mutex, OnceLock};
 use std::time::Instant;
@@ -8,7 +9,7 @@ const RECENT_LIMIT: usize = 500;
 const ACTIVE_LIMIT: usize = 128;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
-struct Store { active: BTreeMap<u64, Entry>, recent: VecDeque<Value>, omitted: u64 }
+struct Store { active: BTreeMap<u64, Entry>, recent: VecDeque<(Value, Option<Call>)>, omitted: u64 }
 fn store() -> &'static Mutex<Store> {
     static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(Store::default()))
@@ -53,12 +54,15 @@ impl Observation {
         entry.first_content_ms = Some(entry.start.elapsed().as_secs_f64()*1000.0);
         if let Ok(mut state) = store().lock() { state.active.insert(entry.id, entry.clone()); }
     }
-    pub fn finish(&mut self, status: Option<u16>, outcome: &str, output: Option<u64>) {
+    pub(crate) fn first_content_ms(&self) -> Option<f64> {
+        self.entry.as_ref().and_then(|entry| entry.first_content_ms)
+    }
+    pub fn finish(&mut self, status: Option<u16>, outcome: &str, call: Option<&Call>) {
         let Some(entry) = self.entry.take() else { return; };
         if let Ok(mut state) = store().lock() {
             state.active.remove(&entry.id);
-            let row = entry.view(entry.start.elapsed().as_secs_f64()*1000.0, status, outcome, output);
-            state.recent.push_front(row);
+            let row = entry.view(entry.start.elapsed().as_secs_f64()*1000.0, status, outcome, call.and_then(Call::output));
+            state.recent.push_front((row, call.cloned()));
             state.recent.truncate(RECENT_LIMIT);
         }
     }
@@ -105,8 +109,21 @@ fn raw_snapshot() -> Value {
     let Ok(state) = store().lock() else { return json!({"available":false,"reason":"请求监测暂不可用"}); };
     let active:Vec<Value> = state.active.values().rev().map(|entry|
         entry.view(entry.start.elapsed().as_secs_f64()*1000.0,None,"in_progress",None)).collect();
+    let recent = state.recent.clone();
+    let omitted = state.omitted;
+    drop(state);
+    let settings = crate::gateway_dispatch::load().ok();
+    let recent: Vec<Value> = recent.into_iter().map(|(mut row, call)| {
+        if let Some(call) = call {
+            let fields = call.metrics(settings.as_ref());
+            for key in ["cost_usd","cost_status","uncached_input_tokens","cache_read_tokens","outcome"] {
+                row[key] = fields[key].clone();
+            }
+        } else { row["cost_status"] = json!("missing_usage"); }
+        row
+    }).collect();
     json!({"available":true,"generated_at":chrono::Utc::now().timestamp_millis() as f64/1000.0,
-        "active":active,"recent":state.recent,"retention_limit":RECENT_LIMIT,"omitted":state.omitted,
+        "active":active,"recent":recent,"retention_limit":RECENT_LIMIT,"omitted":omitted,
         "scope":"gateway","persistence":"process"})
 }
 
@@ -149,12 +166,34 @@ mod tests {
         assert!(is_terminal(&json!({"type":"response.completed"})));
         assert!(is_terminal(&json!({"type":"message_stop"})));
     }
+    #[test] fn recent_gateway_rows_use_the_same_usage_evidence_as_history() {
+        let id = "fixture/cache-accounting";
+        let call: Call = serde_json::from_value(json!({"model":id,"ts":100,"outcome":"completed",
+            "usage":{"input":0,"input_reported":true,"output":3,"cache_read":100,"cache_write":0}})).unwrap();
+        let mut settings = crate::gateway_dispatch::Settings::default();
+        settings.prices.insert(id.to_string(),crate::gateway_cost::Rates {
+            input:2.0, output:4.0, cache_read:Some(1.0), cache_write:None
+        });
+        let history = call.metrics(Some(&settings));
+        assert_eq!(history["uncached_input_tokens"],0);
+        assert_eq!(history["cache_samples"],1);
+        assert_eq!(history["cost_usd"],112.0/1e6);
+        let mut observation = Observation::begin(id).unwrap();
+        let req_id = observation.entry.as_ref().unwrap().id;
+        observation.finish(Some(200),"completed",Some(&call));
+        let snapshot = raw_snapshot();
+        let row = snapshot["recent"].as_array().unwrap().iter().find(|r| r["id"] == req_id).unwrap();
+        for key in ["uncached_input_tokens","cache_read_tokens","output_tokens","outcome"] {
+            assert_eq!(row[key],history[key]);
+        }
+        assert!(row.get("cost_status").is_some());
+    }
     #[test] fn finish_is_idempotent_and_does_not_leak_active_requests() {
         let mut observation=Observation::begin("test-monitor/model").unwrap();
         let id=observation.entry.as_ref().unwrap().id;
-        observation.first_content(); observation.finish(Some(429),"failed",None); observation.finish(Some(200),"completed",Some(1));
+        observation.first_content(); observation.finish(Some(429),"failed",None); observation.finish(Some(200),"completed",None);
         let state=store().lock().unwrap(); assert!(!state.active.contains_key(&id));
-        let rows:Vec<_>=state.recent.iter().filter(|row|row["id"]==id).collect();
+        let rows:Vec<_>=state.recent.iter().map(|(row,_)|row).filter(|row|row["id"]==id).collect();
         assert_eq!(rows.len(),1); assert_eq!(rows[0]["status_code"],429);
     }
 }

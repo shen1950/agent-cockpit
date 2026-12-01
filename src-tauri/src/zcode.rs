@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const APP: &str = "zcode";
-static LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static LOCK: Mutex<()> = Mutex::new(());
 type Signature = (Option<SystemTime>, u64);
 static IDENTITY: OnceLock<Mutex<Option<(Signature, Value)>>> = OnceLock::new();
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
@@ -23,7 +23,11 @@ fn plain(path: &Path) -> Result<(), String> {
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("ZCode 数据路径无效".into());
     }
-    if path.ancestors().any(reg::is_reparse_point) { return Err("ZCode 数据目录包含旧链接，请保留资料后单独处理".into()); }
+    // 整体搬家留下的入口链接（目标在档案库之外）照常读写；只有指向档案库内部的联接
+    // 才可能是串号残留，继续拦。
+    if path.ancestors().any(|p| reg::is_reparse_point(p) && !reg::is_relocation_link(p)) {
+        return Err("ZCode 数据目录包含旧链接，请保留资料后单独处理".into());
+    }
     Ok(())
 }
 fn helper(request: Value) -> Result<Value, String> {

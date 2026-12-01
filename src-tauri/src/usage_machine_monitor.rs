@@ -19,7 +19,7 @@ fn normalize(record: &Value, source: &Value, now: f64) -> Value {
     let identity = record["dedup_key"].as_str().map(str::to_string).unwrap_or_else(||format!("{}:{}",record["session"],record["id"]));
     let at = num(&record["request_started_at"]).or_else(||num(&record["timestamp"]));
     let mut outcome = record["outcome"].as_str().unwrap_or(if num(&record["failures"]).unwrap_or(0.0)>0.0 {"failed"} else {"recorded"});
-    if !matches!(outcome,"completed"|"failed"|"cancelled"|"interrupted"|"in_progress"|"recorded") {outcome="recorded";}
+    if !matches!(outcome,"completed"|"failed"|"cancelled"|"interrupted"|"in_progress"|"recorded"|"unverified") {outcome="recorded";}
     let mut duration = num(&record["request_duration_ms"]).or_else(|| if num(&record["timing_samples"]).unwrap_or(0.0)>0.0 {num(&record["duration_ms"])} else {None});
     let first = num(&record["first_content_ms"]).or_else(|| if num(&record["ttft_samples"]).unwrap_or(0.0)>0.0 {num(&record["ttft_ms"])} else {None});
     if outcome=="in_progress" {
@@ -42,6 +42,10 @@ fn normalize(record: &Value, source: &Value, now: f64) -> Value {
         "time_basis":if num(&record["request_started_at"]).is_some(){"client_request_start"}else{"log_record_time"},
         "duration_ms":duration,"first_content_ms":first,"output_tokens":output,
         "input_tokens":if record["usage_recorded"]==true{num(&record["input_tokens"])}else{None},
+        "cached_tokens":num(&record["cached_tokens"]),"cache_read_tokens":num(&record["cache_read_tokens"]),
+        "uncached_input_tokens":num(&record["uncached_input_tokens"]),
+        "cost_usd":num(&record["cost_usd"]),
+        "cost_status":if ledger {record["cost_status"].as_str().unwrap_or("missing_usage")} else {"local"},
         "exact_tokens":num(&record["exact_tokens"]),"estimated_tokens":num(&record["estimated_tokens"]),
         "outcome":outcome,"status_code":num(&record["status_code"]).filter(|n|(100.0..=599.0).contains(n)),
         "record_basis":label(&record["record_basis"],if ledger{"gateway_ledger"}else{"usage_record"}),
@@ -81,7 +85,7 @@ pub(super) fn from_sources(sources: &mut [Value], now: f64) -> Value {
     let (active,recent):(Vec<_>,Vec<_>)=global.into_iter().partition(|row|row["outcome"]=="in_progress");
     json!({"scope":"machine","available":true,"sampled_at":now,"generated_at":now,
         "active":active,"recent":recent,"by_source":by_source,"by_app":by_app,"coverage":coverage,
-        "retention_limit":RETAINED,"per_source_limit":PER_SOURCE,"local_poll_seconds":15})
+        "retention_limit":RETAINED,"per_source_limit":PER_SOURCE,"local_poll_seconds":super::COLLECT_INTERVAL_SEC})
 }
 pub(super) fn with_gateway(mut local: Value, gateway: Value, now: f64) -> Value {
     if !local.is_object(){local=json!({"scope":"machine","available":false,"active":[],"recent":[],"coverage":[],"reason":"正在读取整机客户端日志与请求库"});}

@@ -7,6 +7,8 @@
 //
 // 读一次要走 agenthub 子进程（约 1 秒，还要打服务端），所以不能放在每次界面刷新里，
 // 改成后台按 TTL 刷、界面只拿缓存。
+#[path = "xiaoai.rs"]
+pub(crate) mod xiaoai;
 use crate::local_quota;
 use crate::registry;
 use serde_json::{json, Value};
@@ -37,6 +39,7 @@ fn put(app_id: &str, v: Value) {
 
 /// 真读一次：走该产品当前的默认档案目录（换号后它就是现在挂着的那个账号）。
 pub fn read(app_id: &str) -> Value {
+    if xiaoai::supports(app_id) { return xiaoai::read(app_id); }
     // Antigravity 2.0 登录态在 Windows 凭据管理器（gemini:antigravity），不在 state.vscdb——
     // 走 agenthub 读到的还是旧壳那份，会认错号。这里直读凭据管理器。
     if app_id == crate::antigravity::APP {

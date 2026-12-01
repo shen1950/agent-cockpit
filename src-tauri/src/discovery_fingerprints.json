@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "xiaomi-super-xiaoai",
+      "match_names": ["超级小爱", "小爱同学", "XiaoAI"],
+      "match_exes": ["hyperConnect.exe", "xiaoai.exe"],
+      "category": "ai",
+      "reason": "小爱入口名称与共享宿主可执行文件同时精确匹配"
+    }
+  ]
+}

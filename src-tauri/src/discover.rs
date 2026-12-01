@@ -20,6 +20,9 @@ const AI_HINTS: &[&str] = &[
     // config 的 `ai_roots` 之后，没登记过安装根的老配置就断了这条路，于是装到非默认
     // 盘的小浣熊在盘点和详情页都报「未找到可执行文件」。留关键词兜底，不依赖配置。
     "raccoon", "浣熊",
+    // 超级小爱可能由 hyperConnect.exe 承载，不能只按可执行文件名识别。
+    // 只加入产品名，不加入 xiaomi/小米，避免把互联服务、电脑管家等一并收录。
+    "小爱", "xiaoai",
 ];
 
 /// 这些一律排除（许可证工具、卸载器、云盘/同步类不算 Agent）
@@ -86,7 +89,19 @@ pub(crate) fn is_ai(name: &str, exe: &str) -> bool {
     is_ai_in(name, exe, &ai_install_roots())
 }
 
-/// Electron/Chromium 判定：同目录有 resources.pak / locales 才能用 --user-data-dir 隔离
+/// 小爱可与小米互联服务共用宿主和用户数据。Chromium 文件特征只能确认壳，
+/// 不能证明它支持独立账号；只做程序收录，不猜测/接管其共享档案。
+pub(crate) fn is_xiaoai(name: &str, exe: &str) -> bool {
+    let hay = format!("{} {}", name, exe).to_lowercase();
+    ["小爱", "xiaoai"].iter().any(|s| hay.contains(s))
+}
+
+pub(crate) fn can_auto_isolate(name: &str, exe: &str, chromium: bool) -> bool {
+    chromium && !is_xiaoai(name, exe)
+}
+
+/// Electron/Chromium 判定：同目录有 resources.pak / locales 代表 Chromium 壳，
+/// 是否能隔离还需要产品级保护规则（见 can_auto_isolate）。
 pub(crate) fn is_chromium(exe: &Path) -> bool {
     let dir = match exe.parent() {
         Some(d) => d,
@@ -188,38 +203,10 @@ pub(crate) fn claimed_by_manual(skip: &HashSet<String>, name: &str, exe: &str) -
         || skip.contains(&norm_path(exe))
 }
 
-/// 扫一遍开始菜单，返回去重后的 AI 程序（不含已手工适配的）
+/// 关键词仅保留为旧接口兼容；实际发现不再用名称白名单提前过滤。
+/// 未知程序进入本地审核区，确定收录后也不自动接管档案或猜测隔离能力。
 pub fn discover(skip_exe_names: &HashSet<String>) -> Vec<AppDef> {
-    let mut seen_targets: HashSet<String> = HashSet::new();
-    let mut result: Vec<AppDef> = Vec::new();
-    for (name, exe) in crate::inventory::discovery_candidates() {
-        let (name, exe) = (name.as_str(), exe.as_str());
-        if name.is_empty() || exe.is_empty() || !Path::new(exe).exists() {
-            continue;
-        }
-        // 手工适配过的（名称/主 exe 文件名/解析后的绝对路径任一命中）不再重复收录
-        if claimed_by_manual(skip_exe_names, name, exe) {
-            continue;
-        }
-        if !seen_targets.insert(exe.to_lowercase()) {
-            continue;
-        }
-        let chromium = is_chromium(Path::new(exe));
-        result.push(AppDef {
-            id: format!("auto-{}", slug(name)),
-            name: name.to_string(),
-            kind: if chromium { "electron" } else { "plain" }.to_string(),
-            exes: vec![exe.to_string()],
-            env: String::new(),
-            discovered: true,
-            isolatable: chromium,
-            profile: detect_profile(name),
-            first_seen: 0,
-            seen: false,
-        });
-    }
-    result.sort_by(|a, b| a.name.cmp(&b.name));
-    result
+    crate::inventory::discovery_apps(skip_exe_names)
 }
 
 #[cfg(test)]
@@ -288,6 +275,48 @@ mod tests {
             r"E:\Apps\@raccoonoffice-desktop\Uninstall 商汤小浣熊.exe",
             none
         ));
+    }
+
+    #[test]
+    fn xiaoai_is_recognized_without_install_roots() {
+        let none: &[PathBuf] = &[];
+        // 本机小爱窗口实际由小米互联的 hyperConnect.exe 承载；必须按快捷方式名命中。
+        assert!(is_ai_in(
+            "超级小爱",
+            r"C:\Program Files\MI\HyperConnect\2.0.4.577\hyperConnect.exe",
+            none
+        ));
+        assert!(is_ai_in("小爱同学", r"E:\Apps\Assistant\Assistant.exe", none));
+        assert!(is_ai_in("Super XiaoAI", r"E:\Apps\Assistant\Assistant.exe", none));
+        assert!(is_ai_in("Assistant", r"E:\Apps\XiaoAI\XIAOAI.exe", none));
+    }
+
+    #[test]
+    fn xiaoai_does_not_collect_xiaomi_companions_or_uninstallers() {
+        let none: &[PathBuf] = &[];
+        for (name, exe) in [
+            ("小米互联服务", r"C:\Program Files\MI\HyperConnect\2.0.4.577\hyperConnect.exe"),
+            ("小米电脑管家", r"C:\Program Files\MI\XiaomiPCManager\Launch.exe"),
+            ("小米云服务", r"C:\Program Files\MI\Xiaomi Cloud\小米云服务.exe"),
+            ("Uninstall 超级小爱", r"E:\Apps\XiaoAI\Uninstall.exe"),
+            ("超级小爱", r"E:\Apps\XiaoAI\updater.exe"),
+        ] {
+            assert!(!is_ai_in(name, exe, none), "不应收录 {name}: {exe}");
+        }
+    }
+
+    #[test]
+    fn xiaoai_shared_host_never_implies_account_isolation() {
+        let host = r"C:\Program Files\MI\HyperConnect\2.0.4.577\hyperConnect.exe";
+        assert!(is_xiaoai("超级小爱", host));
+        assert!(is_xiaoai("Assistant", r"E:\Apps\XIAOAI\XiaoAI.exe"));
+        assert!(!is_xiaoai("小米互联服务", host));
+        // 即便宿主有 Chromium 特征，也不能据此注入隔离参数。
+        assert!(!can_auto_isolate("超级小爱", host, true));
+        assert!(!can_auto_isolate("XiaoAI", host, true));
+        assert!(!can_auto_isolate("超级小爱", host, false));
+        assert!(can_auto_isolate("Other AI", r"E:\Apps\OtherAI.exe", true));
+        assert!(!can_auto_isolate("Other AI", r"E:\Apps\OtherAI.exe", false));
     }
 
     #[test]

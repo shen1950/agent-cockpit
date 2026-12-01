@@ -671,12 +671,15 @@ mod tests {
     #[test] fn batch_destinations_are_distinct_and_cannot_escape_their_root(){assert_eq!(batch_names("import",2).unwrap(),vec!["import-01","import-02"]);assert!(batch_names("../outside",2).is_err());assert!(batch_names("",1).is_err());}
     #[test] fn instance_matching_does_not_claim_neighbor_or_default_accounts(){
         let m=json!({"data_dir":"C:/managed/account"});
-        let snap=HashMap::from([(1,procs::ProcInfo{name:"chatgpt.exe".into(),cmdline:"chatgpt.exe --user-data-dir=C:\\managed\\account".into()}),(2,procs::ProcInfo{name:"chatgpt.exe".into(),cmdline:"chatgpt.exe --user-data-dir=C:\\managed\\account two".into()}),(3,procs::ProcInfo{name:"chatgpt.exe".into(),cmdline:"chatgpt.exe".into()}),(4,procs::ProcInfo{name:"chatgpt.exe".into(),cmdline:String::new()})]);
+        let process = |cmdline| procs::ProcInfo {
+            name: "chatgpt.exe".into(), cmdline, profile: None, independent: false, started: 0,
+        };
+        let snap=HashMap::from([(1,process("chatgpt.exe --user-data-dir=C:\\managed\\account".into())),(2,process("chatgpt.exe --user-data-dir=C:\\managed\\account two".into())),(3,process("chatgpt.exe".into())),(4,process(String::new()))]);
         assert_eq!(instance_pids(&m,&snap),vec![1]);
         assert_eq!(profile_arg("chatgpt.exe --user-data-dir=\"C:\\has spaces\\a\" --type=renderer").as_deref(),Some("c:/has spaces/a"));
         let native=json!({"data_dir":native_profile().unwrap().to_string_lossy()});assert_eq!(instance_pids(&native,&snap),vec![3]);
         assert_eq!(profile_arg("chatgpt.exe --user-data-dir \"C:\\has spaces\\a\" --type=renderer").as_deref(),Some("c:/has spaces/a"));
-        let unknown=HashMap::from([(5,procs::ProcInfo{name:"chatgpt.exe".into(),cmdline:"chatgpt.exe --user-data-dir".into()})]);
+        let unknown=HashMap::from([(5,process("chatgpt.exe --user-data-dir".into()))]);
         assert!(instance_pids(&native,&unknown).is_empty());
     }
     fn temp_dir()->PathBuf{let p=std::env::temp_dir().join(format!("agentcockpit-chatgpt-test-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir_all(&p).unwrap();p}

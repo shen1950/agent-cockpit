@@ -143,8 +143,16 @@ impl Quota {
         // account_only 也排除：它的 live_error 说的是"厂商没有余额接口"（解释），
         // 不是"服务端没读成、只剩旧缓存"（警告）——把解释当警告会弹出一句
         // "上面的数字是缓存"对着一个根本没有数字的画面
-        !self.is_usage_only() && !self.is_account_only()
+        !self.is_usage_only() && !self.is_account_only() && !self.is_partial()
             && self.source != "server" && !self.live_error.trim().is_empty()
+    }
+
+    /// 余额**读到了**，只是某一部分（逐笔明细、逐包剩余）不完整。
+    /// 千问办公 / 妙手 / AStudio 用 `source="partial"` 表达这种状态。
+    /// 它的 live_error 是"哪一块没读全"的说明，不是"整份数是旧缓存"的警告——
+    /// 拿它去触发旧缓存横幅，就会出现「余额 849 完全正确、卡片却说读不到服务端」（2026-11-26）。
+    pub fn is_partial(&self) -> bool {
+        self.source == "partial"
     }
 
     /// 令牌过期（要重新登录，或打开一次产品让它自动续期）
@@ -660,6 +668,30 @@ mod tests {
     }
     use super::*;
 
+    /// 「余额读到了、只是明细/逐包不完整」（source="partial"）**不许**被当成旧缓存。
+    /// 2026-11-26 实测：AStudio 的 balance 接口返回 849 完全正确，但逐包摊派与官方余额
+    /// 对不上，agenthub 把「摊派对不上」写进了 live_error —— 卡片于是顶着
+    /// 「⚠ 读不到服务端 · 下面是旧缓存」，而那个数其实是当场的实时值。
+    /// 判据必须落在 source 上，不能只看 live_error 有没有字。
+    #[test]
+    fn partial_reading_is_not_stale() {
+        let mut q = mk_quota("partial", "逐包剩余推算与官方余额没对上（GENERAL_POINTS）");
+        q.left = Some(849.0);
+        assert!(q.is_partial());
+        assert!(!q.is_stale(), "余额是实时读到的，不许标成旧缓存");
+        assert!(q.stale_hint().is_empty(), "不该弹「读不到服务端」那句");
+
+        // 真·旧缓存：source 不是 server/partial，且带着失败原因 → 才算出 stale
+        let stale = mk_quota("local-cache", "TOKEN_EXPIRE");
+        assert!(!stale.is_partial());
+        assert!(stale.is_stale());
+        assert!(stale.token_expired());
+
+        // 读成功且明细齐全：既不 partial 也不 stale
+        let clean = mk_quota("server", "");
+        assert!(!clean.is_partial() && !clean.is_stale());
+    }
+
     /// 只认账号、没有额度数字的店（MiMo/Antigravity/Coze）必须被认出来：
     /// 不认出来的话，界面会把"剩 未给出 / 未给出"当成没读到，更糟的复古做法是填 0
     #[test]
@@ -769,6 +801,41 @@ mod tests {
         );
         assert_eq!(m["quota_detail_stale"], false);
         assert_eq!(m["quota_detail_source"], "server");
+    }
+
+    /// 逐包剩余是推算出来的产品（AStudio）：这一轮摊派对不上账就不给逐笔剩余，
+    /// 上一轮那批推算值**不许**留在卡片上。
+    /// 2026-11-26 实测：卡片一边写「总剩余 749」（官方值，正确），一边在逐档那行写
+    /// 「剩 4,012」（历史推算值），两个数差 4.7 倍，用户没法判断该信哪个。
+    /// agenthub 那边已经改成对账失败就清掉推算值；这里钉住 Rust 侧不会把它搬回来。
+    #[test]
+    fn partial_reading_drops_derived_per_pack_left() {
+        let stored = json!({
+            "quota_source": "server",
+            "quota_detail_source": "server",
+            "quota_live_error": "",
+            "quota_groups": [
+                {"name": "通用积分", "left": 4012.0, "items": [
+                    {"label": "每日登录赠送", "left": 100.0, "total": 100.0, "expires_on": "2026-12-26 15:03"},
+                    {"label": "每日登录赠送", "left": 100.0, "total": 100.0, "expires_on": "2026-12-25 13:22"}]}
+            ]
+        });
+        let mut q = mk_quota("partial", "逐包剩余推算与官方余额没对上（GENERAL_POINTS）");
+        q.left = Some(849.0);
+        q.groups = vec![json!({"name": "通用积分", "left": 849.0, "items": [
+            {"label": "每日登录赠送", "total": 100.0, "expires_on": "2026-12-26 15:03"},
+            {"label": "每日登录赠送", "total": 100.0, "expires_on": "2026-12-25 13:22"}]})];
+        let m = apply(&stored, &q);
+        // 汇总数用官方值，不是历史推算值
+        assert_eq!(m["credits_left"], 849.0, "汇总数该是官方余额");
+        // 逐笔那一层不许把旧推算值搬回来
+        let items = m["quota_groups"][0]["items"].as_array().unwrap();
+        assert!(
+            items.iter().all(|it| it["left"].is_null()),
+            "这一轮没给逐笔剩余，旧的推算值不该复活：{items:?}"
+        );
+        // 也不能因此被标成旧缓存
+        assert_eq!(m["quota_source"], "partial");
     }
 
     /// 条数变少不等于读数变粗：资源包会过期、从列表里消失。

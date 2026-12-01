@@ -104,46 +104,81 @@ fn open_login() -> Value {
 
 // ───────────────────────── 令牌探活（不花积分） ─────────────────────────
 
-static TOKEN_PROBE: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
+// Key the last verification by credential fingerprint. A result from an old
+// login cannot validate the new one, including when the account changes mid-flight.
+static TOKEN_PROBE: Mutex<Option<([u8; 32], Instant, Value)>> = Mutex::new(None);
+static TOKEN_FLIGHT: Mutex<()> = Mutex::new(());
 
-/// 用网关的余额接口验令牌：200 = 活着，顺带把余额带回来。结果缓存 60 秒。
 fn token_check() -> Value {
-    if let Ok(g) = TOKEN_PROBE.lock() {
-        if let Some((at, ref v)) = *g {
-            if at.elapsed() < TOKEN_TTL {
-                return v.clone();
-            }
-        }
-    }
     let tok = token();
-    let v = if tok.is_empty() {
-        json!({ "ok": false, "msg": "没读到登录态（~/.meituan-catpaw/auth.json），打开妙手登录一次" })
-    } else {
-        match ureq::get(&format!("{CREDIT_HOST}/api/gateway/credit/balance"))
-            .timeout(Duration::from_secs(8))
-            .set("X-Auth-Token", &tok)
-            .call()
-        {
-            Ok(r) => {
-                let j: Value = r.into_json().unwrap_or(json!({}));
-                // 实测形状：{"code":0,"data":{"availableCredits":"1166.14",...}}
-                let bal = j["data"]["availableCredits"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .or_else(|| j["data"]["balance"].as_f64())
-                    .or_else(|| j["balance"].as_f64());
-                json!({ "ok": true, "balance": bal })
-            }
-            Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
-                json!({ "ok": false, "msg": "令牌已失效：打开妙手重新登录一次" })
-            }
-            Err(e) => json!({ "ok": Value::Null, "msg": format!("验不了令牌：{e}") }),
-        }
-    };
-    if let Ok(mut g) = TOKEN_PROBE.lock() {
-        *g = Some((Instant::now(), v.clone()));
+    let identity = crate::wbproxy::sha256(tok.as_bytes());
+    let hit = TOKEN_PROBE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .filter(|(key, _, _)| *key == identity)
+        .map(|(_, at, value)| (at.elapsed(), value.clone()));
+    if let Some((age, value)) = &hit {
+        if *age < TOKEN_TTL { return value.clone(); }
     }
-    v
+    if let Ok(guard) = TOKEN_FLIGHT.try_lock() {
+        // MutexGuard cannot cross threads. The worker claims the flight and
+        // rechecks freshness, so concurrent views cannot duplicate the request.
+        drop(guard);
+        std::thread::spawn(move || {
+            let Ok(_guard) = TOKEN_FLIGHT.try_lock() else { return };
+            if TOKEN_PROBE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                .is_some_and(|(key, at, _)| *key == identity && at.elapsed() < TOKEN_TTL) { return; }
+            if token() == tok { verify_and_cache(&tok); }
+        });
+    }
+    hit.map(|(_, value)| value).unwrap_or_else(|| json!({ "ok": Value::Null, "msg": "正在检查令牌…" }))
+}
+
+fn verify_and_cache(tok: &str) -> Value {
+    let result = probe_token_now(tok);
+    if token() != tok {
+        return json!({"ok":false,"msg":"登录账号在检查期间变化，请重新探测"});
+    }
+    *TOKEN_PROBE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((crate::wbproxy::sha256(tok.as_bytes()), Instant::now(), result.clone()));
+    result
+}
+
+fn verify_current_token(tok: &str) -> Value {
+    let _guard = TOKEN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    verify_and_cache(tok)
+}
+
+fn probe_token_now(tok: &str) -> Value {
+    if tok.is_empty() {
+        return json!({ "ok": false, "msg": "没读到登录态（~/.meituan-catpaw/auth.json），打开妙手登录一次" });
+    }
+    // 走统一客户端（IPv4 优先 + 连接超时）：本机没有 IPv6 路由，
+    // 默认解析会让同一个请求卡 22 秒以上。
+    match crate::httpclient::get(
+        &format!("{CREDIT_HOST}/api/gateway/credit/balance"),
+        Duration::from_secs(8),
+    )
+    .set("X-Auth-Token", tok)
+    .call()
+    {
+        Ok(r) => {
+            let j: Value = r.into_json().unwrap_or(json!({}));
+            // 实测形状：{"code":0,"data":{"availableCredits":"1166.14",...}}
+            let bal = j["data"]["availableCredits"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| j["data"]["balance"].as_f64())
+                .or_else(|| j["balance"].as_f64());
+            if j["code"] == 0 || (j["code"].is_null() && bal.is_some()) {
+                json!({ "ok": true, "balance": bal })
+            } else {
+                json!({ "ok": Value::Null, "msg": "余额接口未确认当前登录态" })
+            }
+        }
+        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
+            json!({ "ok": false, "msg": "令牌已失效：打开妙手重新登录一次" })
+        }
+        Err(e) => json!({ "ok": Value::Null, "msg": format!("验不了令牌：{e}") }),
+    }
 }
 
 fn clear_cache() {
@@ -157,7 +192,7 @@ fn clear_cache() {
 
 // ───────────────────────── 模型目录 ─────────────────────────
 
-static MODEL_CACHE: Mutex<Option<(Instant, Vec<Value>)>> = Mutex::new(None);
+static MODEL_CACHE: Mutex<Option<([u8; 32], Instant, Vec<Value>)>> = Mutex::new(None);
 
 /// 云端目录拉不到时的兜底（限时免费那条 + auto）
 fn models_fallback() -> Vec<Value> {
@@ -170,23 +205,24 @@ fn models_fallback() -> Vec<Value> {
 /// 云端模型目录（`/api/agent/maas/model-types`，不需要桌面端在跑）。
 /// 服务端给 modelTypeName（真名）+ modelTypeId（数字，云端直连只当展示）。
 pub fn models() -> Vec<Value> {
+    let tok = token();
+    let identity = crate::wbproxy::sha256(tok.as_bytes());
     if let Ok(g) = MODEL_CACHE.lock() {
-        if let Some((at, ref v)) = *g {
-            if at.elapsed() < MODEL_TTL && !v.is_empty() {
-                return v.clone();
-            }
+        if let Some((key, at, v)) = g.as_ref() {
+            if *key == identity && at.elapsed() < MODEL_TTL && !v.is_empty() { return v.clone(); }
         }
     }
-    let tok = token();
     let mut got: Vec<Value> = Vec::new();
     if !tok.is_empty() {
         let body = json!({ "tenant": "CatDesk", "scene": "CATX_APP", "env": "EXTERNAL" });
-        if let Ok(r) = ureq::post(&format!("{MAAS_HOST}/api/agent/maas/model-types"))
-            .timeout(Duration::from_secs(10))
-            .set("Content-Type", "application/json")
-            .set("X-Passport-Token", &tok)
-            .set("client-id", "catdesk")
-            .send_string(&body.to_string())
+        if let Ok(r) = crate::httpclient::post(
+            &format!("{MAAS_HOST}/api/agent/maas/model-types"),
+            Duration::from_secs(10),
+        )
+        .set("Content-Type", "application/json")
+        .set("X-Passport-Token", &tok)
+        .set("client-id", "catdesk")
+        .send_string(&body.to_string())
         {
             let j: Value = r.into_json().unwrap_or(json!({}));
             let arr = j["data"]
@@ -230,7 +266,7 @@ pub fn models() -> Vec<Value> {
         got = models_fallback();
     }
     if let Ok(mut g) = MODEL_CACHE.lock() {
-        *g = Some((Instant::now(), got.clone()));
+        *g = Some((identity, Instant::now(), got.clone()));
     }
     got
 }
@@ -1135,8 +1171,11 @@ fn dist_view() -> Value {
 
 /// 给界面看的总览。纯读本地文件 + 一次缓存的余额探测，不发对话请求。
 pub fn view() -> Value {
+    view_with_check(token_check())
+}
+
+fn view_with_check(chk: Value) -> Value {
     let acct = auth_account();
-    let chk = token_check();
     let (in_pool, key) = wiring();
     let token_ok = chk["ok"].as_bool();
 
@@ -1173,16 +1212,17 @@ pub fn view() -> Value {
         "in_pool": in_pool,
         "key": key,
         "dist": dist_view(),
-        "accounts": accounts(state == "ok", acct.as_ref(), age_h),
+        "accounts": accounts(state, text, acct.as_ref(), age_h),
     })
 }
 
 pub fn probe() -> Value {
     clear_cache();
-    view()
+    let checked = verify_current_token(&token());
+    view_with_check(checked)
 }
 
-fn accounts(ready: bool, acct: Option<&Value>, age_h: Option<u64>) -> Vec<Value> {
+fn accounts(state: &str, text: &str, acct: Option<&Value>, age_h: Option<u64>) -> Vec<Value> {
     let calls = dist_view()["calls"].as_u64().unwrap_or(0);
     let Some(a) = acct else {
         return Vec::new();
@@ -1192,8 +1232,8 @@ fn accounts(ready: bool, acct: Option<&Value>, age_h: Option<u64>) -> Vec<Value>
     vec![json!({
         "name": if name.is_empty() { "（没读到昵称）".to_string() } else { name },
         "region": "国内",
-        "state": if ready { "ok" } else { "off" },
-        "text": if ready { "可用" } else { "登录失效" },
+        "state": match state { "ok" => "ok", "need_login" => "off", _ => "unknown" },
+        "text": text,
         "token_mask": if uid.is_empty() { String::new() } else { format!("uid {uid}") },
         "token_age_h": age_h,
         "calls": calls,
@@ -1210,8 +1250,8 @@ pub fn one_click(proxy: &std::sync::Arc<crate::proxy::Proxy>) -> Value {
         let r = open_login();
         return json!({ "ok": false, "msg": r["msg"].clone(), "steps": steps });
     }
-    let chk = token_check();
-    if chk["ok"].as_bool() == Some(false) {
+    let chk = verify_current_token(&tok);
+    if chk["ok"].as_bool() != Some(true) {
         return json!({ "ok": false, "msg": chk["msg"].as_str().unwrap_or("令牌已失效"), "steps": steps });
     }
     steps.push("登录态可用".into());
@@ -1251,8 +1291,7 @@ pub fn one_click(proxy: &std::sync::Arc<crate::proxy::Proxy>) -> Value {
     } else {
         steps.push("反代已在运行".into());
     }
-    clear_cache();
-    let v = view();
+    let v = view_with_check(chk);
     json!({
         "ok": v["ready"].as_bool().unwrap_or(false),
         "msg": if v["ready"].as_bool().unwrap_or(false) {

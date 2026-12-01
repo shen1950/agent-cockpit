@@ -1,7 +1,7 @@
 // 仪表盘状态聚合
 use crate::identity;
 use crate::procs::{
-    alive, instance_pids, procs_rows, program_pids, snapshot, windowed_count, windowed_pids,
+    instance_pids, procs_rows, program_pids, snapshot, windowed_count, windowed_pids,
 };
 use crate::proxy::Proxy;
 use crate::quota::days_left;
@@ -61,7 +61,7 @@ fn exp_sort_key(s: &str) -> String {
 
 /// 该 Agent 能否真正多开：先看静态判定，再看实测结论（启动后校验失败会写进 app_caps）
 fn isolate_ok(cfg: &Value, app: &crate::registry::AppDef) -> bool {
-    if app.id == crate::zcode::APP { return false; }
+    if matches!(app.id.as_str(), "antigravity" | "antigravity-ide" | "zcode") { return false; }
     // CLI（CODEX_HOME 环境变量）与 Chromium PWA（--user-data-dir）都是目录隔离，
     // 实测都真能并存，不需要靠 app_caps 记录"试过没有"
     if app.kind == "cli" || app.kind == "pwa" {
@@ -100,7 +100,79 @@ pub fn reset_caps() {
     save_config(&cfg);
 }
 
+pub fn startup_catalog() -> Vec<Value> {
+    let mut apps = all_apps();
+    crate::registry::sort_apps(&mut apps);
+    apps.iter().map(|app| {
+        // Account filenames are the registered names (save_instance_checked). This
+        // path never loads quota histories or looks up tokens in the vault.
+        let mut accounts = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(crate::registry::instances_dir(&app.id)) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("json") && path.is_file() {
+                    if let Some(name) = path.file_stem().and_then(|s| s.to_str()) { accounts.push(name.to_owned()); }
+                }
+            }
+        }
+        accounts.sort();
+        json!({"id":app.id, "name":app.name, "kind":app.kind, "short":reg_short_of(app),
+            "installed":resolve_exe(app).is_some(), "accounts":accounts})
+    }).collect()
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "read-only timing against the local program catalog"]
+fn measure_startup_catalog() {
+    let start = std::time::Instant::now();
+    let apps = startup_catalog();
+    let accounts: usize = apps.iter().map(|app| app["accounts"].as_array().unwrap().len()).sum();
+    println!("startup_catalog apps={} accounts={} ms={}", apps.len(), accounts, start.elapsed().as_millis());
+}
+
+pub fn proxy_details(proxy: &Proxy) -> Value {
+    let (upstream, strategy) = proxy.config();
+    json!({
+        "upstream": upstream, "strategy": strategy,
+        "pool": pool_labels(),
+        // 模型反代：上游组（谁进哪个组）+ 接入密钥（谁能用哪些组）
+        "pools": crate::gateway::pools_view(&upstream),
+        "dist": crate::gateway::list_dist_masked(),
+        "members": crate::gateway::member_options(),
+        "providers": crate::gateway::provider_options(),
+        // Qoder / Qoder CN 模型反代：账号状态、能不能进组、一键反代的结果
+        "qproxy": crate::qproxy::view(),
+        // Trae CN：这里**只读缓存**（4 秒轮询不起 python）；刷新走 trae_refresh 动作
+        "traeproxy": crate::traeproxy::view(),
+        // WorkBuddy 国内版 / 国际版：账号状态、全量模型清单、护栏、最近日志
+        "wbproxy": crate::wbproxy::view(),
+        // AStudio：模型令牌读 astron-session.json 的 modelBearerToken，
+        // 直连讯飞云端 model-gateway（OpenAI 兼容，不需要协议翻译）
+        "astudio": crate::asproxy::view(),
+        // MiniMax Code：上游是 Anthropic 协议（/messages），mmproxy 负责
+        // 令牌（OAuth，轮换制刷新）+ OpenAI ⇄ Anthropic 双向翻译
+        "minimax": crate::mmproxy::view(),
+        "zcode": crate::zcproxy::view(),
+        // 千问办公：本地桥（qwenwork-bridge）探活、模型清单、有没有进上游组
+        "qwbridge": crate::qwbridge::view(),
+        // 妙手：本地桥（catpaw-bridge）探活 + 管道闸门 + 登录态 + 有没有进上游组
+        "pawbridge": crate::pawbridge::view(),
+        // 豆包：进程内云端直连（doubao.rs），ready 只看凭据缓存，不触发重读
+        "doubao": crate::doubao::view(),
+        "logs": proxy.recent_logs(30),
+    })
+}
+
 pub fn build_state(proxy: &Proxy) -> Value {
+    let mut state = home_state(proxy);
+    if let Value::Object(details) = proxy_details(proxy) {
+        state["proxy"].as_object_mut().unwrap().extend(details);
+    }
+    state
+}
+
+pub fn home_state(proxy: &Proxy) -> Value {
     let ledger = std::cell::OnceCell::new();
     crate::gateway::migrate_legacy_names();
     let snap = snapshot();
@@ -110,7 +182,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
     let st = crate::settings::get();
     let warn_days = crate::settings::warn_days(&st);
     let danger_days = crate::settings::danger_days(&st);
-    let (upstream, strategy) = proxy.config();
+
 
     let mut apps_out: Vec<Value> = Vec::new();
     let mut instances: Vec<Value> = Vec::new();
@@ -143,7 +215,8 @@ pub fn build_state(proxy: &Proxy) -> Value {
         let removed = app.discovered && !installed;
         let is_new =
             app.discovered && !app.seen && app.first_seen > 0 && now.saturating_sub(app.first_seen) < 604800;
-        let can_isolate = isolate_ok(&cfg, &app);
+        let identity_only = crate::machine::xiaoai::matches_app(&app);
+        let can_isolate = !identity_only && isolate_ok(&cfg, &app);
         // 「当前账号」以磁盘上的 junction 为准：换号记录会过时。Qoder 和 ZCode 都因为
         // 只信记录被带偏过——界面显示一个账号，实际入口指着已删除的另一个，程序直接起不来
         let swapped = match profile_dir(&app.id) {
@@ -156,7 +229,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
         };
         // 程序级：这个 exe 到底有没有在跑。不能多开的产品只能按这个粒度判定运行状态；
         // PWA 也按 exe 名看——它的子进程全叫 ChatGPT.exe，账号级要靠命令行里的目录区分
-        let prog_pids = if app.kind == "electron" || app.kind == "plain" || app.kind == "pwa" {
+        let prog_pids = if !identity_only && (app.kind == "electron" || app.kind == "plain" || app.kind == "pwa") {
             program_pids(&exe_name(&app).to_lowercase(), &snap)
         } else {
             Vec::new()
@@ -185,21 +258,27 @@ pub fn build_state(proxy: &Proxy) -> Value {
                     pu == m_uid
                 }
             });
+        let windows = crate::procs::profile_windows::catalog(&app, exe_path.as_deref(), &snap, &insts);
         apps_out.push(json!({
             "id": app.id, "name": app.name, "short": reg_short_of(&app), "kind": app.kind,
             "installed": installed, "swapped": swapped,
             "machine": machine,
             "shared_profile": shared,
             // 这个产品的登录态格式登记了没有：登记了的才能一键换号（见 authpack.rs）
-            "auth_switch": crate::registry::auth_switch_ok(&app.id),
+            "auth_switch": !identity_only && crate::registry::auth_switch_ok(&app.id),
             "web_quota": crate::webquota::supports(&app.id),
             // 换号记录指向一个已经不存在的账号：档案目录还挂着 junction，得能一键还原
             "swap_orphan": !swapped.is_empty() && !inst_names.iter().any(|n| n == &swapped),
             "discovered": app.discovered, "isolatable": can_isolate,
+            "independent_windows": windows,
             "custom": app.id.starts_with("custom-"),
             "removed": removed, "new": is_new,
-            "swap_ok": app.id != "codex-desktop" && app.kind != "plain" && profile_dir(&app.id).is_some(),
+            "swap_ok": !identity_only && app.id != "codex-desktop" && app.kind != "plain" && profile_dir(&app.id).is_some(),
+            "identity_only": identity_only,
+            "local_identity": identity_only || crate::local_quota::store_for(&app.id).is_some(),
             "local_quota": crate::local_quota::store_for(&app.id).is_some(),
+            // 只读客户端缓存的产品（小爱）：额度不来自 agenthub，但卡片上照样要有「刷新额度」
+            "quota_local_read": identity_only,
             "icon": crate::icons::get(&app.id),
             // 用户自己在 ~/.agent-cockpit/icons/custom/<id>.png 放了图：前端要让它压过内置品牌 SVG
             "icon_custom": crate::icons::is_custom(&app.id),
@@ -213,14 +292,14 @@ pub fn build_state(proxy: &Proxy) -> Value {
         }));
 
         for m in insts {
-            let cands = account_candidates(&app.id, &m, &swaps);
+            let cands = if identity_only { Vec::new() } else { account_candidates(&app.id, &m, &swaps) };
             let swapped_here = swapped == m["name"].as_str().unwrap_or("");
             let inst_name = m["name"].as_str().unwrap_or("");
             // 这个号存过的那份登录态属于谁：**包里的 userId 才是这张卡的身份硬凭据**。
             // 卡片上的 quota_user_id 会被一次误读/一次改绑覆盖成别人的（Qoder CN 两张卡
             // 曾同时写着 shen1950 的 uid，于是两张卡都标成「本机登录中」，其中另一张卡
             // 其实并不是现在登着的那个号）。有包就按包认，没包才退回卡片上那个字段。
-            let pack = crate::authpack::stored(&app.id, inst_name);
+            let pack = if identity_only { None } else { crate::authpack::stored(&app.id, inst_name) };
             let pack_uid = pack
                 .as_ref()
                 .and_then(|p| p["user_id"].as_str())
@@ -242,7 +321,8 @@ pub fn build_state(proxy: &Proxy) -> Value {
             // 只认身份，不看「让位」标记：让位标记只说明"这张卡当初把档案让给了谁"，
             // 而这个号后来又登回来的话，标记会被 capture_current 摘掉——拿它否掉"正在登录"，
             // 只会让人看到两张卡一个都不亮，反而不知道现在是谁。
-            let logged_in = login_known && card_uid == m_uid.as_str();
+            let identity_match = identity_only && login_known && card_uid == m_uid.as_str();
+            let logged_in = !identity_only && login_known && card_uid == m_uid.as_str();
             // 这张卡存的包到底是谁的：包里的账号名正对着**另一张卡**，说明这个包本来就是那张卡的，
             // 是被一次误收包顶到这张卡上的——这种卡点「切换到此账号」写回去还是原来那个号。
             // 不能只比"包里的账号名 != 卡名"：卡片可以被人改成任意昵称，那样每张改过名的卡都会被误判。
@@ -252,7 +332,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
 
             // 这个账号名下的进程：先按实例目录精确匹配；匹配不到而它又是当前换号账号，
             // 才按程序级算（换号产品的进程命令行里只有默认档案路径）
-            let owned: Vec<u32> = match app.kind.as_str() {
+            let owned: Vec<u32> = if identity_only { Vec::new() } else { match app.kind.as_str() {
                 "pwa" if app.id == crate::chatgpt::APP => crate::chatgpt::instance_pids(&m, &snap),
                 // 共用一份档案的产品：每个账号的 data_dir 都是同一个目录，按目录匹配会把
                 // 整棵进程树算到每张卡头上（两张卡同时显示"运行中"）。谁在跑只有登录态知道，
@@ -269,7 +349,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
                     let p = instance_pids(&app, &cands, &snap);
                     if !p.is_empty() {
                         p
-                    } else if swapped_here {
+                    } else if swapped_here && !can_isolate {
                         prog_pids.clone()
                     } else {
                         Vec::new()
@@ -277,11 +357,10 @@ pub fn build_state(proxy: &Proxy) -> Value {
                 }
                 "plain" => prog_pids.clone(),
                 _ => Vec::new(),
-            };
+            }};
             // 「运行中」= 有可见窗口。只有进程没有窗口是后台驻留，不算用户开着
             let (running, procs) = if app.kind == "cli" {
-                let pid = m["pid"].as_u64().unwrap_or(0) as u32;
-                let on = pid != 0 && alive(&snap, pid);
+                let on = crate::procs::cli_running(&m, &snap);
                 (on, if on { 1 } else { 0 })
             } else if app.id == crate::chatgpt::APP {
                 // ChatGPT keeps titled tray/helper HWNDs after its real window
@@ -291,7 +370,9 @@ pub fn build_state(proxy: &Proxy) -> Value {
                 (windowed_count(&owned, &vis) > 0, owned.len())
             };
             let resident = !running && procs > 0;
-            if running {
+            let independent_running = windows.as_ref().and_then(Value::as_array).is_some_and(|rows|
+                rows.iter().any(|row| row["account"].as_str() == Some(inst_name) && row["running"] == true));
+            if running || independent_running {
                 n_running += 1;
             }
             // 多笔积分：逐笔统计剩余/总额并各自算到期日；没有多笔就回退到单笔字段
@@ -339,7 +420,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
             // agenthub 那句 live_error 是"厂商没有余额接口"的**解释**，不是"服务端没读成"的
             // **警告**——把它喂给 stale 那套话术，界面会对着一个根本没有数字的画面说
             // "下面是旧缓存"。所以 account_only 的卡片一律不算 stale。
-            let account_only = m["quota_local"].as_bool().unwrap_or(false)
+            let account_only = (identity_only || m["quota_local"].as_bool().unwrap_or(false))
                 && !m["quota_account"].as_str().unwrap_or("").trim().is_empty()
                 && m["credits_left"].is_null()
                 && m["credits_total"].is_null()
@@ -351,7 +432,12 @@ pub fn build_state(proxy: &Proxy) -> Value {
                     .as_array()
                     .map(|a| a.is_empty())
                     .unwrap_or(true);
-            let quota_stale = !account_only
+            // 余额读到了、只是明细/逐包不完整（source="partial"）：live_error 里那句
+            // 是"哪一块没读全"的说明，不是"整份数是旧缓存"的警告。拿它触发旧缓存横幅，
+            // 就会出现「余额 849 完全正确、卡片却顶着 ⚠ 读不到服务端」（2026-11-26 实测）。
+            // 这一档只把 live_error 当明细提示用，不参与 stale 判定。
+            let partial = m["quota_source"].as_str().unwrap_or("") == "partial";
+            let quota_stale = !account_only && !partial
                 && (!live_error.is_empty()
                     || snap_at <= 0.0
                     || (now as f64) - snap_at > STALE_ALERT_SEC);
@@ -484,6 +570,9 @@ pub fn build_state(proxy: &Proxy) -> Value {
                         "used_est": it["used_est"].as_bool().unwrap_or(false),
                         "unit": it["unit"].as_str().unwrap_or("credits").to_string(),
                         "expires_on": e,
+                        // 这一笔被扣光的时刻（WorkBuddy 的 ExpiredTime）：和到期日是两回事，
+                        // 用光的那一刻厂商也写在这个字段里。界面「有值才显示」靠的就是它。
+                        "ended_on": it["ended_on"].as_str().unwrap_or("").to_string(),
                         // 这个到期日是推算的（厂商没给 expire_at，按公告「活动奖励自到账起
                         // 1 年内有效」用到账时刻 +1 年推出来）。界面要标「推算」，
                         // 不能和厂商给的日期长得一样
@@ -547,6 +636,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
                     "usable_count": usable_n,
                     "live_left": live_left,
                     "expires": nearest.clone(),
+                    "manual_expires_on": group_manual_date,
                     "expires_left": nearest_left,
                     "expires_left_unknown": nearest_unknown,
                     "days_left": days_left(&nearest),
@@ -736,7 +826,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
                 }
                 (l, m["credits_total"].as_f64(), e.to_string(), d)
             };
-            let local_trend = crate::usage_dashboard::trend_for(&app.id, m["data_dir"].as_str().unwrap_or(""));
+            let local_trend = if identity_only { None } else { crate::usage_dashboard::trend_for(&app.id, m["data_dir"].as_str().unwrap_or("")) };
             let vendor_trend = m["quota_trend"].clone();
             let preferred_trend = local_trend.clone().unwrap_or_else(|| vendor_trend.clone());
             instances.push(json!({
@@ -747,7 +837,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
                 "origin": m["origin"].as_str().unwrap_or(""),
                 "seeded_from": m["seeded_from"].as_str().unwrap_or(""),
                 // 原地账号：数据就住在程序默认档案位置，没搬家。界面据此不再摆「还原默认」
-                "in_place": is_in_place(
+                "in_place": !identity_only && is_in_place(
                     &app.id,
                     std::path::Path::new(m["data_dir"].as_str().unwrap_or("")),
                 ),
@@ -755,9 +845,9 @@ pub fn build_state(proxy: &Proxy) -> Value {
                 "released": m["released"].as_bool().unwrap_or(false),
                 "released_to": m["released_to"].as_str().unwrap_or(""),
                 // 早期 adopt 搬进 instances/ 的那些：非空就表示可以一键搬回这个路径
-                "rehome_to": rehome_slot(&app.id, &m)
+                "rehome_to": if identity_only { String::new() } else { rehome_slot(&app.id, &m)
                     .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                    .unwrap_or_default() },
                 "running": running, "procs": procs,
                 // 进程还在但一个窗口都没有：不算开着，但会挡住换号/改名，需要给个说法
                 "resident": resident,
@@ -767,18 +857,20 @@ pub fn build_state(proxy: &Proxy) -> Value {
                 // 客户端里登的就是这张卡：共用一份档案的产品用它当"当前账号"，
                 // 磁盘上的换号记录不会随客户端登录变化，拿它当当前账号必然认错
                 "logged_in": logged_in,
+                "identity_only": identity_only,
+                "identity_match": identity_match,
+                "identity_note": if identity_only { crate::machine::xiaoai::NOTE } else { "" },
                 // 这个号存过登录态没有：存过才能一键切回来，没存过界面只给"去登一次"
                 "auth_pack": pack,
                 // 这张卡存的登录态到底是谁的：跟卡名/另一张卡对不上就是被别人顶过，
                 // 这种卡点「切换到此账号」写回去还是原来那个号（切不动就是这么来的）
                 "pack_account": pack_account,
                 "pack_foreign": pack_foreign,
-                "identity": identity::inspect_cached(m["data_dir"].as_str().unwrap_or(""), &app.id),
+                "identity": if identity_only { Value::Null } else { json!(identity::inspect_cached(m["data_dir"].as_str().unwrap_or(""), &app.id)) },
                 "chatgpt_auth": if app.id == "codex-desktop" { crate::chatgpt::status(&m) } else { Value::Null },
                 "chatgpt_quota": if app.id == "codex-desktop" { crate::chatgpt::quota_status(&m) } else { Value::Null },
                 "zcode_auth": if app.id == crate::zcode::APP { crate::zcode::status(&m) } else { Value::Null },
-                "antigravity_auth": if app.id == crate::antigravity::APP { crate::antigravity::status(&m) } else { Value::Null },
-                "usage": m["usage"],
+                "antigravity_auth": if app.id == crate::antigravity::APP { crate::antigravity::status(&m) } else { Value::Null },                "usage": m["usage"],
                 "usage_fetched_at": m["usage_fetched_at"],
                 // 今天签到状态：只读后台缓存，绝不在这里发网络请求（见 checkin::for_app）
                 "checkin": crate::checkin::for_instance(&app.id, m["name"].as_str().unwrap_or("")),
@@ -824,7 +916,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
                     // **共用一份档案的产品不受这条约束**：那种产品每个号本来就只有"登着的那个"是它，
                     // 没登的那张卡不是"串号"，只是"没在登录"，拿它报串号会把人往「改绑」上带
                     // ——而「改绑」恰恰是把 A 的身份写成 B 的那一步（Qoder CN 11-03 就这么乱掉的）。
-                    "bound_mismatch": !shared && crate::machine::mismatch(
+                    "bound_mismatch": !identity_only && !shared && crate::machine::mismatch(
                         m["quota_user_id"].as_str().unwrap_or(""),
                         &machine,
                     ),
@@ -844,6 +936,52 @@ pub fn build_state(proxy: &Proxy) -> Value {
         }
     }
 
+    // 订阅套餐（百炼 Token Plan / 龙猫资源包这类）：和账号卡一样参与临期提醒。
+    // 走的是同一份 alerts，所以顶部横幅、启动弹窗、托盘计数自动都算上——
+    // 不给它另开一条通道，两套判定迟早会给出两个答案。
+    let plans_view = crate::plans::view();
+    for p in plans_view["plans"].as_array().cloned().unwrap_or_default() {
+        // 联网来源超过 8 小时没读成才算旧：拿旧数字催"还有 2 天到期"，比不提醒更糟
+        if p["stale"].as_bool() == Some(true) {
+            continue;
+        }
+        let product = p["product"].as_str().unwrap_or("");
+        let pid = p["id"].as_str().unwrap_or("");
+        let unit = p["unit"].as_str().unwrap_or("tokens");
+        let label = p["name"].as_str().unwrap_or("");
+        for pack in p["packs"].as_array().cloned().unwrap_or_default() {
+            if pack["expired"].as_bool() == Some(true) {
+                continue;
+            }
+            let Some(d) = pack["days_left"].as_i64() else { continue };
+            if d > warn_days {
+                continue;
+            }
+            let l = pack["left"].as_f64();
+            // 已经用光的笔不再提醒（和 groups 那条路径同一个口径）
+            if l.map(|v| v <= 0.0).unwrap_or(false) {
+                continue;
+            }
+            let e = pack["expires_on"].as_str().unwrap_or("").to_string();
+            alerts.push(json!({
+                "app": product, "app_id": format!("plan:{}", pid),
+                "name": p["account"], "days": d, "left": l, "unit": unit,
+                "expires": e,
+                "exp_left": l,
+                "exp_left_unknown": l.is_none(),
+                "label": format!(
+                    "{} {} · 剩 {} 笔在效期",
+                    label,
+                    pack["label"].as_str().unwrap_or("资源包"),
+                    p["live_count"].as_u64().unwrap_or(0)
+                ),
+                "level": if d <= danger_days { "danger" } else { "warn" },
+                "expires_manual": false,
+                "plan": true,
+            }));
+        }
+    }
+
     // 先按"几天后"排，同一天再按具体时刻排——同是 1 天后到期，0 点刷新的那笔要先看到
     alerts.sort_by(|a, b| {
         let ka = (
@@ -857,6 +995,15 @@ pub fn build_state(proxy: &Proxy) -> Value {
         ka.cmp(&kb)
     });
     let procs = procs_rows(&snap);
+    let visible_native = procs.iter()
+        .filter(|row| row["windows"].as_u64().unwrap_or(1) > 0)
+        .filter_map(|row| row["app_id"].as_str());
+    let visible_independent = apps_out.iter()
+        .filter(|app| app["independent_windows"].as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["running"] == true)))
+        .filter_map(|app| app["id"].as_str());
+    let running_products = visible_native.chain(visible_independent)
+        .collect::<std::collections::HashSet<_>>().len();
 
     // 各家 Agent 的限时 / 每日福利（"Qoder 每天免费用 Qwen3.8-Max"这类）。
     // 官方没有接口，全靠手动登记一条；过了 ends_on 就归到"已过期"不再提示。
@@ -922,6 +1069,9 @@ pub fn build_state(proxy: &Proxy) -> Value {
         // 「显示未安装的程序」开关（存 config.json，不是 settings.json）
         "show_uninstalled": crate::registry::show_uninstalled(),
         "instances": instances,
+        // 订阅套餐（coding plan）：独立实体，前端「订阅套餐」页直接吃这份；
+        // 临期提醒也读它（见上面那一段 alerts）
+        "plans": plans_view,
         "procs": procs,
         "alerts": alerts,
         "perks": perks,
@@ -933,9 +1083,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
             "instances": instances.len(),
             // 在跑的程序数：自动发现的程序没有实例，按实例数算会永远显示 0。
             // 只算有可见窗口的——关掉 Electron 窗口后进程常常还驻留一会儿，那不算"开着"
-            "running": procs.iter()
-                .filter(|r| r["windows"].as_u64().unwrap_or(1) > 0)
-                .count(),
+            "running": running_products,
             "running_instances": n_running,
             "agents": apps_out.len(), "auto": discovered().len(),
             "removed": n_removed,
@@ -949,33 +1097,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
                 "http://127.0.0.1:{}/v1",
                 if proxy.is_running() { proxy.port() } else { PROXY_PORT }
             ),
-            "upstream": upstream, "strategy": strategy,
-            "pool": pool_labels(),
-            // 模型反代：上游组（谁进哪个组）+ 接入密钥（谁能用哪些组）
-            "pools": crate::gateway::pools_view(&upstream),
-            "dist": crate::gateway::list_dist_masked(),
-            "members": crate::gateway::member_options(),
-            "providers": crate::gateway::provider_options(),
-            // Qoder / Qoder CN 模型反代：账号状态、能不能进组、一键反代的结果
-            "qproxy": crate::qproxy::view(),
-            // Trae CN：这里**只读缓存**（4 秒轮询不起 python）；刷新走 trae_refresh 动作
-            "traeproxy": crate::traeproxy::view(),
-            // WorkBuddy 国内版 / 国际版：账号状态、全量模型清单、护栏、最近日志
-            "wbproxy": crate::wbproxy::view(),
-            // AStudio：模型令牌读 astron-session.json 的 modelBearerToken，
-            // 直连讯飞云端 model-gateway（OpenAI 兼容，不需要协议翻译）
-            "astudio": crate::asproxy::view(),
-            // MiniMax Code：上游是 Anthropic 协议（/messages），mmproxy 负责
-            // 令牌（OAuth，轮换制刷新）+ OpenAI ⇄ Anthropic 双向翻译
-            "minimax": crate::mmproxy::view(),
-            "zcode": crate::zcproxy::view(),
-            // 千问办公：本地桥（qwenwork-bridge）探活、模型清单、有没有进上游组
-            "qwbridge": crate::qwbridge::view(),
-            // 妙手：本地桥（catpaw-bridge）探活 + 管道闸门 + 登录态 + 有没有进上游组
-            "pawbridge": crate::pawbridge::view(),
-            // 豆包：进程内云端直连（doubao.rs），ready 只看凭据缓存，不触发重读
-            "doubao": crate::doubao::view(),
-            "logs": proxy.recent_logs(30),
+
         },
         "now": chrono::Local::now().format("%H:%M:%S").to_string(),
         "settings": st,

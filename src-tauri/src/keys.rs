@@ -8,8 +8,12 @@ use crate::quota::days_left;
 use crate::registry::base_dir;
 use crate::secrets;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// 「请求」按钮真发对话时用的 User-Agent。
 ///
@@ -34,13 +38,26 @@ fn store_override() -> &'static std::sync::Mutex<Option<PathBuf>> {
     OVERRIDE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+#[cfg(test)]
+fn test_store_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|p| p.into_inner())
+}
+
 pub fn store_file() -> PathBuf {
     #[cfg(test)]
     {
         if let Some(p) = store_override().lock().unwrap().clone() {
             return p;
         }
+        if let Some(root) = std::env::var_os("AGENT_COCKPIT_HOME").filter(|root| !root.is_empty()) {
+            return PathBuf::from(root).join("apikeys.json");
+        }
+        return std::env::temp_dir()
+            .join("cockpit-keys-tests-disabled")
+            .join("apikeys.json");
     }
+    #[cfg(not(test))]
     base_dir().join("apikeys.json")
 }
 
@@ -102,7 +119,158 @@ pub fn norm_base(url: &str) -> String {
 }
 
 pub fn sites() -> Vec<Value> {
-    fill_keys(read_sites())
+    let mut items = read_sites();
+    for site in &mut items {
+        normalize_group_fields(site);
+    }
+    fill_keys(items)
+}
+
+fn normalize_group_fields(site: &mut Value) {
+    if let Some(keys) = site["keys"].as_array_mut() {
+        for key in keys.iter_mut() {
+            key["group"] = json!(key["group"].as_str().unwrap_or("").trim());
+        }
+    }
+    // 分组介绍：名字 → 说明文字。分组只是本地标签，这段说明也是本地记的。
+    if !site["group_notes"].is_object() {
+        site["group_notes"] = json!({});
+    }
+    let mut groups = unique_strings(
+        site["key_groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string),
+    );
+    for group in site["keys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|key| key["group"].as_str())
+        .filter(|group| !group.is_empty())
+    {
+        if !groups.iter().any(|existing| existing == group) {
+            groups.push(group.to_string());
+        }
+    }
+    site["key_groups"] = json!(groups);
+    if !site["group_model_catalogs"].is_array() {
+        site["group_model_catalogs"] = json!([]);
+    }
+}
+
+fn model_ids(value: &Value) -> Vec<String> {
+    let text = match value {
+        Value::Array(items) => return unique_strings(items.iter().filter_map(Value::as_str).map(str::to_string)),
+        Value::String(text) => text.as_str(),
+        _ => "",
+    };
+    unique_strings(text.split(|c: char| c == ',' || c == '，' || c.is_whitespace()).map(str::to_string))
+}
+
+fn unique_strings(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let item = item.trim();
+        if !item.is_empty() && !out.iter().any(|x| x == item) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+fn catalog_scope_matches(catalog: &Value, group: &str, key_id: &str, base: &str, format: &str) -> bool {
+    catalog["group"].as_str() == Some(group)
+        && catalog["key_id"].as_str() == Some(key_id)
+        && catalog["base"].as_str() == Some(base)
+        && catalog["format"].as_str() == Some(format)
+}
+
+fn rebuild_site_models(site: &mut Value) {
+    let old_managed = model_ids(&site["managed_model_ids"]);
+    let manual = if site["models_list_manual"].is_array() {
+        model_ids(&site["models_list_manual"])
+    } else {
+        model_ids(&site["models_list"])
+            .into_iter()
+            .filter(|id| !old_managed.iter().any(|x| x == id))
+            .collect()
+    };
+    let managed = unique_strings(
+        site["group_model_catalogs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|catalog| model_ids(&catalog["models"]))
+            .collect::<Vec<_>>(),
+    );
+    let mut combined = manual.clone();
+    for id in &managed {
+        if !combined.iter().any(|x| x == id) {
+            combined.push(id.clone());
+        }
+    }
+    site["models_list_manual"] = json!(manual);
+    site["managed_model_ids"] = json!(managed);
+    site["models_list"] = json!(combined.join(", "));
+}
+
+fn sync_manual_models(site: &mut Value, submitted: &Value) {
+    let previous_managed = model_ids(&site["managed_model_ids"]);
+    let submitted_ids = model_ids(submitted);
+    let previous_manual = model_ids(&site["models_list_manual"]);
+    let mut manual: Vec<String> = submitted_ids
+        .iter()
+        .filter(|id| !previous_managed.iter().any(|managed| managed == *id))
+        .cloned()
+        .collect();
+    for id in previous_manual {
+        if submitted_ids.iter().any(|submitted| submitted == &id)
+            && !manual.iter().any(|existing| existing == &id)
+        {
+            manual.push(id);
+        }
+    }
+    site["models_list_manual"] = json!(manual);
+}
+
+fn invalidate_key_catalogs(site: &mut Value, key_id: &str) {
+    if let Some(catalogs) = site["group_model_catalogs"].as_array_mut() {
+        catalogs.retain(|catalog| catalog["key_id"].as_str() != Some(key_id));
+    }
+    rebuild_site_models(site);
+}
+
+fn key_catalog_config_changed(old: &Value, new: &Value) -> bool {
+    key_probe_config_changed(old, new)
+        || old["group"].as_str().unwrap_or("") != new["group"].as_str().unwrap_or("")
+}
+
+fn key_probe_config_changed(old: &Value, new: &Value) -> bool {
+    ["base_url", "base_format", "key"].iter().any(|field| {
+        old[*field].as_str().unwrap_or("") != new[*field].as_str().unwrap_or("")
+    })
+}
+
+fn prune_site_catalogs(site: &mut Value) {
+    let snapshot = site.clone();
+    let keys = snapshot["keys"].as_array().cloned().unwrap_or_default();
+    if let Some(catalogs) = site["group_model_catalogs"].as_array_mut() {
+        catalogs.retain(|catalog| {
+            let key_id = catalog["key_id"].as_str().unwrap_or("");
+            let group = catalog["group"].as_str().unwrap_or("");
+            let base = catalog["base"].as_str().unwrap_or("");
+            let format = catalog["format"].as_str().unwrap_or("");
+            keys.iter().any(|key| {
+                key["id"].as_str() == Some(key_id)
+                    && key["group"].as_str().unwrap_or("") == group
+                    && endpoint_matches(&snapshot, key, base, format)
+            })
+        });
+    }
+    rebuild_site_models(site);
 }
 
 /// 磁盘上的文档里不再有明文 key：读出来时按保管箱补齐 `key` 字段，
@@ -182,6 +350,7 @@ fn save_sites(items: &[Value], cfg: &Value) {
     let mut scrubbed: Vec<Value> = Vec::with_capacity(items.len());
     for p in items {
         let mut q = p.clone();
+        normalize_group_fields(&mut q);
         let ks = q["keys"].as_array().cloned().unwrap_or_default();
         let mut out = Vec::with_capacity(ks.len());
         for mut k in ks {
@@ -189,28 +358,41 @@ fn save_sites(items: &[Value], cfg: &Value) {
             if !plain.is_empty() {
                 let kid = k["id"].as_str().unwrap_or("").to_string();
                 k["masked"] = json!(mask(&plain));
-                if secrets::available() && secrets::put(&secret_id(&kid), &plain) {
-                    k.as_object_mut().map(|o| o.remove("key"));
-                    moved += 1;
-                } else {
+                #[cfg(not(test))]
+                {
+                    if secrets::available() && secrets::put(&secret_id(&kid), &plain) {
+                        k.as_object_mut().map(|o| o.remove("key"));
+                        moved += 1;
+                    } else {
+                        left += 1;
+                    }
+                }
+                #[cfg(test)]
+                {
+                    let _ = kid;
                     left += 1;
                 }
             }
             out.push(k);
         }
         q["keys"] = json!(out);
+        normalize_group_fields(&mut q);
         scrubbed.push(q);
     }
-    let _ = fs::create_dir_all(base_dir());
+    let path = store_file();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let mut out = cfg.clone();
     if !out.is_object() {
         out = json!({});
     }
     out["providers"] = json!(scrubbed);
     let _ = fs::write(
-        store_file(),
+        path,
         serde_json::to_string_pretty(&out).unwrap_or_default(),
     );
+    #[cfg(not(test))]
     if moved > 0 {
         let _ = secrets::flush();
     }
@@ -290,6 +472,7 @@ pub fn list_masked() -> Vec<Value> {
             };
             k["secret_locked"] = json!(plain.is_empty());
             k["days_left"] = json!(days_left(k["expires_on"].as_str().unwrap_or("")));
+            k.as_object_mut().map(|record| record.remove("key"));
             decorated.push(k);
         }
         let n = decorated.len();
@@ -390,18 +573,48 @@ pub fn upsert_site(site: &Value) -> (bool, String, String) {
                 .map(clean_key)
                 .collect();
             let before = merged.len();
-            for nk in new_keys {
-                let kid = nk["id"].as_str().unwrap_or("");
-                if let Some(pos) = merged.iter().position(|k| k["id"].as_str() == Some(kid)) {
+            let mut invalidated = Vec::new();
+            for mut nk in new_keys {
+                let kid = nk["id"].as_str().unwrap_or("").to_string();
+                if let Some(pos) = merged.iter().position(|k| k["id"].as_str() == Some(kid.as_str())) {
+                    let incoming_has_group = site["keys"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|k| k["id"].as_str() == Some(kid.as_str()))
+                        .and_then(|k| k.get("group"))
+                        .and_then(Value::as_str)
+                        .is_some();
+                    if !incoming_has_group {
+                        nk["group"] = json!(merged[pos]["group"].as_str().unwrap_or(""));
+                    }
+                    if nk["key"].as_str().unwrap_or("").trim().is_empty()
+                        && !merged[pos]["key"].as_str().unwrap_or("").is_empty()
+                    {
+                        nk["key"] = merged[pos]["key"].clone();
+                    }
+                    if key_probe_config_changed(&merged[pos], &nk) {
+                        nk.as_object_mut().map(|object| object.remove("last_probe"));
+                    }
+                    if key_catalog_config_changed(&merged[pos], &nk) {
+                        invalidated.push(kid);
+                    }
                     merged[pos] = nk;
                 } else {
                     merged.push(nk);
                 }
             }
             let added = merged.len() - before;
+            let site_bases_changed = v
+                .get("base_urls")
+                .map(|bases| bases != &items[i]["base_urls"])
+                .unwrap_or(false);
             // 站点元信息以新提交的为准，未提交的键保留原值
             for k in ["name", "kind", "homepage", "note", "base_urls", "models_list"] {
                 if v.get(k).map(|x| !x.is_null()).unwrap_or(false) {
+                    if k == "models_list" {
+                        sync_manual_models(&mut items[i], &v[k]);
+                    }
                     items[i][k] = v[k].clone();
                 }
             }
@@ -413,7 +626,16 @@ pub fn upsert_site(site: &Value) -> (bool, String, String) {
                 }
             }
             items[i]["keys"] = json!(merged);
-            items[i]["key_count"] = json!(merged.len());
+            for key_id in invalidated {
+                invalidate_key_catalogs(&mut items[i], &key_id);
+            }
+            if site_bases_changed {
+                for key in items[i]["keys"].as_array_mut().into_iter().flatten() {
+                    key.as_object_mut().map(|object| object.remove("last_probe"));
+                }
+            }
+            prune_site_catalogs(&mut items[i]);
+            items[i]["key_count"] = json!(items[i]["keys"].as_array().map(|a| a.len()).unwrap_or(0));
             if added > 0 {
                 format!("已保存站点，并合并 {} 个 key", added)
             } else {
@@ -453,13 +675,18 @@ pub fn remove_site(id: &str) -> (bool, String) {
 
 /// 删掉 key 时把凭据也从保管箱抹掉，别留孤儿密文
 fn purge_secrets(ids: &[String]) {
-    if ids.is_empty() {
-        return;
+    #[cfg(test)]
+    let _ = ids;
+    #[cfg(not(test))]
+    {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            secrets::remove(id);
+        }
+        let _ = secrets::flush();
     }
-    for id in ids {
-        secrets::remove(id);
-    }
-    let _ = secrets::flush();
 }
 
 /// 一个站点的接入点是一组（阿里云百炼就是 OpenAI 兼容 / Anthropic 兼容 / DashScope 三种），
@@ -543,10 +770,17 @@ pub fn upsert_key(site_id: &str, key: &Value) -> (bool, String, String) {
     };
     let mut ks = p["keys"].as_array().cloned().unwrap_or_default();
     let label = key["label"].as_str().unwrap_or("").trim().to_string();
+    let old_key = ks.iter().find(|k| k["id"].as_str() == Some(&kid)).cloned();
     let mut v = clean_key(key);
+    if key.get("group").and_then(Value::as_str).is_none() {
+        v["group"] = json!(old_key.as_ref().and_then(|old| old["group"].as_str()).unwrap_or(""));
+    }
     if kid.is_empty() {
         kid = new_id("k");
         v["id"] = json!(kid);
+    }
+    if !v["group"].is_string() {
+        v["group"] = json!("");
     }
 
     // 编辑时前端可能把 key 文本留空（列表里始终打码，用户没改就不该清空）
@@ -560,8 +794,13 @@ pub fn upsert_key(site_id: &str, key: &Value) -> (bool, String, String) {
         }
     }
 
+    let mut invalidate_catalog = false;
     let msg = match ks.iter().position(|k| k["id"].as_str() == Some(&kid)) {
         Some(i) => {
+            invalidate_catalog = key_catalog_config_changed(&ks[i], &v);
+            if key_probe_config_changed(&ks[i], &v) {
+                v.as_object_mut().map(|object| object.remove("last_probe"));
+            }
             ks[i] = v;
             "已更新该 key".to_string()
         }
@@ -581,10 +820,20 @@ pub fn upsert_key(site_id: &str, key: &Value) -> (bool, String, String) {
                         .to_string();
                     let oid = ks[old]["id"].as_str().unwrap_or("").to_string();
                     let shown = if old_label.is_empty() { "未命名" } else { &old_label };
+                    if key.get("group").and_then(Value::as_str).is_none() {
+                        v["group"] = json!(ks[old]["group"].as_str().unwrap_or(""));
+                    }
+                    let invalidate = key_catalog_config_changed(&ks[old], &v);
+                    if key_probe_config_changed(&ks[old], &v) {
+                        v.as_object_mut().map(|object| object.remove("last_probe"));
+                    }
                     v["id"] = json!(oid);
                     ks[old] = v;
                     let n = ks.len();
                     p["keys"] = json!(ks);
+                    if invalidate {
+                        invalidate_key_catalogs(p, &oid);
+                    }
                     p["key_count"] = json!(n);
                     save(&items);
                     return (
@@ -600,6 +849,9 @@ pub fn upsert_key(site_id: &str, key: &Value) -> (bool, String, String) {
     };
     let n = ks.len();
     p["keys"] = json!(ks);
+    if invalidate_catalog {
+        invalidate_key_catalogs(p, &kid);
+    }
     p["key_count"] = json!(n);
     save(&items);
     let _ = label;
@@ -620,6 +872,7 @@ pub fn remove_key(site_id: &str, key_id: &str) -> (bool, String) {
     }
     let n = ks.len();
     p["keys"] = json!(ks);
+    invalidate_key_catalogs(p, key_id);
     p["key_count"] = json!(n);
     save(&items);
     purge_secrets(&[secret_id(key_id)]);
@@ -863,6 +1116,7 @@ pub fn remove_keys_batch(pairs: &[(String, String)]) -> (usize, Vec<String>) {
 pub fn update_keys_batch(pairs: &[(String, String)], patch: &Value) -> (usize, Vec<String>) {
     const ALLOW: &[&str] = &[
         "label", "source", "expires_on", "note", "models_list", "use_in_proxy", "base_url",
+        "base_format", "group",
     ];
     let mut items = sites();
     let mut n = 0usize;
@@ -871,12 +1125,18 @@ pub fn update_keys_batch(pairs: &[(String, String)], patch: &Value) -> (usize, V
         let mut hit = false;
         if let Some(p) = find_site_mut(&mut items, sid) {
             let mut ks = p["keys"].as_array().cloned().unwrap_or_default();
+            let mut invalidated = false;
             if let Some(k) = ks.iter_mut().find(|k| k["id"].as_str() == Some(kid.as_str())) {
+                let old = k.clone();
                 if let Some(o) = k.as_object_mut() {
                     for f in ALLOW {
                         if let Some(v) = patch.get(*f) {
                             o.insert((*f).to_string(), v.clone());
                         }
+                    }
+                    invalidated = key_catalog_config_changed(&old, k);
+                    if key_probe_config_changed(&old, k) {
+                        k.as_object_mut().map(|object| object.remove("last_probe"));
                     }
                     hit = true;
                     n += 1;
@@ -884,7 +1144,26 @@ pub fn update_keys_batch(pairs: &[(String, String)], patch: &Value) -> (usize, V
             }
             let len = ks.len();
             p["keys"] = json!(ks);
+            if invalidated {
+                invalidate_key_catalogs(p, kid);
+            }
             p["key_count"] = json!(len);
+            // 改了分组就把这个名字登记进站点的分组清单：
+            // 否则下拉里看不到这个组，刷新后还会出现"分组不存在"。
+            if let Some(name) = patch.get("group").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty()) {
+                normalize_group_fields(p);
+                let mut groups: Vec<String> = p["key_groups"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                if !groups.iter().any(|existing| existing == name) {
+                    groups.push(name.to_string());
+                    p["key_groups"] = json!(groups);
+                }
+            }
         }
         if !hit {
             misses.push(kid.clone());
@@ -993,10 +1272,953 @@ pub fn move_keys_batch(
         t["keys"] = json!(ks);
         t["key_count"] = json!(len);
     }
+    if moved > 0 {
+        for site in &mut items {
+            prune_site_catalogs(site);
+        }
+    }
     if moved > 0 || !misses.is_empty() {
         save(&items);
     }
     (moved, dupes.len(), dupes, misses)
+}
+
+#[derive(Clone)]
+struct ProbeFlight {
+    generation: u64,
+    scope: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+fn latest_probe_generations() -> &'static Mutex<HashMap<String, u64>> {
+    static LATEST: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    LATEST.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn probe_flights() -> &'static Mutex<HashMap<String, ProbeFlight>> {
+    static FLIGHTS: OnceLock<Mutex<HashMap<String, ProbeFlight>>> = OnceLock::new();
+    FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cancelled_probe_ids() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    static CANCELLED: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    CANCELLED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn begin_probe(request_id: &str, scope: String) -> Option<ProbeFlight> {
+    if request_id.trim().is_empty() {
+        return None;
+    }
+    let was_cancelled = {
+        let mut cancelled = cancelled_probe_ids().lock().unwrap_or_else(|p| p.into_inner());
+        cancelled.retain(|_, when| when.elapsed().as_secs() < 60);
+        cancelled.contains_key(request_id)
+    };
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let flight = ProbeFlight {
+        generation: NEXT.fetch_add(1, Ordering::Relaxed),
+        scope,
+        cancelled: Arc::new(AtomicBool::new(was_cancelled)),
+    };
+    probe_flights()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(request_id.to_string(), flight.clone());
+    latest_probe_generations()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(flight.scope.clone(), flight.generation);
+    Some(flight)
+}
+
+fn probe_is_current(request_id: &str, flight: &ProbeFlight) -> bool {
+    if flight.cancelled.load(Ordering::Acquire) {
+        return false;
+    }
+    let request_is_current = probe_flights()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(request_id)
+        .map(|current| current.generation == flight.generation)
+        .unwrap_or(false);
+    let scope_is_current = latest_probe_generations()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&flight.scope)
+        .map(|generation| *generation == flight.generation)
+        .unwrap_or(false);
+    request_is_current && scope_is_current
+}
+
+fn finish_probe(request_id: &str, flight: &ProbeFlight) {
+    let mut flights = probe_flights().lock().unwrap_or_else(|p| p.into_inner());
+    if flights
+        .get(request_id)
+        .map(|current| current.generation == flight.generation)
+        .unwrap_or(false)
+    {
+        flights.remove(request_id);
+    }
+    let mut latest = latest_probe_generations().lock().unwrap_or_else(|p| p.into_inner());
+    if latest.get(&flight.scope) == Some(&flight.generation) {
+        latest.remove(&flight.scope);
+    }
+}
+
+fn cancel_probe(request_id: &str) -> Value {
+    if !request_id.trim().is_empty() {
+        let mut cancelled = cancelled_probe_ids().lock().unwrap_or_else(|p| p.into_inner());
+        cancelled.retain(|_, when| when.elapsed().as_secs() < 60);
+        cancelled.insert(request_id.to_string(), std::time::Instant::now());
+    }
+    let found = probe_flights()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(request_id)
+        .cloned();
+    match found {
+        Some(flight) => {
+            flight.cancelled.store(true, Ordering::Release);
+            json!({ "ok": true, "msg": "已停止等待；已发出的网络请求可能仍会完成" })
+        }
+        None => json!({ "ok": true, "msg": "没有进行中的请求" }),
+    }
+}
+
+fn group_update(payload: &Value) -> Value {
+    let _guard = crate::commands::cmd_guard();
+    let site_id = payload["site"].as_str().unwrap_or("");
+    let op = payload["op"].as_str().unwrap_or("");
+    // 分组名一律按去空白后的名字比：界面上显示的是去空白的名字，
+    // 台账里若留着首尾空格，两边就对不上，表现为"分组不存在"。
+    let group = payload["group"].as_str().unwrap_or("").trim();
+    let new_group = payload["new_group"].as_str().unwrap_or("").trim();
+    let mut items = sites();
+    let Some(site) = find_site_mut(&mut items, site_id) else {
+        return json!({ "ok": false, "msg": "站点不存在" });
+    };
+    normalize_group_fields(site);
+    let mut groups: Vec<String> = site["key_groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    groups = unique_strings(groups);
+    match op {
+        "create" => {
+            if new_group.is_empty() {
+                return json!({ "ok": false, "msg": "分组名称不能为空" });
+            }
+            if !groups.iter().any(|name| name == new_group) {
+                groups.push(new_group.to_string());
+            }
+            site["key_groups"] = json!(groups);
+        }
+        "note" => {
+            // 只改这一个分组的介绍文字，别的组不动。
+            let note = payload["note"].as_str().unwrap_or("").trim().to_string();
+            if group.is_empty() {
+                return json!({ "ok": false, "msg": "未分组不能写介绍" });
+            }
+            if !site["group_notes"].is_object() {
+                site["group_notes"] = json!({});
+            }
+            if note.is_empty() {
+                site["group_notes"].as_object_mut().map(|notes| notes.remove(group));
+            } else {
+                site["group_notes"][group] = json!(note);
+            }
+        }
+        "rename" => {
+            if group.trim().is_empty() || new_group.is_empty() {
+                return json!({ "ok": false, "msg": "分组名称不能为空" });
+            }
+            let exists = groups.iter().any(|name| name == group)
+                || site["keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|key| key["group"].as_str().map(str::trim) == Some(group));
+            if !exists {
+                return json!({ "ok": false, "msg": "分组不存在" });
+            }
+            if group != new_group {
+                if groups.iter().any(|name| name == new_group) {
+                    return json!({ "ok": false, "msg": "本站已有同名分组，请换一个名称" });
+                }
+                for key in site["keys"].as_array_mut().into_iter().flatten() {
+                    if key["group"].as_str().map(str::trim) == Some(group) {
+                        key["group"] = json!(new_group);
+                    }
+                }
+                for catalog in site["group_model_catalogs"].as_array_mut().into_iter().flatten() {
+                    if catalog["group"].as_str().map(str::trim) == Some(group) {
+                        catalog["group"] = json!(new_group);
+                    }
+                }
+                groups.retain(|name| name != group);
+                groups.push(new_group.to_string());
+                site["key_groups"] = json!(groups);
+                // 改名时介绍也跟着走，不能留在旧名字上。
+                if let Some(notes) = site["group_notes"].as_object_mut() {
+                    if let Some(note) = notes.remove(group) {
+                        notes.insert(new_group.to_string(), note);
+                    }
+                }
+                deduplicate_catalogs(site);
+                rebuild_site_models(site);
+            }
+        }
+        "delete" => {
+            if group.trim().is_empty() {
+                return json!({ "ok": false, "msg": "未分组不能删除" });
+            }
+            let exists = groups.iter().any(|name| name == group)
+                || site["keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|key| key["group"].as_str().map(str::trim) == Some(group));
+            if !exists {
+                return json!({ "ok": false, "msg": "分组不存在" });
+            }
+            for key in site["keys"].as_array_mut().into_iter().flatten() {
+                if key["group"].as_str().map(str::trim) == Some(group) {
+                    key["group"] = json!("");
+                }
+            }
+            groups.retain(|name| name != group);
+            site["key_groups"] = json!(groups);
+            if let Some(notes) = site["group_notes"].as_object_mut() {
+                notes.remove(group);
+            }
+            if let Some(catalogs) = site["group_model_catalogs"].as_array_mut() {
+                catalogs.retain(|catalog| catalog["group"].as_str().map(str::trim) != Some(group));
+            }
+            rebuild_site_models(site);
+        }
+        _ => return json!({ "ok": false, "msg": "不支持的分组操作" }),
+    }
+    let message = match op {
+        "create" => "分组已创建",
+        "rename" => "分组已改名",
+        "note" => "分组介绍已保存",
+        "delete" => "分组已删除，其中的密钥已保留为未分组",
+        _ => "分组已保存",
+    };
+    let mut result = json!({ "ok": true, "msg": message });
+    if op == "delete" {
+        result["models_list"] = site["models_list"].clone();
+    }
+    save(&items);
+    result
+}
+
+fn deduplicate_catalogs(site: &mut Value) {
+    let old = site["group_model_catalogs"].as_array().cloned().unwrap_or_default();
+    let mut merged: Vec<Value> = Vec::new();
+    for catalog in old {
+        let scope = (
+            catalog["group"].as_str().unwrap_or(""),
+            catalog["key_id"].as_str().unwrap_or(""),
+            catalog["base"].as_str().unwrap_or(""),
+            catalog["format"].as_str().unwrap_or(""),
+        );
+        if let Some(pos) = merged.iter().position(|current| {
+            current["group"].as_str() == Some(scope.0)
+                && current["key_id"].as_str() == Some(scope.1)
+                && current["base"].as_str() == Some(scope.2)
+                && current["format"].as_str() == Some(scope.3)
+        }) {
+            let old_checked = merged[pos]["checked_at"].as_str().unwrap_or("");
+            let new_checked = catalog["checked_at"].as_str().unwrap_or("");
+            if new_checked >= old_checked {
+                merged[pos] = catalog;
+            }
+        } else {
+            merged.push(catalog);
+        }
+    }
+    site["group_model_catalogs"] = json!(merged);
+}
+
+fn format_for_site_base<'a>(site: &'a Value, base: &str) -> Option<&'a str> {
+    site["base_urls"].as_array()?.iter().find_map(|entry| {
+        (entry["url"].as_str().unwrap_or("").trim() == base)
+            .then(|| entry["format"].as_str().unwrap_or("openai"))
+    })
+}
+
+fn effective_format(site: &Value, key: &Value, base: &str) -> Option<String> {
+    let own_base = key["base_url"].as_str().unwrap_or("").trim();
+    if !own_base.is_empty() {
+        if own_base != base {
+            return None;
+        }
+        let explicit = key["base_format"].as_str().unwrap_or("").trim();
+        if !explicit.is_empty() {
+            return Some(explicit.to_string());
+        }
+        if let Some(format) = format_for_site_base(site, base) {
+            return Some(format.to_string());
+        }
+        if base.to_ascii_lowercase().trim_end_matches('/').ends_with("/responses") {
+            return Some("openai-resp".into());
+        }
+        return Some(
+            site["base_urls"]
+                .as_array()
+                .and_then(|entries| entries.first())
+                .map(|entry| entry["format"].as_str().unwrap_or("openai"))
+                .unwrap_or("openai")
+                .to_string(),
+        );
+    }
+    format_for_site_base(site, base).map(str::to_string)
+}
+
+fn base_is_safe(base: &str) -> bool {
+    let base = base.trim();
+    if base.is_empty()
+        || base.chars().any(|c| c.is_control() || c.is_whitespace())
+        || base.contains('?')
+        || base.contains('#')
+        || base.contains('\\')
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return false;
+    };
+    let http = scheme.eq_ignore_ascii_case("http");
+    if !http && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if !http {
+        return true;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+fn supported_probe_format(format: &str) -> bool {
+    matches!(format, "openai" | "openai-resp" | "anthropic" | "dashscope")
+}
+
+fn endpoint_matches(site: &Value, key: &Value, base: &str, format: &str) -> bool {
+    if !base_is_safe(base) || !supported_probe_format(format) {
+        return false;
+    }
+    if key["base_url"].as_str().unwrap_or("").trim().is_empty() {
+        return site["base_urls"].as_array().into_iter().flatten().any(|entry| {
+            entry["url"].as_str().unwrap_or("").trim() == base
+                && entry["format"].as_str().unwrap_or("openai") == format
+        });
+    }
+    effective_format(site, key, base).as_deref() == Some(format)
+}
+
+fn anthropic_url(base: &str, action: &str) -> Option<String> {
+    let root = strip_action_suffix(base.trim());
+    if root.is_empty() {
+        return None;
+    }
+    let versioned = ["/v1", "/v1beta", "/v4"]
+        .iter()
+        .any(|suffix| root.ends_with(suffix));
+    Some(if versioned {
+        format!("{root}/{action}")
+    } else {
+        format!("{root}/v1/{action}")
+    })
+}
+
+fn request_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(15))
+        .timeout_connect(std::time::Duration::from_secs(4))
+        .timeout_read(std::time::Duration::from_secs(8))
+        .timeout_write(std::time::Duration::from_secs(4))
+        .build()
+}
+
+fn bounded_response_text(response: ureq::Response) -> String {
+    let mut text = String::new();
+    let _ = response
+        .into_reader()
+        .take(1024 * 1024)
+        .read_to_string(&mut text);
+    text
+}
+
+fn classify_failure(status: u16, body: &str) -> (&'static str, &'static str) {
+    let lower = body.to_ascii_lowercase();
+    if status == 402 || lower.contains("insufficient_quota") || lower.contains("insufficient balance") || lower.contains("credit balance") {
+        ("balance", "上游余额或额度不足")
+    } else if lower.contains("model_not_found") || lower.contains("model not found") || lower.contains("unknown model") {
+        ("model_not_found", "上游不识别此模型")
+    } else if status == 401 || lower.contains("invalid api key") || lower.contains("invalid_api_key") || lower.contains("invalidapikey") || lower.contains("unauthorized") {
+        ("auth", "上游鉴权未通过")
+    } else if status == 403 {
+        ("permission", "当前组合被上游拒绝，可能缺少此模型的调用权限")
+    } else if status == 429 || lower.contains("rate_limit") || lower.contains("rate limit") {
+        ("rate_limit", "上游限流，请稍后再试")
+    } else if status == 200 || status == 404 || status == 400 || status == 405 || status == 415 {
+        ("protocol", "接口路径、模型或协议不匹配")
+    } else {
+        ("network", "上游请求失败")
+    }
+}
+
+fn parse_model_catalog(text: &str) -> Result<Vec<String>, (&'static str, &'static str)> {
+    let body: Value = serde_json::from_str(text).map_err(|_| ("protocol", "上游未返回有效 JSON"))?;
+    if !body["error"].is_null() {
+        return Err(classify_failure(200, text));
+    }
+    let models = body["data"].as_array().or_else(|| body["models"].as_array());
+    let Some(models) = models else {
+        return Err(("protocol", "上游响应中没有模型目录"));
+    };
+    let ids = unique_strings(models.iter().filter_map(|model| {
+        model["id"]
+            .as_str()
+            .or_else(|| model["name"].as_str())
+            .map(|id| id.strip_prefix("models/").unwrap_or(id).to_string())
+    }));
+    if ids.is_empty() {
+        return Err(("protocol", "上游返回了空模型目录"));
+    }
+    Ok(ids)
+}
+
+fn fetch_scoped_models(base: &str, format: &str, key: &str) -> (Result<Vec<String>, (&'static str, &'static str)>, Option<u16>) {
+    if format == "dashscope" && dashscope_native(base) {
+        return (Err(("catalog_unsupported", "此原生接入点没有兼容模型目录；请选本站已登记的兼容接入点获取，检测时也可手输模型名")), None);
+    }
+    let url = match format {
+        "anthropic" => anthropic_url(base, "models"),
+        _ => models_url(base),
+    };
+    let Some(url) = url else {
+        return (Err(("protocol", "Base URL 无效")), None);
+    };
+    let agent = request_agent();
+    let mut request = agent.get(&url).set("User-Agent", PROBE_UA);
+    match format {
+        "anthropic" => {
+            request = request
+                .set("x-api-key", key)
+                .set("anthropic-version", "2023-06-01");
+        }
+        _ => request = request.set("Authorization", &format!("Bearer {key}")),
+    }
+    match request.call() {
+        Ok(response) => {
+            let status = response.status();
+            let text = bounded_response_text(response);
+            (parse_model_catalog(&text), Some(status))
+        }
+        Err(ureq::Error::Status(code, response)) => {
+            let text = bounded_response_text(response);
+            (Err(classify_failure(code, &text)), Some(code))
+        }
+        Err(ureq::Error::Transport(error)) => {
+            let text = error.to_string().to_ascii_lowercase();
+            let category = if text.contains("timed out") || text.contains("timeout") {
+                ("timeout", "上游连接超时")
+            } else {
+                ("network", "无法连接上游")
+            };
+            (Err(category), None)
+        }
+    }
+}
+
+fn valid_model_response(format: &str, body: &Value) -> bool {
+    if !body["error"].is_null() || body["code"].as_str().map(|code| !code.is_empty()).unwrap_or(false) {
+        return false;
+    }
+    let text = match format {
+        "dashscope" if body["output"].is_object() => {
+            let content = &body["output"]["choices"][0]["message"]["content"];
+            content.as_str().map(str::to_string).unwrap_or_else(|| {
+                if let Some(blocks) = content.as_array() {
+                    blocks.iter().filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join(" ")
+                } else { body["output"]["text"].as_str().unwrap_or("").to_string() }
+            })
+        },
+        "openai-resp" => {
+            let mut parts = Vec::new();
+            if let Some(text) = body["output_text"].as_str() {
+                parts.push(text);
+            }
+            if let Some(output) = body["output"].as_array() {
+                for item in output {
+                    if let Some(content) = item["content"].as_array() {
+                        for block in content {
+                            if block["type"].as_str() == Some("output_text") {
+                                if let Some(text) = block["text"].as_str() {
+                                    parts.push(text);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            parts.join(" ")
+        }
+        "anthropic" => body["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"].as_str() == Some("text"))
+            .filter_map(|item| item["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => body["choices"]
+            .as_array()
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice["message"]["content"].as_str())
+            .unwrap_or("")
+            .to_string(),
+    };
+    !text.trim().is_empty()
+}
+
+struct ProbeResult {
+    ok: bool,
+    category: &'static str,
+    msg: String,
+    http_status: Option<u16>,
+}
+
+fn dashscope_native(base: &str) -> bool {
+    !base.contains("/compatible-mode/") && !base.trim_end_matches('/').ends_with("/chat/completions")
+}
+
+fn dashscope_request(base: &str, model: &str) -> (String, Value) {
+    let root = base.trim_end_matches('/');
+    let url = if root.ends_with("/generation") { root.to_string() }
+        else if root.ends_with("/text-generation") || root.ends_with("/multimodal-generation") { format!("{root}/generation") }
+        else if root.ends_with("/api/v1") { format!("{root}/services/aigc/text-generation/generation") }
+        else { format!("{root}/api/v1/services/aigc/text-generation/generation") };
+    let content = if url.contains("/multimodal-generation/") { json!([{ "text": "ping" }]) } else { json!("ping") };
+    (url, json!({ "model": model, "input": { "messages": [{ "role": "user", "content": content }] },
+        "parameters": { "max_tokens": 1, "result_format": "message" } }))
+}
+
+fn send_probe(base: &str, format: &str, key: &str, model: &str) -> ProbeResult {
+    let native_dashscope = format == "dashscope" && dashscope_native(base);
+    let (url, body) = match format {
+        "dashscope" if native_dashscope => dashscope_request(base, model),
+        "openai" | "dashscope" => match chat_url(base) {
+            Some(url) => (url, json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": "ping" }],
+                "max_tokens": 1,
+                "stream": false
+            })),
+            None => return ProbeResult { ok: false, category: "protocol", msg: "Base URL 无效".into(), http_status: None },
+        },
+        "openai-resp" => match responses_url(base) {
+            Some(url) => (url, json!({
+                "model": model,
+                "input": "ping",
+                "max_output_tokens": 16,
+                "stream": false
+            })),
+            None => return ProbeResult { ok: false, category: "protocol", msg: "Base URL 无效".into(), http_status: None },
+        },
+        "anthropic" => match anthropic_url(base, "messages") {
+            Some(url) => (url, json!({
+                "model": model,
+                "max_tokens": 1,
+                "messages": [{ "role": "user", "content": "ping" }]
+            })),
+            None => return ProbeResult { ok: false, category: "protocol", msg: "Base URL 无效".into(), http_status: None },
+        },
+        _ => return ProbeResult { ok: false, category: "protocol", msg: "不支持的接入协议".into(), http_status: None },
+    };
+    let agent = request_agent();
+    let mut request = agent
+        .post(&url)
+        .set("Content-Type", "application/json")
+        .set("User-Agent", PROBE_UA);
+    request = if format == "anthropic" {
+        request
+            .set("x-api-key", key)
+            .set("anthropic-version", "2023-06-01")
+    } else {
+        request.set("Authorization", &format!("Bearer {key}"))
+    };
+    match request.send_json(body) {
+        Ok(response) => {
+            let status = response.status();
+            let text = bounded_response_text(response);
+            let parsed = serde_json::from_str::<Value>(&text);
+            match parsed {
+                Ok(body) if valid_model_response(format, &body) => ProbeResult {
+                    ok: true,
+                    category: "success",
+                    msg: "已收到有效模型响应".into(),
+                    http_status: Some(status),
+                },
+                Ok(body) => {
+                    let (category, msg) = classify_failure(status, &body.to_string());
+                    ProbeResult { ok: false, category, msg: if category == "protocol" { "上游响应格式异常".into() } else { msg.into() }, http_status: Some(status) }
+                }
+                Err(_) => ProbeResult {
+                    ok: false,
+                    category: "protocol",
+                    msg: "上游未返回有效模型响应".into(),
+                    http_status: Some(status),
+                },
+            }
+        }
+        Err(ureq::Error::Status(code, response)) => {
+            let text = bounded_response_text(response);
+            let (category, msg) = classify_failure(code, &text);
+            ProbeResult { ok: false, category, msg: msg.into(), http_status: Some(code) }
+        }
+        Err(ureq::Error::Transport(error)) => {
+            let text = error.to_string().to_ascii_lowercase();
+            let (category, msg) = if text.contains("timed out") || text.contains("timeout") {
+                ("timeout", "上游连接超时")
+            } else {
+                ("network", "无法连接上游")
+            };
+            ProbeResult { ok: false, category, msg: msg.into(), http_status: None }
+        }
+    }
+}
+
+fn snapshot_key(site_id: &str, key_id: &str) -> Option<(Value, Value)> {
+    let _guard = crate::commands::cmd_guard();
+    sites()
+        .into_iter()
+        .find(|site| site["id"].as_str() == Some(site_id))
+        .and_then(|site| {
+            site["keys"]
+                .as_array()?
+                .iter()
+                .find(|key| key["id"].as_str() == Some(key_id))
+                .cloned()
+                .map(|key| (site, key))
+        })
+}
+
+fn current_key_matches(site_id: &str, key_id: &str, group: Option<&str>, base: &str, format: &str, secret: &str) -> bool {
+    let Some(site) = sites().into_iter().find(|site| site["id"].as_str() == Some(site_id)) else {
+        return false;
+    };
+    let Some(key) = site["keys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|key| key["id"].as_str() == Some(key_id))
+    else {
+        return false;
+    };
+    key["key"].as_str().unwrap_or("") == secret
+        && group.map(|expected| key["group"].as_str().unwrap_or("") == expected).unwrap_or(true)
+        && endpoint_matches(&site, key, base, format)
+}
+
+fn key_probe_once(payload: &Value) -> Value {
+    let site_id = payload["site"].as_str().unwrap_or("").to_string();
+    let key_id = payload["id"].as_str().unwrap_or("").to_string();
+    let base = payload["base"].as_str().unwrap_or("").trim().to_string();
+    let format = payload["format"].as_str().unwrap_or("").trim().to_string();
+    let model = payload["model"].as_str().unwrap_or("").trim().to_string();
+    let request_id = payload["request_id"].as_str().unwrap_or("").to_string();
+    let Some(flight) = begin_probe(&request_id, format!("key-probe|{site_id}|{key_id}")) else {
+        return json!({ "ok": false, "msg": "缺少 request_id", "category": "protocol", "elapsed_ms": 0, "base": base, "format": format, "model": model, "key_id": key_id, "checked_at": "" });
+    };
+    let checked_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let result = (|| -> Value {
+        if model.is_empty() {
+            return result_with_probe_data(
+                ProbeResult { ok: false, category: "model_required", msg: "请先选择或输入模型名".into(), http_status: None },
+                0, &base, &format, &model, &key_id, &checked_at,
+            );
+        }
+        let Some((site, key)) = snapshot_key(&site_id, &key_id) else {
+            return result_with_probe_data(
+                ProbeResult { ok: false, category: "configuration", msg: "站点或密钥不存在".into(), http_status: None },
+                0, &base, &format, &model, &key_id, &checked_at,
+            );
+        };
+        let secret = key["key"].as_str().unwrap_or("").to_string();
+        if secret.is_empty() {
+            return result_with_probe_data(
+                ProbeResult { ok: false, category: "auth", msg: "密钥不可用或保管箱已锁定".into(), http_status: None },
+                0, &base, &format, &model, &key_id, &checked_at,
+            );
+        }
+        if !endpoint_matches(&site, &key, &base, &format) {
+            return result_with_probe_data(
+                ProbeResult { ok: false, category: "protocol", msg: "接入点与协议未在本站或此密钥中登记".into(), http_status: None },
+                0, &base, &format, &model, &key_id, &checked_at,
+            );
+        }
+        if !probe_is_current(&request_id, &flight) {
+            return result_with_probe_data(ProbeResult { ok: false, category: "cancelled", msg: "已停止等待，未发送请求".into(), http_status: None },
+                0, &base, &format, &model, &key_id, &checked_at);
+        }
+        let started = std::time::Instant::now();
+        let mut probe = send_probe(&base, &format, &secret, &model);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if !probe_is_current(&request_id, &flight) {
+            probe.ok = false;
+            probe.category = "cancelled";
+            probe.msg = "请求已取消或已被新请求取代".into();
+            return result_with_probe_data(probe, elapsed_ms, &base, &format, &model, &key_id, &checked_at);
+        }
+        let _guard = crate::commands::cmd_guard();
+        let mut items = sites();
+        let Some(current_site) = find_site_mut(&mut items, &site_id) else {
+            probe.ok = false;
+            probe.category = "stale";
+            probe.msg = "配置已变化，未保存本次结果".into();
+            return result_with_probe_data(probe, elapsed_ms, &base, &format, &model, &key_id, &checked_at);
+        };
+        let current_key_pos = current_site["keys"]
+            .as_array()
+            .and_then(|keys| keys.iter().position(|key| key["id"].as_str() == Some(key_id.as_str())));
+        let Some(current_key_pos) = current_key_pos else {
+            probe.ok = false;
+            probe.category = "stale";
+            probe.msg = "配置已变化，未保存本次结果".into();
+            return result_with_probe_data(probe, elapsed_ms, &base, &format, &model, &key_id, &checked_at);
+        };
+        let same = {
+            let current_key = &current_site["keys"][current_key_pos];
+            current_key["key"].as_str().unwrap_or("") == secret
+                && current_key["group"].as_str().unwrap_or("") == key["group"].as_str().unwrap_or("")
+                && endpoint_matches(current_site, current_key, &base, &format)
+        };
+        if !same || !probe_is_current(&request_id, &flight) {
+            probe.ok = false;
+            probe.category = "stale";
+            probe.msg = "配置已变化或请求已取消，未保存本次结果".into();
+            return result_with_probe_data(probe, elapsed_ms, &base, &format, &model, &key_id, &checked_at);
+        }
+        current_site["keys"][current_key_pos]["last_probe"] = json!({
+            "ok": probe.ok,
+            "category": probe.category,
+            "elapsed_ms": elapsed_ms,
+            "http_status": probe.http_status,
+            "base": base,
+            "format": format,
+            "model": model,
+            "key_id": key_id,
+            "checked_at": checked_at,
+            "msg": probe.msg,
+        });
+        save(&items);
+        result_with_probe_data(probe, elapsed_ms, &base, &format, &model, &key_id, &checked_at)
+    })();
+    finish_probe(&request_id, &flight);
+    result
+}
+
+fn result_with_probe_data(result: ProbeResult, elapsed_ms: u64, base: &str, format: &str, model: &str, key_id: &str, checked_at: &str) -> Value {
+    json!({
+        "ok": result.ok,
+        "msg": result.msg,
+        "category": result.category,
+        "elapsed_ms": elapsed_ms,
+        "http_status": result.http_status,
+        "base": base,
+        "format": format,
+        "model": model,
+        "key_id": key_id,
+        "checked_at": checked_at,
+    })
+}
+
+fn group_models(payload: &Value) -> Value {
+    let site_id = payload["site"].as_str().unwrap_or("").to_string();
+    let group = payload["group"].as_str().unwrap_or("").to_string();
+    let key_id = payload["id"].as_str().unwrap_or("").to_string();
+    let base = payload["base"].as_str().unwrap_or("").trim().to_string();
+    let format = payload["format"].as_str().unwrap_or("").trim().to_string();
+    let request_id = payload["request_id"].as_str().unwrap_or("").to_string();
+    let Some(flight) = begin_probe(
+        &request_id,
+        format!("group-models|{site_id}|{group}|{key_id}|{base}|{format}"),
+    ) else {
+        return json!({ "ok": false, "msg": "缺少 request_id", "category": "protocol", "models": [], "catalog": null });
+    };
+    let result = (|| {
+        let Some((site, key)) = snapshot_key(&site_id, &key_id) else {
+            return json!({ "ok": false, "msg": "站点或密钥不存在", "category": "protocol", "models": [], "catalog": null });
+        };
+        let secret = key["key"].as_str().unwrap_or("").to_string();
+        if key["group"].as_str().unwrap_or("") != group {
+            return json!({ "ok": false, "msg": "所选密钥已不属于此分组", "category": "protocol", "models": [], "catalog": null });
+        }
+        if secret.is_empty() {
+            return json!({ "ok": false, "msg": "密钥不可用或保管箱已锁定", "category": "auth", "models": [], "catalog": null });
+        }
+        if !endpoint_matches(&site, &key, &base, &format) {
+            return json!({ "ok": false, "msg": "接入点与协议未在本站或此密钥中登记", "category": "protocol", "models": [], "catalog": null });
+        }
+        let old_catalog = site["group_model_catalogs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|catalog| catalog_scope_matches(catalog, &group, &key_id, &base, &format))
+            .cloned();
+        if !probe_is_current(&request_id, &flight) {
+            return json!({ "ok": false, "msg": "已停止等待，未发送请求", "category": "cancelled", "models": [], "catalog": old_catalog });
+        }
+        let (models, status) = fetch_scoped_models(&base, &format, &secret);
+        match models {
+            Ok(models) => {
+                if !probe_is_current(&request_id, &flight) {
+                    return json!({ "ok": false, "msg": "请求已取消或已被新请求取代；未更新目录", "category": "cancelled", "models": [], "catalog": old_catalog });
+                }
+                let checked_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                let catalog = json!({
+                    "group": group,
+                    "key_id": key_id,
+                    "base": base,
+                    "format": format,
+                    "models": models,
+                    "checked_at": checked_at,
+                });
+                if !current_key_matches(&site_id, &key_id, Some(&group), &base, &format, &secret)
+                    || !probe_is_current(&request_id, &flight)
+                {
+                    return json!({ "ok": false, "msg": "配置已变化或请求已取消；未更新目录", "category": "cancelled", "models": [], "catalog": old_catalog });
+                }
+                let _guard = crate::commands::cmd_guard();
+                let mut items = sites();
+                let Some(current_site) = find_site_mut(&mut items, &site_id) else {
+                    return json!({ "ok": false, "msg": "站点已删除；未更新目录", "category": "cancelled", "models": [], "catalog": old_catalog });
+                };
+                let current_key = current_site["keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|key| key["id"].as_str() == Some(key_id.as_str()));
+                if !current_key
+                    .map(|key| {
+                        key["key"].as_str().unwrap_or("") == secret
+                            && key["group"].as_str().unwrap_or("") == group
+                            && endpoint_matches(current_site, key, &base, &format)
+                    })
+                    .unwrap_or(false)
+                    || !probe_is_current(&request_id, &flight)
+                {
+                    return json!({ "ok": false, "msg": "配置已变化或请求已取消；未更新目录", "category": "cancelled", "models": [], "catalog": old_catalog });
+                }
+                let catalogs = current_site["group_model_catalogs"].as_array_mut().expect("normalized catalog list");
+                if let Some(existing) = catalogs.iter_mut().find(|current| catalog_scope_matches(current, &group, &key_id, &base, &format)) {
+                    *existing = catalog.clone();
+                } else {
+                    catalogs.push(catalog.clone());
+                }
+                rebuild_site_models(current_site);
+                save(&items);
+                json!({ "ok": true, "msg": format!("获取到 {} 个模型", catalog["models"].as_array().map(|a| a.len()).unwrap_or(0)), "category": "success", "http_status": status, "models": catalog["models"], "catalog": catalog })
+            }
+            Err((category, msg)) => json!({ "ok": false, "msg": msg, "category": category, "http_status": status, "models": [], "catalog": old_catalog }),
+        }
+    })();
+    finish_probe(&request_id, &flight);
+    result
+}
+
+pub fn key_tools_action(act: &str, payload: &Value) -> Option<Value> {
+    match act {
+        "key_group_update" => Some(group_update(payload)),
+        "key_probe_once" => Some(key_probe_once(payload)),
+        "key_catalog_check" => Some(key_catalog_check(payload)),
+        "group_models" => Some(group_models(payload)),
+        "key_probe_cancel" => Some(cancel_probe(payload["request_id"].as_str().unwrap_or(""))),
+        _ => None,
+    }
+}
+
+/// 「测试」：只问模型目录给不给看。
+/// 与「请求」分开是因为两件事结论不一样：有的站 /models 谁问都给，
+/// 坏 key 也显示可用（2026-11-05 小红书 Dots 实测），真调用才见分晓。
+/// 目录读得到**不能**当成"密钥能用"，界面必须这么写。
+fn key_catalog_check(payload: &Value) -> Value {
+    let site_id = payload["site"].as_str().unwrap_or("").to_string();
+    let key_id = payload["id"].as_str().unwrap_or("").to_string();
+    let base = payload["base"].as_str().unwrap_or("").trim().to_string();
+    let format = payload["format"].as_str().unwrap_or("").trim().to_string();
+    let request_id = payload["request_id"].as_str().unwrap_or("").to_string();
+    let Some(flight) = begin_probe(
+        &request_id,
+        format!("catalog-check|{site_id}|{key_id}|{base}|{format}"),
+    ) else {
+        return json!({ "ok": false, "msg": "缺少 request_id", "category": "protocol", "elapsed_ms": 0, "base": base, "format": format, "model": "", "key_id": key_id, "checked_at": "" });
+    };
+    let checked_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let result = (|| -> Value {
+        let Some((site, key)) = snapshot_key(&site_id, &key_id) else {
+            return json!({ "ok": false, "msg": "站点或密钥不存在", "category": "configuration", "elapsed_ms": 0, "base": base, "format": format, "model": "", "key_id": key_id, "checked_at": checked_at });
+        };
+        let secret = key["key"].as_str().unwrap_or("").to_string();
+        if secret.is_empty() {
+            return json!({ "ok": false, "msg": "密钥不可用或保管箱已锁定", "category": "auth", "elapsed_ms": 0, "base": base, "format": format, "model": "", "key_id": key_id, "checked_at": checked_at });
+        }
+        if !endpoint_matches(&site, &key, &base, &format) {
+            return json!({ "ok": false, "msg": "接入点与协议未在本站或此密钥中登记", "category": "protocol", "elapsed_ms": 0, "base": base, "format": format, "model": "", "key_id": key_id, "checked_at": checked_at });
+        }
+        if !probe_is_current(&request_id, &flight) {
+            return json!({ "ok": false, "msg": "已停止等待，未发送请求", "category": "cancelled", "elapsed_ms": 0, "base": base, "format": format, "model": "", "key_id": key_id, "checked_at": checked_at });
+        }
+        let started = std::time::Instant::now();
+        let (models, status) = fetch_scoped_models(&base, &format, &secret);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match models {
+            Ok(models) => json!({
+                "ok": true,
+                "msg": format!("目录可读（{elapsed_ms}ms）：读到 {} 个模型。注意这不能证明能调用，实际调用请用「请求」", models.len()),
+                "category": "success",
+                "elapsed_ms": elapsed_ms,
+                "http_status": status,
+                "base": base,
+                "format": format,
+                "model": "",
+                "key_id": key_id,
+                "checked_at": checked_at,
+                "models": models,
+            }),
+            Err((category, msg)) => json!({
+                "ok": false,
+                "msg": format!("目录未读到（{elapsed_ms}ms）：{msg}"),
+                "category": category,
+                "elapsed_ms": elapsed_ms,
+                "http_status": status,
+                "base": base,
+                "format": format,
+                "model": "",
+                "key_id": key_id,
+                "checked_at": checked_at,
+            }),
+        }
+    })();
+    finish_probe(&request_id, &flight);
+    result
 }
 
 /// 用 GET {base}/v1/models 测活；返回 (可用?, 说明, 模型数)
@@ -1267,7 +2489,8 @@ pub fn probe_models(base_url: &str, key: &str) -> (bool, String, Vec<String>) {
 /// 测活和拉模型要的是 API 根：先把这些后缀剥掉再拼 /models，
 /// 否则拼出来是 .../chat/completions/v1/models，必然 HTTP 404
 /// （她 2026-10-28：带 chat/completions 或 responses 的永远测不通，就这个原因）。
-fn strip_action_suffix(mut base: &str) -> &str {
+fn strip_action_suffix(base: &str) -> &str {
+    let mut base = base.trim_end_matches('/');
     const ACTIONS: &[&str] = &[
         "/chat/completions", "/responses", "/completions", "/messages", "/embeddings",
     ];
@@ -1387,6 +2610,10 @@ pub fn all_keys() -> Vec<(String, Value)> {
 }
 
 #[cfg(test)]
+#[path = "key_tools_tests.rs"]
+mod key_tools_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1459,6 +2686,7 @@ mod tests {
     /// 两级存储回路：建站 → 加多个 key → 打码展示 → 取原文 → 改 key → 删 key → 删站
     #[test]
     fn nested_store_roundtrip() {
+        let _guard = test_store_guard();
         use_tmp_store("roundtrip");
         let site_id = new_id("p");
         let site = json!({

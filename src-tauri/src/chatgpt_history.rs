@@ -2,12 +2,15 @@ use super::*;
 
 pub(super) fn seed(m: &Value) -> Result<Value, String> {
     start_sync();
+    // 整体搬家的入口链接先解析成真实目标：Python 脚本只认普通目录，
+    // 直接把 C 盘的 `.codex` 指针喂过去会报「History links are not supported」。
+    let canonical = reg::resolve_relocation(native_home());
     if is_native(m) {
-        return Ok(json!({"storage":"shared","canonical":native_home(),"preserved_existing":true}));
+        return Ok(json!({"storage":"shared","canonical":canonical,"preserved_existing":true}));
     }
     let target = writable(m)?;
     fs::create_dir_all(&target).map_err(|e|e.to_string())?;
-    let result=run_shared(vec![native_home(),target],vec![])?;
+    let result=run_shared(vec![canonical,target],vec![])?;
     if result["pending"].as_array().is_some_and(|v|!v.is_empty()){
         return Err(format!("共享历史接入未完成，原记录保留：{}",result["pending"]));
     }
@@ -24,7 +27,7 @@ pub(super) fn seed(m: &Value) -> Result<Value, String> {
 
 fn run_shared(homes:Vec<PathBuf>,busy:Vec<PathBuf>)->Result<Value,String>{
     run_python(include_str!("../scripts/chatgpt-history-shared.py"),json!({
-        "canonical":native_home(),"homes":homes,"busy_homes":busy,
+        "canonical":reg::resolve_relocation(native_home()),"homes":homes,"busy_homes":busy,
         "state_dir":reg::base_dir().join("history-sync"),
         "sync_script":include_str!("../scripts/chatgpt-history-sync.py"),
         "history_script":include_str!("../scripts/chatgpt-history.py")
@@ -76,13 +79,16 @@ fn start_sync(){
         {
             // Serialize with credential imports and initial history seeding.
             let _guard=IO_LOCK.lock().unwrap_or_else(|e|e.into_inner());
-            let mut homes=vec![native_home()];
+            // 整体搬家留下的入口链接先解析成真实目标：下面的 check_plain_path 和
+            // Python 同步脚本只认普通目录，把 C 盘的指针直接喂过去会被判成"不支持的链接"。
+            let canonical=reg::resolve_relocation(native_home());
+            let mut homes=vec![canonical.clone()];
             let mut busy=vec![];
             let snapshot=procs::snapshot_fresh();
             for account in reg::load_instances(APP){
-                let path=home(&account);
+                let path=reg::resolve_relocation(home(&account));
                 if !instance_pids(&account,&snapshot).is_empty(){busy.push(path.clone());}
-                if (path==native_home()||under(&path,&reg::base_dir().join("chatgpt-auth")))
+                if (path==canonical||under(&path,&reg::base_dir().join("chatgpt-auth")))
                     && check_plain_path(&path).is_ok() && !homes.contains(&path){homes.push(path);}
             }
             if homes.len()>1{
@@ -100,9 +106,11 @@ fn repair_paths(m:&Value)->Result<(PathBuf,PathBuf),String>{
     if !under(&target,&reg::base_dir().join("chatgpt-auth")) || !under(&browser,&reg::instances_dir(APP)) {
         return Err("该账号不属于独立实例资料范围，未修改项目状态".into());
     }
-    let source=m["history_source_home"].as_str().map(PathBuf::from).unwrap_or_else(native_home);
+    let source=reg::resolve_relocation(
+        m["history_source_home"].as_str().map(PathBuf::from).unwrap_or_else(native_home)
+    );
     check_plain_path(&source)?;
-    if source!=native_home()&&!reg::load_instances(APP).iter().any(|i|home(i)==source){return Err("项目修复来源未登记".into());}
+    if source!=reg::resolve_relocation(native_home())&&!reg::load_instances(APP).iter().any(|i|home(i)==source){return Err("项目修复来源未登记".into());}
     Ok((source,target))
 }
 

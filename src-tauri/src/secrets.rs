@@ -20,6 +20,18 @@ const KDF: &str = "pbkdf2-sha512";
 static CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 /// 当前会话的主密码派生密钥；None = 只靠 DPAPI 那一层
 static ENTROPY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+// 串行化从缓存取快照到原子替换文件的整个过程，也覆盖主密码变化。
+static VAULT_IO: Mutex<()> = Mutex::new(());
+
+fn write_vault(value: &Value) -> Result<(), String> {
+    let dir = base_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), value).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp.persist(dir.join("vault.json")).map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -164,6 +176,11 @@ fn protect(plain: &[u8], entropy: &[u8]) -> Result<String, String> {
     )
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn fixture_dpapi_bytes(text: &str) -> Vec<u8> {
+    b64_decode(&protect(text.as_bytes(), &[]).unwrap()).unwrap()
+}
+
 fn unprotect(blob: &str, entropy: &[u8]) -> Result<Vec<u8>, String> {
     let e = if entropy.is_empty() {
         String::new()
@@ -215,6 +232,11 @@ fn entropy_now() -> Vec<u8> {
 /// 内存里的明文库重新加密写盘。整包一次 DPAPI，省得几十个 key 弹几十次进程。
 /// 锁定状态（CACHE 是 None）必须拒绝写：那时内存里没有原有凭据，一写就把整包覆盖了。
 pub fn flush() -> Result<(), String> {
+    let _guard = VAULT_IO.lock().unwrap_or_else(|p| p.into_inner());
+    flush_locked()
+}
+
+fn flush_locked() -> Result<(), String> {
     let map = match CACHE.lock() {
         Ok(g) => match g.as_ref() {
             Some(m) => m.clone(),
@@ -237,9 +259,7 @@ pub fn flush() -> Result<(), String> {
         "plaintext_left": plaintext_left(),
         "blob": blob,
     });
-    let _ = fs::create_dir_all(base_dir());
-    fs::write(file(), serde_json::to_string_pretty(&out).unwrap_or_default())
-        .map_err(|e| e.to_string())
+    write_vault(&out)
 }
 
 /// 锁定期间留在文档里的明文条数，解锁后由 sweep 收进保管箱并清零
@@ -272,6 +292,7 @@ fn load_map(text: &[u8]) {
 /// 启动时读一次保管箱。没设主密码就当场解出来进内存（DPAPI 免输密码）；
 /// 设了主密码则保持锁定，等界面输入。
 pub fn load() {
+    let _guard = VAULT_IO.lock().unwrap_or_else(|p| p.into_inner());
     if !supported() {
         return;
     }
@@ -285,7 +306,7 @@ pub fn load() {
                     *g = Some(HashMap::new());
                 }
             }
-            let _ = flush();
+            let _ = flush_locked();
             return;
         }
     };
@@ -383,6 +404,7 @@ pub fn status_json() -> Value {
 /// 设 / 改主密码。要求此刻拿得到明文（没设过密码，或本会话已解锁），
 /// 否则连库都解不开，改了密码等于把数据锁死。
 pub fn set_password(pwd: &str, again: &str, hint: &str) -> (bool, String) {
+    let _guard = VAULT_IO.lock().unwrap_or_else(|p| p.into_inner());
     if !supported() {
         return (false, "这台机器不是 Windows，用不了 DPAPI".into());
     }
@@ -425,7 +447,7 @@ pub fn set_password(pwd: &str, again: &str, hint: &str) -> (bool, String) {
         "count": map.len(), "blob": blob,
     });
     let n = map.len();
-    if let Err(e) = fs::write(file(), serde_json::to_string_pretty(&out).unwrap_or_default()) {
+    if let Err(e) = write_vault(&out) {
         return (false, format!("写保管箱失败：{}", e));
     }
     if let Ok(mut g) = ENTROPY.lock() {
@@ -442,6 +464,7 @@ pub fn set_password(pwd: &str, again: &str, hint: &str) -> (bool, String) {
 }
 
 pub fn unlock(pwd: &str) -> (bool, String) {
+    let _guard = VAULT_IO.lock().unwrap_or_else(|p| p.into_inner());
     let m = meta();
     if !m["has_password"].as_bool().unwrap_or(false) {
         return (false, "没设主密码，不用解锁。".into());
@@ -475,10 +498,11 @@ fn flush_count() -> Result<(), String> {
     if let Some(o) = m.as_object_mut() {
         o.insert("count".into(), json!(count()));
     }
-    fs::write(file(), serde_json::to_string_pretty(&m).unwrap_or_default()).map_err(|e| e.to_string())
+    write_vault(&m)
 }
 
 pub fn lock() -> String {
+    let _guard = VAULT_IO.lock().unwrap_or_else(|p| p.into_inner());
     if let Ok(mut g) = CACHE.lock() {
         *g = None;
     }
@@ -489,6 +513,7 @@ pub fn lock() -> String {
 }
 
 pub fn remove_password() -> (bool, String) {
+    let _guard = VAULT_IO.lock().unwrap_or_else(|p| p.into_inner());
     let m = meta();
     if !m["has_password"].as_bool().unwrap_or(false) {
         return (false, "本来就没设主密码。".into());
@@ -515,7 +540,7 @@ pub fn remove_password() -> (bool, String) {
         "updated": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         "count": map.len(), "blob": blob,
     });
-    if let Err(e) = fs::write(file(), serde_json::to_string_pretty(&out).unwrap_or_default()) {
+    if let Err(e) = write_vault(&out) {
         return (false, format!("写保管箱失败：{}", e));
     }
     if let Ok(mut g) = ENTROPY.lock() {

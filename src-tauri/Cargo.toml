@@ -42,6 +42,11 @@ indexmap = { version = "1.9", features = ["std"] }
 # 官网逐资源包额度要驾驶舱自己开窗口登录，登录后从那个 WebView2 的 cookie 罐里取会话
 # （见 webquota.rs）。版本必须和 tauri/wry 用的那条链一致，否则 ICoreWebView2* 类型对不上。
 [target.'cfg(windows)'.dependencies]
+# MSIX 包「是否已注册给当前用户」只认 AppModel Repository 里那条记录——
+# 商店更新会先把新版本 Stage 到 WindowsApps（目录、文件全齐），注册要等提交，
+# 这段时间按目录挑路径会挑中未注册的包（见 registry::glob_best）。
+# 走注册表读比调 Get-AppxPackage 快，也不用起 powershell。
+winreg = "0.55"
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
 

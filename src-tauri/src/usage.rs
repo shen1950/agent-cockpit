@@ -9,9 +9,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 type CollectResult = Result<Option<Value>, String>;
-static CACHE: OnceLock<Mutex<HashMap<String, (Instant, CollectResult)>>> = OnceLock::new();
-static KEY_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-static RUNTIME: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 const SCRIPT: &str = include_str!("../scripts/usage-local.py");
 // Official CPython 3.14.10 embeddable Windows x64 package, SHA-256
 // 90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159.
@@ -53,6 +50,17 @@ pub fn collect(app_id: &str, data_dir: &str) -> Option<Value> {
 /// Distinguish unavailable runtime, inaccessible data, timeout and empty history.
 /// Diagnostic messages never expose paths, credentials or conversation text.
 pub fn collect_with_error(app_id: &str, data_dir: &str) -> CollectResult {
+    collect_inner(app_id, data_dir, false)
+}
+
+/// 采集结果 + 原始记录。原始记录（`_records`）是全部逐条用量数据，
+/// 内存占用大（18 个账号合计几百 MB），只在采集那一轮算汇总时用得上。
+/// 汇总结果和原始记录分开缓存：前者长期缓存，后者跟着采集周期走。
+pub fn collect_with_records(app_id: &str, data_dir: &str) -> CollectResult {
+    collect_inner(app_id, data_dir, true)
+}
+
+fn collect_inner(app_id: &str, data_dir: &str, want_records: bool) -> CollectResult {
     if data_dir.trim().is_empty() { return Ok(None); }
     let candidate=Path::new(data_dir);
     if !supported(app_id) && !["projects","sessions","tmp"].iter().any(|p|candidate.join(p).is_dir())
@@ -66,10 +74,18 @@ pub fn collect_with_error(app_id: &str, data_dir: &str) -> CollectResult {
     }
     let path = path.canonicalize().map_err(|_| "无法解析本地用量目录。".to_string())?;
     let key = format!("{}|{}", app_id, path.to_string_lossy().to_lowercase());
-    cached_source(key, || run_helper(app_id, &path))
+    cached_source(key, want_records, || run_helper(app_id, &path))
 }
 
-fn cached_source(key: String, fetch: impl FnOnce() -> CollectResult) -> CollectResult {
+// Dashboard scans already have a single-flight lock and a sampling interval.
+// Only an actual read establishes a new observation for the rate calculation.
+static CACHE: OnceLock<Mutex<HashMap<String, (Instant, CollectResult)>>> = OnceLock::new();
+static KEY_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+static RUNTIME: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+/// Lifetime for summary-only reads. Each dashboard sampling round reads fresh records.
+const SOURCE_TTL: Duration = Duration::from_secs(90);
+
+fn cached_source(key: String, want_records: bool, fetch: impl FnOnce() -> CollectResult) -> CollectResult {
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     // Serialize repeated requests for the same source without blocking unrelated sources.
     let flight = {
@@ -78,15 +94,26 @@ fn cached_source(key: String, fetch: impl FnOnce() -> CollectResult) -> CollectR
         held.entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     };
     let _flight = flight.lock().unwrap_or_else(|e| e.into_inner());
-    {
+    if !want_records {
         let held = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, value)) = held.get(&key) {
-            if at.elapsed() < Duration::from_secs(15) { return value.clone(); }
+            if at.elapsed() < SOURCE_TTL { return value.clone(); }
         }
     }
-    let value = fetch();
-    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), value.clone()));
-    value
+    let mut result = fetch();
+    let records = result.as_mut().ok().and_then(Option::as_mut)
+        .and_then(Value::as_object_mut).and_then(|obj| obj.remove("_records"));
+    {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|_, (at, _)| at.elapsed() < SOURCE_TTL);
+        held.insert(key, (Instant::now(), result.clone()));
+    }
+    if want_records {
+        if let (Ok(Some(summary)), Some(records)) = (&mut result, records) {
+            summary["_records"] = records;
+        }
+    }
+    result
 }
 
 /// Extract only flat ordinary files from the signed-distribution archive, to a
@@ -389,7 +416,7 @@ mod tests {
             let active = active.clone(); let peak = peak.clone(); let gate = gate.clone();
             handles.push(std::thread::spawn(move || {
                 gate.wait();
-                cached_source(format!("test-source-{stamp}-{index}"), || {
+                cached_source(format!("test-source-{stamp}-{index}"), false, || {
                     let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(current, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(500));
@@ -403,6 +430,17 @@ mod tests {
     }
 
     #[test]
+    fn records_are_fresh_each_round_and_never_in_summary_cache() {
+        let key = "test-record-ownership";
+        for total in [1, 2] {
+            let data = cached_source(key.into(), true, || Ok(Some(json!({"total":total,"_records":[total]})))).unwrap().unwrap();
+            assert_eq!(data["_records"], json!([total]));
+            let summary = cached_source(key.into(), false, || panic!("expected summary hit")).unwrap().unwrap();
+            assert_eq!(summary, json!({"total":total}));
+        }
+    }
+
+    #[test]
     fn simultaneous_same_source_is_fetched_only_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
@@ -413,7 +451,7 @@ mod tests {
             let calls = calls.clone(); let gate = gate.clone();
             handles.push(std::thread::spawn(move || {
                 gate.wait();
-                cached_source(format!("test-same-source-{stamp}"), || {
+                cached_source(format!("test-same-source-{stamp}"), false, || {
                     calls.fetch_add(1, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(100));
                     Ok(Some(json!({"total": 42})))
