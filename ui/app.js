@@ -38,6 +38,9 @@ const S = {
   // 一键接入向导：选 Agent → 登录 → 选模型 → 接通
   guide: { app: '', phase: '', userPicked: false, busy: false, result: null, error: '' },
 };
+let keyTools = null; // 独立的紧凑分组目录与单次检测，初始化时加载。
+let discoveryReview = null; // 本机程序候选审核，不把未知软件静默过滤。
+let expiryAlerts = null;
 
 /* ---------------- 外观：主题/密度/字号都来自设置页，不再占顶栏 ---------------- */
 const navDrag = { active: false };
@@ -125,24 +128,15 @@ const ACT_ICONS = {
   plug: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.7 9.3l2.6-2.6"/><path d="M7.7 4.2l1.1-1.1a2.55 2.55 0 0 1 3.6 3.6l-1.1 1.1"/><path d="M8.3 11.8l-1.1 1.1a2.55 2.55 0 0 1-3.6-3.6l1.1-1.1"/></svg>',
   trash: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.3h11"/><path d="M6.3 4.3V3.2a1.1 1.1 0 0 1 1.1-1.1h1.2a1.1 1.1 0 0 1 1.1 1.1v1.1"/><path d="M4.2 4.3l.6 8.3a1.2 1.2 0 0 0 1.2 1.1h4a1.2 1.2 0 0 0 1.2-1.1l.6-8.3"/></svg>',
 };
-/* key 测试在途表：站点不通时一次要等 10 秒，连点几下就排一队，
-   界面像卡死（B.ai 那次就是这么"不断返回失败"的）。在途期间按钮自锁，
-   并明说"正在测"，不让请求叠起来。 */
-const KEY_TESTING = new Set();
-function keyTestBusy(site, id) { return KEY_TESTING.has(`${site}|${id}`); }
-/* 「测试」只换那一行的操作格：整表重建会把这行上下所有节点拔掉重插，
-   页面长度一变、滚动锚点一丢，就是"点一下整页往上错一截"。
-   定点替换一个 <td>，别处的节点全活着，位置纹丝不动。 */
+/* 行内两个入口：测试看模型目录给不给看，请求才真发一次对话。
+   两者结论不同（有的站 /models 谁问都给，坏 key 也显示"可用"），
+   所以不能合成一个——她 2026-11-21 明确要求分开。 */
 function keyActTd(site, k) {
   return el('td', { class: 'acts', data: { kat: keySelSig(site.id, k.id) } },
-    keyTestBusy(site.id, k.id)
-      ? el('span', { class: 'muted', title: '正在向站点发请求，等它回来' }, '测试中…')
-      : iconBtn('test', () => keyTest(site.id, k.id),
-        '测试：向站点的接入点发一次 GET /models，验证这把 Key 还能不能用'),
-    // 「请求」= 真发一条最小对话。模型清单打得通 ≠ key 真能用：
-    // 有的站点 /models 谁问都给（小红书 Dots 就这样），真调用才 403。
-    iconBtn('chat', (e) => keyChat(site.id, k.id, e.currentTarget),
-      '请求：真发一条最小对话（POST /chat/completions），验证上游认不认这把 Key。\n点名一个模型、只回 1 个字，几乎不耗额度'),
+    iconBtn('test', () => keyTools.openProbe(site, { key: k, mode: 'catalog' }),
+      '测试：固定这把密钥，向所选接入点要一次模型目录，确认目录还读得到'),
+    iconBtn('chat', () => keyTools.openProbe(site, { key: k, mode: 'chat' }),
+      '请求：固定这把密钥，真发一条最小对话（只回 1 个字），验证上游认不认它'),
     iconBtn('edit', () => openKeyModal(site, k),
       '编辑：名称、来源、密钥与截止日期'),
     iconBtn('copy', () => copyKey(site.id, k.id, k.label || site.name),
@@ -157,64 +151,10 @@ function keyActTd(site, k) {
       }
     }, '删除：删掉这条密钥，同站点其它密钥不受影响'));
 }
-function patchKeyAct(siteId, keyId) {
-  const site = (S.data?.keys || []).find((p) => p.id === siteId);
-  const k = site && (site.keys || []).find((x) => x.id === keyId);
-  const cell = document.querySelector(`#keysites td[data-kat="${CSS.escape(`${siteId}|${keyId}`)}"]`);
-  if (!site || !k || !cell) return false;
-  const td = keyActTd(site, k);
-  const dot = dragDot('按住拖动，调整这条密钥在站点内的顺序');
-  td.appendChild(dot);
-  cell.replaceWith(td);
-  // 行还在原位，拖拽的落点监听跟着 tr 没丢；新手柄重新接线即可
-  wireKeyDrag(dot, td.parentNode, site, k);
-  return true;
-}
-async function keyTest(site, id) {
-  const sig = `${site}|${id}`;
-  if (KEY_TESTING.has(sig)) { toast('上一条还没测完（站点不通时要等满 10 秒），稍等', false); return; }
-  KEY_TESTING.add(sig);
-  if (!patchKeyAct(site, id)) renderKeys(S.data);   // 表没展开、找不到那一格 → 退整表（走护栏）
-  try {
-    await run('key_test', { site, id });
-  } finally {
-    KEY_TESTING.delete(sig);
-    if (!patchKeyAct(site, id)) renderKeys(S.data);
-  }
-}
-/* 「请求」：真发一条最小对话，看上游到底认不认这把 key。
-   和「测试」分开是因为两件事结论不一样——测试只问「模型清单给不给看」，
-   有的站点谁问都给，于是坏 key 也显示可用（2026-11-05 小红书 Dots 实测）。
-   不落账、不整表重绘：只换这一个按钮的姿态，失败原因原样吐在 toast 里。
-   给 9 秒而不是默认 5.2 秒——上游那句原话常有一整行，5 秒来不及看完。 */
-async function keyChat(siteId, id, btn) {
-  if (btn && btn.dataset.busy === '1') return;
-  const prevTitle = btn ? btn.title : '';
-  if (btn) {
-    btn.dataset.busy = '1';
-    btn.disabled = true;
-    btn.style.opacity = '.45';
-    btn.title = '正在发请求，等上游回话（最多 20 秒）…';
-  }
-  try {
-    const r = await invoke('action', { payload: { action: 'key_chat', site: siteId, id } });
-    toast(r.msg, r.ok, r.ok ? 6000 : 9000);
-  } catch (e) {
-    const msg = String((e && (e.message || e)) || e).slice(0, 200);
-    toast(`这一步没跑通：${msg}`, false, 9000);
-  } finally {
-    if (btn) {
-      btn.dataset.busy = '';
-      btn.disabled = false;
-      btn.style.opacity = '';
-      btn.title = prevTitle;
-    }
-  }
-}
 function iconBtn(act, handler, title) {
   const b = el('button', {
     class: `iconbtn${act === 'trash' ? ' danger' : ''}`,
-    type: 'button', title, 'aria-label': (title || '').split('：')[0] || act,
+    type: 'button', title, aria: { label: (title || '').split('：')[0] || act },
   });
   b.innerHTML = ACT_ICONS[act] || act;
   b.addEventListener('click', handler);
@@ -381,7 +321,12 @@ function qhelp(text) {
 document.addEventListener('click', (e) => {
   if (qtipAnchor && !qtipAnchor.contains(e.target)) qtipHide();
 });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') qtipHide(); }, true);
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  // 钉住的气泡开着时，Esc 只收气泡；否则会顺着冒泡把主窗口一起收掉
+  if (qtipAnchor) e.stopPropagation();
+  qtipHide();
+}, true);
 document.addEventListener('scroll', () => qtipHide(), true);
 // index.html 里写死的 .ihelp[data-tip]（侧栏、协作页、密钥页那几个）换成同一套问号
 document.querySelectorAll('.ihelp[data-tip]').forEach((s) => {
@@ -534,6 +479,10 @@ async function run(action, extra = {}) {
     return { ok: false, msg };
   }
   toast(r.msg, r.ok);
+  if (action === 'rescan' && r.ok && Number(r.discovery?.counts?.pending) > 0) {
+    setSection = 'advanced';
+    S.view = 'settings';
+  }
   load();
   return r;
 }
@@ -544,18 +493,89 @@ async function run(action, extra = {}) {
    写盘后它和磁盘一致）。容差 100ms 盖住"fetch 发起晚于点击、但读盘早于落盘"的窄缝。 */
 let lastSettingsWrite = 0;
 
-async function load() {
-  if (S.busy) return;
+let proxyDetails = null;
+let proxyRequest = null;
+let proxyError = '';
+let catalog = null;
+let firstListPaint = false;
+
+function noteFirstList() {
+  if (firstListPaint || !$('applist').firstElementChild) return;
+  firstListPaint = true;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    invoke('startup_painted', { elapsedMs: Math.round(performance.now()) }).catch(() => {});
+  }));
+}
+
+function renderStartupCatalog() {
+  if (S.data || !catalog) return;
+  const list = $('applist');
+  clear(list);
+  const instances = catalog.flatMap(row => row.accounts.map(name => ({ app: row.id, name })));
+  for (const app of productEntries(catalog)) {
+    const ids = app.runtimeIds || [app.id];
+    const count = instances.filter(row => ids.includes(row.app)).length;
+    list.appendChild(el('li', {}, el('button', {
+      class: count ? 'nav-btn counted' : 'nav-btn', type: 'button', data: { app: app.id },
+      aria: { current: S.view === 'agents' && ids.includes(S.cur) }, onclick: () => homeGo(app.id)
+    }, el('span', { class: 'nav-main' }, el('span', { class: 'dot' }), appIconNode(app),
+      el('span', { class: 'label' }, app.name)),
+    count ? el('span', { class: 'badge count' }, count) : null)));
+  }
+  renderHome({ apps: catalog, instances, stats: { agents: catalog.length, instances: instances.length } }, true);
+  const selected = S.view === 'agents' && catalog.find(app => app.id === S.cur);
+  if (selected) $('home-sub').textContent = selected.name + ' · 正在读取账号状态…';
+  noteFirstList();
+}
+
+function wantsProxyDetails() {
+  return ['agents', 'proxy', 'keys', 'settings'].includes(S.view);
+}
+
+function loadProxyDetails() {
+  if (!S.data || !wantsProxyDetails()) return Promise.resolve(true);
+  if (proxyRequest) return proxyRequest;
+  proxyRequest = invoke('get_proxy_details').then(details => {
+    proxyDetails = details;
+    Object.assign(S.data.proxy, details);
+    if (wantsProxyDetails()) render();
+    return true;
+  }).catch(error => {
+    proxyError = String(error);
+    if (wantsProxyDetails()) toast('反代状态读取失败：' + error, false);
+    return false;
+  }).finally(() => { proxyRequest = null; });
+  return proxyRequest;
+}
+
+let localRequest = null;
+
+async function load(explicit = true) {
+  const previousProbe = explicit ? proxyRequest : null;
+  if (!localRequest) localRequest = loadLocalState().finally(() => { localRequest = null; });
+  const ok = await localRequest;
+  if (!ok || !wantsProxyDetails()) return ok;
+  if (!explicit) { loadProxyDetails(); return true; }
+  if (previousProbe) await previousProbe;
+  return loadProxyDetails();
+}
+
+async function loadLocalState() {
   S.busy = true;
   try {
     const t0 = Date.now();
-    const d = await invoke('get_state');
+    const d = await invoke('get_state', { homeOnly: true });
+    if (proxyDetails) Object.assign(d.proxy, proxyDetails);
+    proxyError = '';
     if (S.data?.settings && t0 <= lastSettingsWrite + 100) d.settings = S.data.settings;
     S.data = d;
     if (!S.cur || !S.data.apps.some((a) => a.id === S.cur)) S.cur = S.data.apps[0]?.id;
     render();
+    noteFirstList();
+    return true;
   } catch (e) {
     toast(`状态读取失败：${e}`, false);
+    return false;
   } finally {
     S.busy = false;
   }
@@ -577,13 +597,15 @@ const agentScrolls = new Map();
 
 function render() {
   const d = S.data;
+  if (!d) { renderStartupCatalog(); return; }
+  if (!proxyDetails && !proxyError && wantsProxyDetails()) loadProxyDetails();
   applyAppearance(d.settings?.appearance);
   renderChips(d);
   renderAlerts(d);
   renderNav(d);
   renderViews();
   globalThis.UsageDashboard?.setVisible(S.view === 'usage', invoke);
-  globalThis.GatewayRoutes?.setVisible(S.view === 'proxy', d);
+  globalThis.GatewayRoutes?.setVisible(S.view === 'proxy' && !!proxyDetails, d);
   // 签到状态：整份缓存由 4 秒一轮的 state 带回来。这一页自己那份 S.checkin 只用来
   // 触发刷新，显示一律以 state 里更新鲜的那份为准——否则页面会停在进来那一刻的旧数上。
   const dc = d.checkin || {};
@@ -603,18 +625,24 @@ function render() {
     agentsKey = `${S.view}|${S.cur}`;
     const restore = agentScrolls.get(agentsKey) || 0;
     renderToolbar(d);
-    gatewayClient.render(d);
+    if (proxyDetails) gatewayClient.render(d);
+    else $('gateway-client').hidden = true;
     // 卡片正在拖拽时别重建：整块 clear 会把被拖的卡和目标提示一起抹掉
     if (!cardDrag) renderCards(d);
     if (pb) restoreScroll(pb, restore);
   }
   // 反代页整页重建，4 秒轮询每拍都走一次：不套护栏就 4 秒跳一次
-  if (S.view === 'proxy') keepScroll(scrollerIn('proxy'), () => renderProxyPage(d));
+  if (S.view === 'proxy') {
+    if (proxyDetails) keepScroll(scrollerIn('proxy'), () => renderProxyPage(d));
+    else $('proxy-count').textContent = proxyError || '正在读取反代状态…';
+  }
   // 远程控制同理：二维码和设备列表每拍都可能变
   if (S.view === 'remote') keepScroll(scrollerIn('remote'), () => renderRemotePage());
   // 密钥页批量条里有「挪到哪个站点」下拉，同一类问题：焦点在列表里就别整块重建；
   // 拖拽排序进行中更不能重建——整块 clear 会把被拖的行和落点线当场抹掉
   if (S.view === 'keys' && !editingIn('#keysites') && !S.keyDrag) renderKeys(d);
+  // 订阅套餐：卡片不高也不会跳位置，但保持和其他页同一套护栏
+  if (S.view === 'plans') keepScroll(scrollerIn('plans'), () => renderPlans(d));
   if (S.view === 'checkin') { renderCheckin(); loadCheckin(false); }
   // 设置页 4 秒轮询整块重建；侧导菜单拖拽中绝不能重建——面板一换，
   // 落点线和被拖的行当场消失，用户看到的就是"拖到一半没反应"
@@ -722,62 +750,35 @@ function renderChips(d) {
 
 // 临期提醒不再占窗口空间：顶栏只留一个小徽章，真正快过期时弹一次窗。
 function renderAlerts(d) {
+  const { visible, hiddenCount } = expiryAlerts.update(d);
   const chip = $('c-alerts');
-  const danger = d.alerts.some((a) => a.level === 'danger');
-  if (!d.alerts.length) {
-    chip.hidden = true;
-    win.setTitle('Agent 驾驶舱');
-    return;
-  }
-  chip.hidden = false;
-  chip.classList.toggle('danger', danger);
-  chip.querySelector('span').textContent = `临期 ${d.alerts.length}`;
-  win.setTitle(`(${d.alerts.length} 笔临期) Agent 驾驶舱`);
-  warnExpiring(d.alerts);
+  chip.hidden = !visible.length && !hiddenCount;
+  const dangerDays = d.settings?.quota?.danger_days ?? 7;
+  chip.classList.toggle('danger', visible.some(row => row.group === 'expired-today'
+    || (!row.expired && row.dayOffset <= dangerDays)));
+  chip.querySelector('span').textContent = visible.length ? `到期 ${visible.length}` : `已隐藏 ${hiddenCount}`;
+  chip.title = `${visible.length} 笔到期提醒 · ${hiddenCount} 笔已隐藏`;
+  win.setTitle(visible.length ? `(${visible.length} 笔到期提醒) Agent 驾驶舱` : 'Agent 驾驶舱');
+  warnExpiring(visible);
 }
 
-/* 一条临期要说两件事：这一档还剩多少、最早那一刻会作废多少。
-   以前只写总量（"剩余 4,397.36 积分"），读起来像"22:18 要作废 4,397.36"，
-   实际到点作废的只是 62.36 那一笔——两件事必须分开写，否则提醒就是误导。 */
-function expiringText(alerts) {
-  return alerts.map((a) => {
-    const unit = a.unit ? ` ${utxt(a.unit)}` : '';
-    const at = a.exp_left != null ? ` 作废 ${nfmt(a.exp_left)}${unit}` : '';
-    // 一档只有一笔时，"届时作废"和"共剩"是同一个数，写两遍是噪音
-    const dup = a.exp_left != null && a.left != null && Math.abs(a.exp_left - a.left) < 0.005;
-    const tail = [];
-    if (a.left != null && !dup) tail.push(`共剩 ${nfmt(a.left)}${unit}`);
-    // 厂商不给逐笔剩余（如 AStudio 的获得明细）时只报总量，别让它看起来像"作废 0"
-    if (a.exp_left == null && a.exp_left_unknown) tail.push('最早那笔没给逐笔剩余');
-    // 日期是自己填的：提醒里点一句，别让人把这句当成厂商口径
-    if (a.expires_manual) tail.push('到期日是你自己填的');
-    const tot = tail.length ? `（${tail.join('，')}）` : '';
-    return `「${a.app}/${a.name}」${a.label ? ` · ${a.label}` : ''}${at}${tot} · ${expText(a.days)}`;
-  }).join('\n');
-}
-
-let expWarnedOn = null;   // 本次会话已弹过就不重复弹
-// 只对真正紧迫的（7 天内）弹窗提醒，且同一天最多弹一次——它是提醒，不该天天挡路
-async function warnExpiring(alerts) {
-  const urgent = alerts.filter((a) => (a.days ?? 999) <= 7);
-  if (!urgent.length) return;
-  const today = new Date().toISOString().slice(0, 10);
+let expWarnedOn = null;
+function warnExpiring(rows) {
+  if (S.data?.settings?.general?.notify_alerts === false) return;
+  if (!rows.some(globalThis.ExpiryAlerts.shouldNotify)) return;
+  if (document.querySelector(".modal:not([hidden])")) return;
+  const today = globalThis.ExpiryAlerts.localDay(new Date());
   if (expWarnedOn === today) return;
+  const key = "ac.expiringWarnedOn";
+  if (localStorage.getItem(key) === today) return;
+  localStorage.setItem(key, today);
   expWarnedOn = today;
-  const KEY = 'ac.expiringWarnedOn';
-  if (localStorage.getItem(KEY) === today) return;
-  localStorage.setItem(KEY, today);
-  await ask({
-    title: `⏳ ${urgent.length} 笔积分 7 天内到期`,
-    msg: `${expiringText(urgent)}\n\n过期作废，记得尽快用掉。`,
-    okText: '好的',
-  });
+  expiryAlerts.open();
 }
 
-async function showAlerts() {
-  const alerts = (S.data && S.data.alerts) || [];
-  if (!alerts.length) { toast('暂无临期积分'); return; }
-  await ask({ title: `⏳ ${alerts.length} 笔积分临期`, msg: expiringText(alerts), okText: '好的' });
+function showAlerts() {
+  expiryAlerts.update(S.data || {});
+  expiryAlerts.open();
 }
 
 function renderNav(d) {
@@ -793,9 +794,9 @@ function renderNav(d) {
     const n = accounts ? d.instances.filter(i => ids.includes(i.app)).length : 0;
     // 只有"有窗口"才算这个程序开着：后台驻留的进程不该让侧栏亮绿灯
     const running = d.instances.some((i) => ids.includes(i.app) && i.running)
-      || d.procs.some((p) => ids.includes(p.app_id) && (p.windows ?? 1) > 0);
+      || d.procs.some((p) => ids.includes(p.app_id) && (p.windows ?? 1) > 0)
+      || a.independent_windows?.some(w => w.running);
     const cap = capabilityLabel(a);
-    const capClass = { '支持多开': 'yes', '账号切换': 'no' }[cap] || 'cli';
     // 「现在用的是哪个号」：共用一份档案的产品以客户端登录态为准（磁盘换号记录不随登录变化）；
     // 只有这个产品压根没有本机直读通道、登录态读不到时，才退回按档案认领关系标。
     const mv = (a.machine && a.machine.value) || {};
@@ -833,8 +834,7 @@ function renderNav(d) {
             ? `档案目录还指向已删除的账号「${a.swapped}」，点进该程序用「还原默认档案」修好`
             : `${cur.tag}：${cur.name}`,
         }, `⇄${cur.name || a.swapped}`) : null,
-        el('span', { class: `cap ${capClass}`, title: cap },
-          cap)));
+        ...capabilityBadges(a, 'cap')));
     b.addEventListener('click', () => {
       if (dragMoved) { dragMoved = false; return; }   // 刚拖完别顺手选中这一项
       S.view = 'agents';
@@ -922,7 +922,7 @@ function applyNavSort(fromId, toId, after) {
 
 /* 视图切换只换右栏内容：每页自己分「左菜单 + 右内容」，标题栏固定不滚 */
 function renderViews() {
-  for (const v of ['home', 'agents', 'sessions', 'usage', 'collab', 'keys', 'proxy', 'remote', 'checkin', 'settings']) {
+  for (const v of ['home', 'agents', 'sessions', 'usage', 'collab', 'keys', 'plans', 'proxy', 'remote', 'checkin', 'settings']) {
     $(`view-${v}`).hidden = S.view !== v;
   }
 }
@@ -955,7 +955,7 @@ function homeStat(label, value, sub, cls) {
     sub ? el('span', { class: 'hstat-s' }, sub) : null);
 }
 
-function renderHome(d) {
+function renderHome(d, loading = false) {
   const host = $('home-body');
   if (!host) return;
   const pb = host.closest('.pagebody');
@@ -968,7 +968,10 @@ function renderHome(d) {
   const items = chk.items || [];
   const claimable = items.filter((x) => x.claimable === true && !x.error);
   const signed = items.filter((x) => x.signed_today === true);
-  const alerts = d.alerts || [];
+  const alerts = loading ? [] : expiryAlerts.visible().filter(row => !row.expired && row.fresh).map(row => ({
+    app_id: row.appId, app: row.app, name: row.account, label: row.type,
+    days: row.dayOffset, left: row.amount, unit: row.unit,
+  }));
   const urgent = alerts.filter((a) => (a.days ?? 999) <= 7);
   const job = d.alljob || null;
   const running = job && job.running;
@@ -984,7 +987,7 @@ function renderHome(d) {
   const hero = el('div', { class: 'hhero' },
     el('div', { class: 'hhero-t' },
       el('h2', {}, '今日待办'),
-      el('p', { class: 'hhero-sub' }, todo.length ? todo.join(' · ') : '暂无待办')),
+      el('p', { class: 'hhero-sub' }, loading ? '正在读取运行状态…' : todo.length ? todo.join(' · ') : '暂无待办')),
     el('div', { class: 'hhero-b' },
       btn(running ? '↻ 正在刷新…' : '↻ 一键刷新全部额度', 'primary lg', () => refreshAllQuota(),
         '把每个账号的额度读一遍：能走官网读逐包明细，读不到退本机/服务端汇总。'
@@ -997,6 +1000,7 @@ function renderHome(d) {
             '把今天能领的一次领掉：先摊清单给你确认，领走的当日名额退不回来。')]
         : [btn('✓ 今日已领完 · 看明细', 'lg', () => { S.view = 'checkin'; render(); },
             `${signed.length}/${items.length} 家今天都领完了；去每日签到页看明细和领取记录。`)])));
+  if (loading) hero.querySelectorAll('button').forEach(button => { button.disabled = true; });
   if (job) {
     const pct = job.total ? Math.round((job.done / job.total) * 100) : 0;
     hero.appendChild(el('div', { class: 'hjob' },
@@ -1015,12 +1019,12 @@ function renderHome(d) {
 
   // ② 统计磁贴
   host.appendChild(el('div', { class: 'hstats' },
-    homeStat('Agent 程序', String(d.stats.agents), `${d.stats.auto} 个是自动发现的`),
-    homeStat('账号', String(d.stats.instances), `${d.stats.running} 个程序正在跑`),
-    homeStat('临期积分', String(alerts.length), urgent.length ? `其中 ${urgent.length} 笔 7 天内到期` : '30 天内到期的笔数',
+    homeStat('Agent 程序', String(d.stats.agents), loading ? null : `${d.stats.auto} 个是自动发现的`),
+    homeStat('账号', String(d.stats.instances), loading ? null : `${d.stats.running} 个程序正在跑`),
+    homeStat('临期积分', loading ? '—' : String(alerts.length), loading ? null : urgent.length ? `其中 ${urgent.length} 笔 7 天内到期` : '30 天内到期的笔数',
       alerts.length ? 'warn' : ''),
-    homeStat('今日签到', `${signed.length}/${items.length || '—'}`,
-      chk.placeholder ? '正在读状态' : (claimable.length ? `${claimable.length} 家还能领` : '都领完了'),
+    homeStat('今日签到', loading ? '—' : `${signed.length}/${items.length || '—'}`,
+      loading ? null : chk.placeholder ? '正在读状态' : (claimable.length ? `${claimable.length} 家还能领` : '都领完了'),
       claimable.length ? 'go' : '')));
 
   // ③ 两栏：临期积分 / 今日待领取。
@@ -1030,7 +1034,7 @@ function renderHome(d) {
   const cols = $('home-cols');
   const acard = el('section', { class: 'panel' },
     el('header', { class: 'panelhead' }, el('h2', {}, '临期积分'),
-      alerts.length ? null : el('span', { class: 'sub' }, '30 天内无到期额度')),
+      loading || alerts.length ? null : el('span', { class: 'sub' }, '30 天内无到期额度')),
     el('div', { class: 'hlist' },
       ...(alerts.length
         ? alerts.slice(0, 8).map((a) => el('button', {
@@ -1040,7 +1044,7 @@ function renderHome(d) {
             el('span', { class: 'hrow-l' }, `${a.app} · ${a.name}${a.label ? ` · ${a.label}` : ''}`),
             el('span', { class: 'hrow-r' }, `剩 ${nfmt(a.left)}${a.unit ? ` ${utxt(a.unit)}` : ''}`),
             el('span', { class: `hrow-x ${expCls(a.days, false)}` }, expText(a.days))))
-        : [el('p', { class: 'qempty' }, '没有临期的积分。')])));
+        : [el('p', { class: 'qempty' }, loading ? '正在读取…' : '没有临期的积分。')])));
   const ccard = el('section', { class: 'panel' },
     el('header', { class: 'panelhead' }, el('h2', {}, '今日待领取'),
       el('span', { class: 'sub' }, chk.fetched_at ? `状态查于 ${stampTime(chk.fetched_at)}` : '还没查到')),
@@ -1053,7 +1057,7 @@ function renderHome(d) {
             el('span', { class: 'hrow-l' }, x.name || x.product),
             el('span', { class: 'hrow-r' }, x.reward != null ? `${x.reward} ${x.unit || '积分'}` : '—'),
             el('span', { class: 'hrow-x go' }, ciActionWord(x))))
-        : [el('p', { class: 'qempty' }, chk.placeholder ? '正在问各家今天的状态…' : '今天没有可领的了。')])));
+        : [el('p', { class: 'qempty' }, loading ? '正在读取…' : chk.placeholder ? '正在问各家今天的状态…' : '今天没有可领的了。')])));
   if (cols) {
     clear(cols);
     cols.appendChild(acard);
@@ -1086,7 +1090,7 @@ function renderHome(d) {
     const ci = insts.map((i) => i.checkin).find((c) => c && c.state);
     // 桌面客户端不是"多开/换号"那套，单独说一句（跟账号页 topbar 上的能力标一致）
     const desktop = !a.runtimeIds && a.id === 'claude-desktop';
-    const cap = capabilityLabel(a);
+    const cap = loading ? '' : capabilityLabel(a);
     // 档案不占卡面（她 11-05："档案和临期可以省略了"）：这一列拿掉之后，
     // 名字能多分到 ~85px，长名字（DeepSeek Harness / Claude Code CLI）才不用截断。
     const archive = desktop ? '桌面客户端' : !insts.length ? '没有账号' : a.shared_profile ? '共用一份档案' : '各自独立档案';
@@ -1108,7 +1112,7 @@ function renderHome(d) {
       class: `hacard${run ? ' on' : ''}${a.installed ? '' : ' missing'}`,
       type: 'button',
       onclick: () => homeGo(a.id),
-      title: `${a.name}\n${run ? '有窗口在跑' : '没在跑'}`
+      title: loading ? a.name : `${a.name}\n${run ? '有窗口在跑' : '没在跑'}`
         + ` · ${cap}`
         + (desktop || tool ? '' : `\n${insts.length} 个账号 · ${archive}`)
         + (logged ? `\n当前登录：${logged}` : '')
@@ -1129,14 +1133,14 @@ function renderHome(d) {
             el('span', { class: 'hacard-nm', title: a.name }, a.name),
             aAlerts ? el('i', { class: 'hacard-alert', title: `${aAlerts} 笔临期` }, String(aAlerts)) : null),
           el('span', { class: 'hacard-sub' },
-            el('span', { class: 'hacard-cap' }, cap),
+            cap ? el('span', { class: 'hacard-cap' }, cap) : null,
             desktop || tool ? null : meta))));
   });
   host.appendChild(el('section', { class: 'panel' },
     el('header', { class: 'panelhead' },
       el('h2', {}, '我的 Agent'),
       apps.length ? el('span', { class: 'sub' },
-        `${runningApps} 个在跑 · 共 ${apps.length} 个程序`) : null),
+        loading ? `共 ${apps.length} 个程序` : `${runningApps} 个在跑 · 共 ${apps.length} 个程序`) : null),
     el('div', { class: 'hagents' },
       ...(cards.length ? cards : [el('p', { class: 'qempty' }, '还没有收录任何程序。')]))));
 
@@ -2293,9 +2297,9 @@ function renderToolbar(d) {
   clear(cap); clear(hint);
   if (!app) { cap.hidden = true; hint.hidden = true; return; }
   cap.hidden = false;
-  cap.className = direct ? 'pill' : `pill ${app.isolatable ? 'yes' : 'no'}`;
+  cap.className = 'capabilities';
   cap.title = '';
-  cap.textContent = capabilityLabel(app);
+  cap.append(...capabilityBadges(app, 'pill'));
   hint.hidden = false;
   const forget = $('btn-forget');
   if (forget) forget.hidden = tool || !app.removed;
@@ -2310,6 +2314,8 @@ function renderToolbar(d) {
       : '未找到可执行文件，无法启动；已卸载可从列表忽略。');
   } else if (app.id === 'claude-desktop') {
     cap.title = 'Cowork 与 Code 的登录和会话由 Claude 管理。';
+  } else if (Array.isArray(app.independent_windows)) {
+    cap.title = '添加账号后，在账号卡上点「启动」可打开该账号的实例。';
   } else if (app.isolatable) {
     // 「可多开」徽章已经说清了，不再摆整段说明
   } else if (app.id === 'zcode') {
@@ -2334,6 +2340,17 @@ function renderToolbar(d) {
   }
   // 「这台机器现在登的是谁」——产品级的一份真值，必须摆在卡片之外说。
   // 不摆出来，卡片停在旧号就会被当成"刷新没用"，而实际是本机已经换成另一个号了。
+  if (app.identity_only) {
+    const cached = app.machine?.value || {};
+    const line = el('span', { class: 'orphan' }, cached.ok
+      ? `本机缓存身份：${cached.account}（未验证在线会话）`
+      : `本机缓存身份：${cached.msg || '尚未读取'}`);
+    line.append(btn('重读身份', 'sm', async () => {
+      const result = await run('machine_login', { app: app.id, refresh: true });
+      if (result?.ok) toast(`缓存身份：${result.account}；未联网验证会话`, true);
+    }));
+    hint.appendChild(line);
+  }
   if (app.local_quota) {
     const mv = (app.machine && app.machine.value) || {};
     const ml = el('span', { class: 'orphan' });
@@ -2361,7 +2378,8 @@ function renderToolbar(d) {
     }, '解一次本机当前默认档案里的登录态（约 1 秒）'));
     hint.appendChild(ml);
   }
-  // 可多开的产品现在一句话都不写：空盒子别摆出来
+  const legacy = legacyWindows(app);
+  if (legacy) hint.append(legacy);
   hint.hidden = !hint.childNodes.length;
 }
 
@@ -2625,7 +2643,10 @@ function expText(days) {
    到期日，服务端/本机只有「主额度 + 附加包」两个汇总数。
    这一句是用户判断"明细为什么只剩一笔"的唯一线索，不许省。 */
 function srcTxt(s) {
-  return { web: '官网逐包', server: '服务端实时', 'local-cache': '客户端缓存' }[s] || '';
+  // partial = 余额读到了、只是逐笔/逐包那一块不完整。它不是"读不到"，
+  // 所以既不能落到空字符串（卡片上「数据来源」那行会整句消失），
+  // 也不能说成"客户端缓存"（那是另一回事，由 stale 那套话术管）。
+  return { web: '官网逐包', server: '服务端实时', partial: '服务端实时（明细不全）', 'local-cache': '客户端缓存' }[s] || '';
 }
 
 /* 明细那一份读数的来源与截至时间。汇总数每半小时被本机读数刷一次，而逐笔明细
@@ -3463,8 +3484,18 @@ function renderQuotaDetail() {
       sumVoided != null && deadTab ? `${settlements.length < summable.length ? '已知作废' : '过期作废'} ${nfmt(sumVoided)} ${gu}` : '',
       deadTab && snapshots.length ? `${snapshots.length} 笔仅有过期前记录` : '',
       sumLeft != null && !deadTab ? `合计剩 ${nfmt(sumLeft)} ${gu}` : '',
-      sumLeft == null && !deadTab ? '这一堆没有一笔给出剩余' : '',
-      lefts.length < shown.length && !deadTab
+      // 逐笔全都没有剩余时说什么，要分两种：
+      //   · 这一档**有**官方余额（AStudio 这种，厂商只给发放额、剩余要摊派，
+      //     摊派对不上账时逐笔一律不给）→ 说清"逐笔不给、看上面那个官方数"，
+      //     别写成"没有一笔给出剩余"——卡片上明明写着「剩 849」，两句话打架。
+      //   · 这一档也没有官方余额 → 才是真的没数。
+      sumLeft == null && !deadTab
+        ? (g.left != null
+          ? `逐笔剩余未给出（厂商只给发放额，这一档按官方余额 ${nfmt(g.left)} ${gu} 显示）`
+          : '这一堆没有一笔给出剩余')
+        : '',
+      // 上一句已经把"官方只给获得数"说清楚了，这里不再重复数一遍笔数
+      sumLeft == null && g.left == null && lefts.length < shown.length && !deadTab
         ? `其中 ${shown.length - lefts.length} 笔官方只给了获得数` : '',
       nearest ? `${qdetail.tab === 'live' ? '最近到期' : '最后到期'} ${dtxt(nearest)}` : '',
     ].filter(Boolean).join(' · '));
@@ -3488,7 +3519,11 @@ function renderQuotaDetail() {
     // 把 left 当 0 会写成「剩 0」，拿 total-left 反推会把刚到账的一笔说成已用完——都是假话
     const t = it.total, l = it.left, u = it.used;
     const iu = utxt(it.unit || g.unit);
-    const p = usedPct(t, u);
+    // 逐笔的进度槽：只要知道**发放额**就画一条槽，用量有就按比例填、没有就是空槽。
+    // 不能因为 used 为 null 就整条不画——厂商不给逐笔用量（AStudio 的「获得明细」
+    // 只有发放额一列）时，空槽配右边那句「获得 100 积分」本来就是自洽的；
+    // 整条消失才让人以为功能坏了（2026-11-26）。
+    const p = t != null && t !== 0 ? usedPct(t, u == null ? 0 : u) : null;
     // 到账时刻：厂商给到秒就显示到秒，只给日期就只显示日期。
     // 统一放**右上角**（固定位置，扫一眼就能沿着同一列往下比先后），
     // 不跟名字挤在一行——名字长短不一，标签位置会左右乱跳。
@@ -3544,16 +3579,29 @@ function renderQuotaDetail() {
           : it.spec ? `规格 ${nfmt(t)} ${iu} / 期`
             : l == null ? `获得 ${nfmt(t)} ${iu}`
               : t == null ? `剩 ${nfmt(l)} ${iu}（没给总额）`
-                : u != null ? `已用 ${nfmt(u)} / ${nfmt(t)} ${iu}${it.used_est ? '（推算）' : ''}` : `剩 ${nfmt(l)} / ${nfmt(t)} ${iu}`),
+                // 不再挂「（推算）」：AStudio 这种产品的逐笔已用是按厂商消耗流水
+                // 逐笔扣出来的，加总与官方余额精确相等（748 + 100 = 848），
+                // 是算出来的实数。标「推算」只会让人觉得这数不可信（2026-11-26）。
+                : u != null ? `已用 ${nfmt(u)} / ${nfmt(t)} ${iu}` : `剩 ${nfmt(l)} / ${nfmt(t)} ${iu}`),
         // 过期包里"没用完的那部分"被官方作废了：写出来，别让进度条满格冒充用完
         it.voided ? el('span', { class: 'qistat faint' }, `过期作废 ${nfmt(it.voided)} ${iu}`) : null),
-      p != null ? el('div', { class: 'cbar', title: `已用 ${nfmt(u)} / 共 ${nfmt(t)} ${iu}${l != null ? `（剩 ${nfmt(l)}）` : ''}${it.voided ? `，过期作废 ${nfmt(it.voided)}` : ''}${it.used_est ? '。官方不给逐包消耗，这里是按消费流水与各包有效期推算的' : ''}` },
-        el('b', { style: `width:${p}%` })) : null));
+      p != null ? el('div', {
+        class: 'cbar',
+        // used 为 null = 厂商没给这一笔用了多少，空槽只表示"没有已用数据"，
+        // 不是"一分没用"——title 里必须这么说，否则悬停看到的「已用 0」是假话
+        title: u == null
+          ? `共 ${nfmt(t)} ${iu}（这一笔的用量官方没给）${l != null ? `，剩 ${nfmt(l)}` : ''}`
+          : `已用 ${nfmt(u)} / 共 ${nfmt(t)} ${iu}${l != null ? `（剩 ${nfmt(l)}）` : ''}${it.voided ? `，过期作废 ${nfmt(it.voided)}` : ''}`,
+      }, el('b', { style: `width:${p}%` })) : null));
   }
   if (!shown.length) list.appendChild(el('p', { class: 'qempty' }, '这一堆没有笔。'));
 }
 
 function identLine(i) {
+  if (i.identity_only) {
+    return el('div', { class: 'ident init', title: i.identity_note || '' },
+      i.identity_match ? '与本机缓存身份一致 · 未验证在线会话' : '仅身份登记 · 请在客户端内确认当前账号');
+  }
   if (i.app === 'zcode') {
     const auth = i.zcode_auth || {};
     const state = auth.auth_status === 'locked' ? '保管箱未解锁' : auth.has_auth ? '登录已保存' : '需要登录';
@@ -3585,6 +3633,7 @@ function identLine(i) {
 // 几个账号共用一份档案的产品看客户端登录态（⇄本机登录中）——磁盘记录不会随登录变化。
 // 只有这个产品压根没有本机直读通道、登录态读不到时，才退回按档案认领关系标，并说明我们不知道登的是谁。
 function accountMark(i, app, shared) {
+  if (i.identity_only) return i.identity_match ? el('span', { class: 'swapmark' }, '缓存身份一致') : null;
   if (!shared) return i.swapped ? el('span', { class: 'swapmark' }, '⇄ 当前账号') : null;
   if (i.logged_in) return el('span', { class: 'swapmark' }, '⇄ 本机登录中');
   const mv = (app && app.machine && app.machine.value) || {};
@@ -3797,14 +3846,22 @@ function kindLabel(kind) {
 
 function card(i, app) {
   const canIso = !!(app && app.isolatable);
+  const savedSwitch = !!(app?.auth_switch && i.auth_pack && !i.logged_in && !i.pack_foreign);
+  const manualSwitch = app && capabilityLabels(app).includes('客户端内换号');
   // 共用一份档案的产品：所有账号的数据都在默认位置那一份里，切换账号是客户端里的
   // 退出登录/重新登录，磁盘上没有东西可换——这种卡一律不许走 swap_set
   const shared = !!(app && app.shared_profile);
   // 主按钮 = 这个账号「现在能不能开、怎么开」。只有一个，避免"点了不知道会发生什么"
   // 「窗口都关了、进程还挂着」不算开着：Electron 的主进程被结束后，崩溃上报那类子进程
   // 还会在进程表里赖上一分钟左右，那期间把主按钮留在「■ 结束」上，看着就像按钮卡住了。
+  const windows = accountWindowActions(i, app);
   let primary;
-  if (i.app === 'codex-desktop') {
+  if (windows) {
+    primary = windows.start;
+  } else if (app?.identity_only) {
+    primary = btn('打开小爱客户端', 'primary sm', () => run('launch_app', { app: i.app, name: i.name }),
+      '打开的是本机共享客户端，不会切到这张卡的账号。请在官方客户端内手动换号。');
+  } else if (i.app === 'codex-desktop') {
     primary = btn(i.running || i.resident ? '打开窗口' : '启动', 'primary sm',
       () => run('chatgpt_show_window', { app: i.app, name: i.name }),
       '打开这张卡片对应的账号窗口。窗口隐藏或关闭后也可恢复，不影响其他账号。');
@@ -3820,6 +3877,12 @@ function card(i, app) {
   } else if (canIso) {
     primary = btn('启动', 'primary sm', () => run('launch', { app: i.app, name: i.name }),
       '用这个账号自己的数据目录开一个新窗口，可以和其它账号同时开着');
+  } else if (savedSwitch) {
+    primary = btn('切换账号', 'primary sm', () => authSwitch(i.app, i.name),
+      '使用这张卡保存的登录，重开原客户端，继续使用原来的档案。');
+  } else if (manualSwitch && !i.logged_in && !i.pack_foreign) {
+    primary = btn('在客户端换号', 'primary sm', () => openClient(i.app, i.name),
+      '打开原客户端，在里面退出并重新登录，继续使用同一份档案。');
   } else if (shared) {
     // 共用一份档案的产品：切号＝把那个号存过的登录态放回档案位置。
     // 没存过的号只能先去登一次（登进来驾驶舱会自动收下那份登录态），我们绝不替她猜密码。
@@ -3831,10 +3894,6 @@ function card(i, app) {
       primary = btn('恢复登录凭据', 'primary sm', () => recoverAuthPack(i.app, i.name),
         `这张卡里存的是「${(i.quota && i.quota.pack_account) || i.pack_account}」的登录态，不是「${i.name}」。\n`
         + '从换号前的自动备份里把它自己的登录态找回来；找不到就只能在客户端里登它一次。');
-    } else if (app.auth_switch && i.auth_pack) {
-      primary = btn('切换账号', 'primary sm', () => authSwitch(i.app, i.name),
-        `把「${i.name}」存过的登录态写回 ${i.app_name} 的档案位置，然后自动重开客户端。\n`
-        + `会重启一次 ${i.app_name}（它只在启动时读登录文件），当前这个号的登录态在写之前会先收好，随时切得回来。`);
     } else {
       primary = btn('启动客户端', 'primary sm', () => openClient(i.app, i.name),
         `打开 ${i.app_name}，在里面退出登录、再登「${i.name}」。\n`
@@ -3859,24 +3918,22 @@ function card(i, app) {
     : i.swapped
       ? btn('恢复默认档案', 'danger sm', () => run('swap_clear', { app: i.app }),
         '默认入口换回你的原档案（需先关掉程序窗口）；账号目录保留，可随时再切回来')
-      : (canIso
-        ? btn('设为默认', 'sm', () => swapSet(i.app, i.name),
-          '通常不需要换号；想让开始菜单/任务栏直接打开这个账号时才用')
+      : (canIso && !windows && !savedSwitch && !shared
+        ? btn('切换账号并打开', 'sm', () => swapSetAndLaunch(i.app, i.name),
+          '把默认入口切到这个账号的档案，然后打开程序。')
         : null);
   // 一颗按钮读全部：能走官网就走官网（只有那里给得出每个积分包各自的到期时间），
   // 读不到才退回本机/服务端汇总。以前两条路各摆一颗按钮，她的预期是"点一次就都该有"
-  const pull = app && (app.local_quota || app.web_quota)
+  const pull = app && (app.local_quota || app.quota_local_read || app.web_quota)
     ? btn('↻ 刷新额度', 'sm', () => refreshQuota(i.app, i.name),
       isQoderAccount(i.app) ? '读取这张卡官网会话中的逐包余额和到期日。' : '一次读全这个号的额度：每个积分包各剩多少、各自什么时候作废、已用多少、每日消耗。\n'
       + '读这个号自己的官网会话（只需登一次）；官网读不到时退回本机/服务端汇总。')
     : null;
-  // 能多开的产品（ZCode 这类）主按钮留给「启动」，一键切号作为次按钮放在旁边：
-  // 它们的登录态同样是全机一份，多开只是窗口多开，账号还是那一个
-  const jumpBtn = !['zcode', 'antigravity'].includes(i.app) && canIso && app && app.auth_switch && i.auth_pack && !i.logged_in
-    ? btn('切换账号', 'sm', () => authSwitch(i.app, i.name),
-      `把「${i.name}」存过的登录态写回 ${i.app_name}，然后自动重开它。\n`
-      + '登录态全机一份，多开窗口不多开账号；当前号的登录态写之前会先收好。')
-    : null;
+  const jumpBtn = windows ? windows.change : !['zcode', 'antigravity'].includes(i.app) && savedSwitch && (canIso || i.running)
+    ? btn('切换账号并打开', 'sm', () => authSwitch(i.app, i.name), '使用已保存的登录切换原客户端。')
+    : manualSwitch && !i.logged_in && !i.pack_foreign && (canIso || i.running)
+      ? btn('在客户端换号', 'sm', () => openClient(i.app, i.name), '在原客户端内退出并重新登录。')
+      : null;
   // 残留进程只在真有残留的那一瞬出现：平时不占卡片位置，出现时正好是需要它的时刻
   const reap = i.app === 'zcode'
     ? (i.resident && i.zcode_auth?.current ? btn('结束后台', 'sm', () => zcodeAction('kill', i.name)) : null)
@@ -3885,6 +3942,8 @@ function card(i, app) {
     : i.app === 'codex-desktop'
     ? (i.running || i.resident ? btn(i.resident ? '结束后台' : '结束运行', 'sm',
       () => run('kill', { app: i.app, name: i.name }), '结束这个账号的进程。请先保存尚未完成的内容。') : null)
+    : windows && i.running
+    ? btn('结束运行', 'sm', () => run('kill', { app: i.app, name: i.name }), '结束原客户端的运行。')
     : i.resident
     ? btn('结束后台进程', 'sm', () => run('kill', { app: i.app, name: i.name }), '结束此实例的后台进程。')
     : null;
@@ -3908,7 +3967,7 @@ function card(i, app) {
     if (!e.target.closest('button')) openDetail(i.app, i.name, 'quota');
   });
   const highlight = S.chatgptReveal?.app === i.app && S.chatgptReveal.name === i.name && S.chatgptReveal.until > Date.now();
-  const node = el('div', { class: `card${i.running ? ' running' : (i.resident ? ' resident' : '')}${highlight ? ' cpt-just-added' : ''}`, tabindex: 0, role: 'button', data: { app: i.app, name: i.name },
+  const node = el('div', { class: `card${windows?.running || i.running ? ' running' : (i.resident ? ' resident' : '')}${highlight ? ' cpt-just-added' : ''}`, tabindex: 0, role: 'button', data: { app: i.app, name: i.name },
     aria: { label: `${i.name} 账号设置` } },
     el('div', { class: 'top' },
       el('div', {},
@@ -3927,7 +3986,7 @@ function card(i, app) {
           ? el('div', { class: `cli-auth${i.cli_auth.has_auth ? '' : ' off'}` },
               i.cli_auth.has_auth ? cliAuthLabel(i.cli_auth) : '未登录')
           : null,
-      el('div', { class: 'status', title: i.running
+      el('div', { class: 'status', title: windows?.running ? '这个账号的独立窗口正在运行' : i.running
         ? `该账号有 ${i.procs} 个进程在跑，窗口开着`
         : (i.resident
           ? `窗口都关了，但还有 ${i.procs} 个进程驻留在后台：不算开着，会挡住换号和改名`
@@ -3937,7 +3996,7 @@ function card(i, app) {
               : '该程序有窗口在跑，但登的不是这个账号——要切过来先点「切到本账号并打开」')
             : '该账号当前没有窗口在运行')) },
         el('span', { class: i.resident ? 'dot idle' : 'dot' }),
-        i.running ? (i.kind === 'cli' ? '运行中' : `运行中 ×${i.procs}`)
+        windows?.running ? '独立窗口运行中' : i.running ? (i.kind === 'cli' ? '运行中' : `运行中 ×${i.procs}`)
           : (i.resident ? `后台驻留 ×${i.procs}` : '未运行'))),
     qbox,
     el('div', { class: 'acts' },
@@ -5045,18 +5104,17 @@ async function guideRecheck(sel) {
   if (sel.kind === 't') { await run('trae_refresh'); return; }
   if (sel.kind === 'w') {
     const accts = guideAccounts(S.data, sel).filter((a) => a.usable);
-    if (!accts.length) { await load(); toast('已重新检测', true); return; }
+    if (!accts.length) { if (await load()) toast('已重新检测', true); return; }
     for (const a of accts) await run('wproxy_probe', { app: sel.app, name: a.name });
     return;
   }
   if (sel.kind === 'q') {
     const accts = guideAccounts(S.data, sel).filter((a) => a.usable);
-    if (!accts.length) { await load(); toast('已重新检测', true); return; }
+    if (!accts.length) { if (await load()) toast('已重新检测', true); return; }
     for (const a of accts) await run('qproxy_probe', { app: sel.app, name: a.name, infer: true, deep: false, model: 'auto' });
     return;
   }
-  await load();
-  toast('已重新检测', true);
+  if (await load()) toast('已重新检测', true);
 }
 
 function guideTest(sel) {
@@ -5812,7 +5870,7 @@ function keySelBar(sites) {
     if (r.ok) { keySelClear(); await load(); }
   }, '统一改截止日期（临期提醒按它算）'));
 
-  const testBtn = btn('批量测试', 'sm', async () => {
+  const testBtn = btn('检查目录', 'sm', async () => {
     // 站点不通时一条要等 10 秒：期间把按钮变成进度条，别让人以为又卡死了
     testBtn.disabled = true;
     let okN = 0, badN = 0;
@@ -5822,12 +5880,12 @@ function keySelBar(sites) {
         .catch(() => ({ ok: false }));
       if (r && r.ok) okN += 1; else badN += 1;
     }
-    testBtn.textContent = '批量测试';
+    testBtn.textContent = '检查目录';
     testBtn.disabled = false;
-    toast(`测试完成：${okN} 条可用${badN ? `，${badN} 条失败` : ''}`, badN === 0);
+    toast(`目录检查：${okN} 条可读取${badN ? `，${badN} 条未读到` : ''}（不代表实际调用成功）`, badN === 0);
     keySelClear();
     await load();
-  }, '逐条向站点的接入点发一次 GET /models，验证还能不能用');
+  }, '仅检查所选密钥能否读取模型目录，不作为连通检测或可调用结论');
   bar.appendChild(testBtn);
 
   bar.appendChild(btn('复制', 'sm', async () => {
@@ -5937,6 +5995,457 @@ function startSortDrag(e, item, ghostText, hitTest, applyDrop) {
   document.addEventListener('pointermove', move, true);
   document.addEventListener('pointerup', up, true);
   document.addEventListener('pointercancel', up, true);
+}
+
+/* ---------------- 订阅套餐（coding plan） ----------------
+   百炼 Token Plan / 龙猫 Token 资源包 / 云知声 U Plan：
+   左栏目录切换 + 右栏详情，进度条统一按「剩余比例」展示，支持自动同步与临期提醒。 */
+let planEditing = null;   // 正在编辑的那份（null = 新建）
+let planSel = '';         // 当前选中：'' = 自动选第一份，'all' = 全部概览，其余为 plan.id
+let planAutoSyncLock = false;
+const planLastAutoTry = new Map();
+
+const planUnitText = (u) => (u === 'tokens' ? 'Token' : u === 'credits' ? '积分' : (u || ''));
+/* token 用「万」：826.73 万 比 8,267,300 直观 */
+function planAmount(v, unit) {
+  const n = Number(v);
+  if (v === null || v === undefined || v === '' || !Number.isFinite(n)) return '—';
+  if (unit === 'tokens' && Math.abs(n) >= 10000) {
+    return `${(n / 10000).toFixed(2).replace(/\.?0+$/, '')} 万`;
+  }
+  return nfmt(n);
+}
+function planLeftText(expires) {
+  const ms = globalThis.ExpiryAlerts.expiry(expires)?.date.getTime();
+  if (!Number.isFinite(ms)) return '';
+  const left = ms - Date.now();
+  if (left <= 0) return '已到期';
+  const mins = Math.floor(left / 60000);
+  if (mins < 60) return '剩不到 1 小时';
+  const h = Math.floor(left / 3600000);
+  const d = Math.floor(h / 24);
+  return d >= 1 ? `剩 ${d} 天 ${h % 24} 小时` : `剩 ${h} 小时`;
+}
+
+function planCard(p) {
+  const ICONS = {
+    brand: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="3" width="11.6" height="10" rx="2"/><path d="M5 7h6M5 9.8h3.6"/></svg>',
+    refresh: '<svg class="btn-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>',
+    edit: '<svg class="btn-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11.2 2.8l2 2-7.4 7.4H3.8v-2l7.4-7.4Z"/></svg>',
+    trash: '<svg class="btn-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.2h4.8l.6-8.2"/></svg>',
+    packs: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2 13.4 5 8 7.8 2.6 5 8 2.2Z"/><path d="M2.6 8 8 10.8 13.4 8"/><path d="M2.6 11 8 13.8 13.4 11"/></svg>',
+    clock: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.6"/><path d="M8 4.8v3.4l2.2 1.4"/></svg>',
+    calendar: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.4" y="3.2" width="11.2" height="10.4" rx="1.8"/><path d="M2.4 6.5h11.2M5.5 2v2.2M10.5 2v2.2"/></svg>',
+    gift: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.6" y="6.8" width="10.8" height="6.8" rx="1.2"/><path d="M2 5h12v1.8H2zM8 5v8.6"/></svg>',
+  };
+  const svgBox = (cls, name) => {
+    const s = el('span', { class: cls, 'aria-hidden': 'true' });
+    s.innerHTML = ICONS[name] || '';
+    return s;
+  };
+  const iconBtn = (iconName, label, cls, onClick, tip) => {
+    const b = btn(label, cls, onClick, tip);
+    if (b && typeof b.prepend === 'function' && ICONS[iconName]) {
+      const ico = el('span', { 'aria-hidden': 'true' });
+      ico.innerHTML = ICONS[iconName];
+      if (ico.firstChild) b.prepend(ico.firstChild);
+    }
+    return b;
+  };
+  const packLabel = (raw) => {
+    const map = { FREE_PACK: '免费资源包', PAID_PACK: '付费资源包', GIFT_PACK: '赠送资源包' };
+    return map[raw] || raw || '资源包';
+  };
+  const tierLabel = (raw) => {
+    const k = String(raw || '').trim().toUpperCase();
+    const map = { FREE: '免费版', 'U-FREE': '免费版', PRO: '专业版', PLUS: '增强版', TEAM: '团队版' };
+    return map[k] || raw || '';
+  };
+
+  const unit = p.unit || 'tokens';
+  const pctUsed = p.pct_used;
+  const hasPct = Number.isFinite(pctUsed);
+  const pctLeft = hasPct ? Math.max(0, Math.min(100, 100 - pctUsed)) : null;
+  const src = p.source || {};
+  const stale = p.stale === true;
+  const windows = p.uplan;
+  const weekly = !!windows || src.url === 'https://maas.unisound.com/manager/u-plan/subscription/current';
+
+  const tierTxt = tierLabel(windows?.tier);
+  const statusBadge = src.last_error
+    ? el('span', { class: 'plan-badge danger', title: src.last_error }, '同步失败')
+    : stale
+      ? el('span', { class: 'plan-badge warn' }, '待同步')
+      : src.kind === 'web'
+        ? el('span', { class: 'plan-badge ok' }, '自动同步')
+        : el('span', { class: 'plan-badge' }, '手工登记');
+
+  const acts = el('div', { class: 'planacts' },
+    src.kind === 'web'
+      ? iconBtn('refresh', '刷新额度', 'sm', () => run('plan_fetch', { id: p.id }), '立即按已保存的接口与 Cookie 同步一次')
+      : null,
+    iconBtn('edit', '编辑', 'sm', () => openPlanModal(p), '编辑套餐信息与同步设置'),
+    iconBtn('trash', '删除', 'sm danger', async () => {
+      if (await askConfirm(`删除「${p.product || '套餐'}」后，这份额度不再参与临期提醒。\n账号与密钥都不受影响。`,
+        { danger: true, okText: '删除', title: '删除套餐' })) {
+        run('plan_delete', { id: p.id });
+      }
+    }, '只删这一份套餐记录'));
+
+  const head = el('div', { class: 'planhead' },
+    svgBox('plan-brand-ico', 'brand'),
+    el('div', { class: 'planhead-title' },
+      el('b', {}, p.product || '套餐'),
+      p.name ? el('span', { class: 'kv' }, `· ${p.name}`) : null,
+      tierTxt ? el('span', { class: 'plan-badge' }, tierTxt) : null,
+      p.account ? el('span', { class: 'plan-badge' }, p.account) : null,
+      statusBadge),
+    acts);
+
+  const pctCls = pctLeft == null ? '' : pctLeft <= 15 ? ' low' : pctLeft <= 35 ? ' warn' : ' ok';
+  const big = el('div', { class: 'planbig' },
+    el('div', { class: 'planbig-main' },
+      el('span', { class: 'kv' }, weekly ? '本周剩余' : '当前剩余'),
+      el('span', { class: 'planleft' }, planAmount(p.left, unit)),
+      el('span', { class: 'planunit' }, planUnitText(unit)),
+      p.total != null ? el('span', { class: 'kv' }, `/ 共 ${planAmount(p.total, unit)}`) : null),
+    pctLeft != null ? el('span', { class: `planbig-pct${pctCls}` }, `剩余 ${pctTxt(pctLeft)}`) : null);
+
+  const bar = pctLeft != null && !weekly
+    ? el('div', { class: `bar${pctCls}`, role: 'meter',
+        aria: { label: '剩余额度比例', valuemin: 0, valuemax: 100, valuenow: pctLeft },
+        title: `剩余 ${pctTxt(pctLeft)} · 已用 ${planAmount(p.used, unit)} / 共 ${planAmount(p.total, unit)}` },
+        el('i', { style: `width:${pctLeft}%` }))
+    : null;
+
+  const meta = [];
+  if (windows) {
+    if (windows.points_available === false || ['BANNED', 'EXPIRED'].includes(windows.status)) {
+      meta.push('积分当前不可用');
+    }
+    if (windows.status === 'RETRYING') meta.push('续费重试中');
+  }
+  const weekPack = weekly && p.packs?.find(pk => pk.resource_id === 'uplan-weekly');
+  const expiry = p.expires_on || weekPack?.expires_on;
+  if (expiry) meta.push(`有效期至 ${expiry}`);
+  const cd = expiry ? planLeftText(expiry) : '';
+  if (cd) meta.push(cd);
+  if (p.voided) meta.push(`已作废 ${planAmount(p.voided, unit)}`);
+  if (src.kind === 'web') meta.push(src.last_ok
+    ? `上次同步 ${new Date(src.last_ok * 1000).toLocaleString()}` : '尚未同步');
+
+  const hero = el('div', { class: 'plan-hero' },
+    big, bar,
+    el('div', { class: 'planmeta' },
+      meta.length ? el('span', {}, meta.join(' · ')) : null,
+      src.last_error ? el('span', { class: 'planmeta-err' }, `同步失败：${src.last_error}`) : null));
+
+  const packsList = (p.packs || []).filter(pk => pk !== weekPack);
+  let packsSec = null;
+  if (packsList.length) {
+    const packs = el('div', { class: 'planpacks' });
+    for (const pk of packsList) {
+      const left = pk.expired ? `剩 ${planAmount(pk.left, unit)}（已作废）` : `剩 ${planAmount(pk.left, unit)}`;
+      packs.appendChild(el('div', { class: `planpack${pk.expired ? ' dead' : ''}` },
+        el('span', { class: 'ppname', title: pk.label || '' }, packLabel(pk.label)),
+        el('span', { class: 'ppnum' }, `${left} ${planUnitText(unit)} / 共 ${planAmount(pk.total, unit)}`),
+        el('span', { class: 'ppexp' }, pk.expires_on ? `到期 ${pk.expires_on}` : '到期 未给出')));
+    }
+    packsSec = el('div', { class: 'plan-section' },
+      el('div', { class: 'plan-sec-head' }, svgBox('', 'packs'), el('span', {}, `资源包明细（${packsList.length} 笔）`)),
+      packs);
+  }
+
+  return el('div', { class: 'panel plan' },
+    head, hero,
+    weekly ? uPlanDetails(p, weekPack, { svgBox }) : null,
+    packsSec);
+}
+
+function uPlanDetails(plan, weekPack, helpers = {}) {
+  const svgBox = helpers.svgBox || ((cls) => el('span', { class: cls }));
+  const data = plan.uplan || {};
+  const expired = !!weekPack?.expired || data.status === 'EXPIRED';
+  const count = value => Number.isFinite(value)
+    ? value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '—';
+  const ratio = (left, total) => Number.isFinite(left) && Number.isFinite(total) && total > 0
+    ? Math.max(0, Math.min(100, 100 * left / total)) : null;
+  function usageMeter(remainingPercent) {
+    if (remainingPercent == null) return null;
+    const cls = remainingPercent <= 15 ? ' low' : remainingPercent <= 35 ? ' warn' : ' ok';
+    return el('div', { class: `bar uplan-meter${cls}`, title: `剩余 ${pctTxt(remainingPercent)}`,
+      role: 'meter', aria: { label: '剩余额度', valuemin: 0, valuemax: 100, valuenow: remainingPercent } },
+      el('i', { style: `width:${remainingPercent}%` }));
+  }
+  function windowRow(iconName, title, left, total, reset, inactive) {
+    const percent = inactive ? 100 : ratio(left, total);
+    const resetText = reset === '即将重置' ? '读取时即将重置' : `距重置 ${reset}`;
+    return el('div', { class: 'uplan-window' },
+      el('div', { class: 'uplan-rowhead' },
+        el('b', {}, svgBox('', iconName), el('span', {}, title)),
+        el('span', {}, percent == null ? '比例未知' : `剩余 ${pctTxt(percent)}`)),
+      usageMeter(percent),
+      el('div', { class: 'kv' }, inactive ? '5 小时窗口尚未开启，下次调用时开启' :
+        [`${count(left)} / ${count(total)} 积分`, reset ? resetText : ''].filter(Boolean).join(' · ')));
+  }
+  const windowsBox = el('div', { class: 'uplan-windows' },
+    windowRow('clock', '5 小时限额', data.five_hour_left, data.five_hour_limit, data.five_hour_reset,
+      data.five_hour_inactive || data.five_hour_unlimited),
+    windowRow('calendar', '每周限额', weekPack?.left ?? plan.left, weekPack?.total ?? plan.total, data.weekly_reset, false));
+
+  const giftsSec = el('div', { class: 'plan-section' },
+    el('div', { class: 'plan-sec-head' }, svgBox('', 'gift'), el('span', {}, '赠送模型额度')));
+
+  if (!Array.isArray(data.gifts) || !data.gifts.length) {
+    giftsSec.appendChild(el('span', { class: 'kv' }, !Object.hasOwn(data, 'gifts')
+      ? '点「刷新额度」更新模型额度' : data.gifts === null ? '接口未返回模型额度' : '本次订阅未列出赠送额度'));
+  } else {
+    const types = { 'u2-radimed': '医疗行业模型', 'u2-asr': '语音识别模型', 'u2-tts': '语音合成模型',
+      'u2-ocr': '通用视觉理解', 'u2-ocr-med': '医疗视觉理解' };
+    const order = Object.keys(types);
+    const rank = model => { const i = order.indexOf(model.toLowerCase()); return i < 0 ? order.length : i; };
+    const rows = [...data.gifts].sort((a, b) => rank(a.model) - rank(b.model));
+    const body = el('tbody', {});
+    for (const gift of rows) {
+      const left = gift.display_left || count(gift.left);
+      const amount = `剩 ${left} ${gift.unit} / 共 ${count(gift.total)} ${gift.unit}`;
+      body.appendChild(el('tr', {},
+        el('th', { scope: 'row' }, el('span', { class: 'uplan-model-id' }, gift.model)),
+        el('td', {}, types[gift.model.toLowerCase()] || '其他模型'),
+        el('td', {}, amount, usageMeter(ratio(gift.left, gift.total)))));
+    }
+    giftsSec.appendChild(el('table', { class: 'uplan-gifts' }, el('thead', {}, el('tr', {},
+      ...['模型标识', '模型类型', '剩余额度'].map(label => el('th', { scope: 'col' }, label)))), body));
+  }
+
+  return el('div', { class: 'uplan-details' },
+    expired ? el('b', { class: 'planmeta-err' }, '订阅已到期 · 以下为上次同步的历史额度') : null,
+    windowsBox,
+    giftsSec);
+}
+
+async function autoSyncPlans(plans) {
+  if (planAutoSyncLock) return;
+  const now = Date.now();
+  const due = (plans || []).filter((p) => {
+    if (p.source?.kind !== 'web') return false;
+    const lastOkMs = (p.source?.last_ok || 0) * 1000;
+    const lastTryMs = planLastAutoTry.get(p.id) || 0;
+    // 超过 2 分钟没读过，且本次会话 90 秒内没尝试过，进入页面时自动刷新
+    return (now - lastOkMs > 120000) && (now - lastTryMs > 90000);
+  });
+  if (!due.length) return;
+  planAutoSyncLock = true;
+  const pill = $('plans-sync-state');
+  if (pill) { pill.textContent = `自动同步中 (${due.length})…`; pill.hidden = false; }
+  try {
+    for (const p of due) {
+      planLastAutoTry.set(p.id, Date.now());
+      try { await invoke('action', { payload: { action: 'plan_fetch', id: p.id } }); } catch {}
+    }
+    await load();
+  } finally {
+    planAutoSyncLock = false;
+    if (pill) pill.hidden = true;
+  }
+}
+
+function renderPlans(d) {
+  const host = $('plans-body');
+  const nav = $('plans-nav');
+  const foot = $('plans-nav-foot');
+  if (!host) return;
+  const view = (d && d.plans) || {};
+  const plans = view.plans || [];
+  $('plans-count').textContent = plans.length ? `${plans.length} 份` : '';
+  syncPlanPresets(view.presets || []);
+
+  if (nav) {
+    nav.textContent = '';
+    const makeNavItem = (id, title, sub, dotCls, icoHtml) => {
+      const b = el('button', { type: 'button', class: 'plans-nav-item',
+        'aria-current': planSel === id ? 'true' : 'false' });
+      const ico = el('span', { class: 'plans-nav-ico', 'aria-hidden': 'true' });
+      ico.innerHTML = icoHtml;
+      const txt = el('span', { class: 'plans-nav-txt' },
+        el('span', { class: 'plans-nav-title' }, title),
+        el('span', { class: 'plans-nav-sub' }, sub));
+      b.append(ico, txt, dotCls ? el('span', { class: `plans-nav-dot ${dotCls}` }) : null);
+      b.addEventListener('click', () => { planSel = id; renderPlans(S.data); });
+      return el('li', {}, b);
+    };
+    const ICO_ALL = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1"/><rect x="9" y="2.2" width="4.8" height="4.8" rx="1"/><rect x="2.2" y="9" width="4.8" height="4.8" rx="1"/><rect x="9" y="9" width="4.8" height="4.8" rx="1"/></svg>';
+    const ICO_PLAN = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2.2" y="3" width="11.6" height="10" rx="2"/><path d="M5 7h6M5 9.8h3.6"/></svg>';
+
+    if (!planSel || (planSel !== 'all' && !plans.some(p => p.id === planSel))) {
+      planSel = plans.length ? plans[0].id : 'all';
+    }
+    if (plans.length > 1) {
+      nav.appendChild(makeNavItem('all', '全部套餐概览', `共 ${plans.length} 份订阅`, '', ICO_ALL));
+    }
+    for (const p of plans) {
+      const unit = p.unit || 'tokens';
+      const sub = `${planAmount(p.left, unit)} ${planUnitText(unit)}`;
+      const dot = p.source?.last_error ? 'err' : p.stale ? 'warn' : p.source?.kind === 'web' ? '' : 'muted';
+      nav.appendChild(makeNavItem(p.id, p.product || '套餐', sub, dot, ICO_PLAN));
+    }
+  }
+  if (foot) {
+    const mins = d?.settings?.general?.auto_fetch_min ?? 15;
+    const webCount = plans.filter(p => p.source?.kind === 'web').length;
+    foot.textContent = '';
+    foot.append(
+      el('b', {}, webCount ? `自动同步已开启（${webCount} 份）` : '暂无联网同步套餐'),
+      el('span', {}, webCount ? `进入页面自动刷新，后台每 ${mins} 分钟检查一次` : '可在「编辑 → 自动同步设置」中配置'));
+  }
+
+  host.textContent = '';
+  if (!plans.length) {
+    host.className = 'plans single';
+    host.appendChild(el('div', { class: 'panel' },
+      el('p', {}, '还没有登记任何套餐。'),
+      el('p', { class: 'kv' }, '支持阿里云百炼 Token Plan、LongCat 龙猫、云知声 U Plan 等账号级订阅额度，自动同步并参与临期提醒。'),
+      el('div', { class: 'ctlrow', style: 'margin-top:8px' },
+        btn('＋ 登记套餐', 'primary sm', () => openPlanModal(null)))));
+    return;
+  }
+
+  const shown = planSel === 'all' ? plans : plans.filter(p => p.id === planSel);
+  host.className = shown.length === 1 ? 'plans single' : 'plans';
+  for (const p of shown) host.appendChild(planCard(p));
+  autoSyncPlans(plans);
+}
+
+function syncPlanPresets(presets) {
+  const sel = $('p-preset');
+  if (!sel || sel.dataset.ready === '1') return;
+  for (const pre of presets) {
+    sel.appendChild(el('option', { value: pre.id }, pre.product || pre.id));
+  }
+  sel.dataset.ready = '1';
+}
+
+function planPackRow(pk = {}) {
+  const row = el('div', { class: 'pkrow' });
+  row.dataset.resourceId = pk.resource_id || '';
+  const fmtNum = (v) => {
+    if (v == null || v === '') return '';
+    const n = Number(v);
+    if (!Number.isFinite(n)) return String(v);
+    return Number.isInteger(n) ? String(n) : String(Math.round(n * 100) / 100);
+  };
+  const field = (cls, key, ph, value) => {
+    const inp = el('input', { class: cls, placeholder: ph, autocomplete: 'off', spellcheck: 'false' });
+    inp.value = value == null ? '' : String(value);
+    inp.dataset.k = key;
+    return inp;
+  };
+  row.append(
+    field('pk-name', 'label', '名称（如 赠送 500 万）', pk.label),
+    field('num', 'total', '总额', fmtNum(pk.total)),
+    field('num', 'used', '已用', fmtNum(pk.used)),
+    field('num', 'left', '自动', fmtNum(pk.left)),
+    field('pk-exp', 'expires_on', '2026-12-01 23:59', pk.expires_on));
+  row.appendChild(btn('×', 'sm', () => row.remove(), '删掉这一笔'));
+  return row;
+}
+
+function collectPlanPacks() {
+  return [...$('p-packs').querySelectorAll('.pkrow')].map((row) => {
+    const get = (k) => row.querySelector(`[data-k="${k}"]`)?.value.trim() || '';
+    const numOf = (k) => {
+      const v = get(k);
+      if (v === '') return null;
+      const n = Number(v.replace(/,/g, ''));
+      return Number.isFinite(n) ? n : null;
+    };
+    return { resource_id: row.dataset.resourceId || null, label: get('label'), total: numOf('total'), used: numOf('used'),
+      left: numOf('left'), expires_on: get('expires_on') };
+  }).filter((p) => p.label || p.total != null || p.left != null);
+}
+
+function setPlanModalTab(tab) {
+  const basic = tab !== 'sync';
+  $('pm-tab-basic')?.setAttribute('aria-selected', basic ? 'true' : 'false');
+  $('pm-tab-sync')?.setAttribute('aria-selected', basic ? 'false' : 'true');
+  if ($('pm-pane-basic')) $('pm-pane-basic').hidden = !basic;
+  if ($('pm-pane-sync')) $('pm-pane-sync').hidden = basic;
+}
+
+function openPlanModal(p) {
+  planEditing = p || null;
+  $('pm-title').textContent = p ? `编辑套餐 · ${p.product || ''}${p.name ? ' / ' + p.name : ''}` : '登记套餐';
+  $('p-product').value = p?.product || '';
+  $('p-account').value = p?.account || '';
+  $('p-name').value = p?.name || '';
+  $('p-unit').value = p?.unit || 'tokens';
+  $('p-note').value = p?.note || '';
+  const src = p?.source || {};
+  $('p-kind').value = src.kind === 'web' ? 'web' : 'manual';
+  $('p-url').value = src.url || '';
+  $('p-method').value = src.method === 'post' ? 'post' : 'get';
+  $('p-body').value = src.body || '';
+  $('p-cookie').value = '';
+  $('p-cookie').placeholder = src.has_cookie ? '已保存（留空表示不改）' : '只存本机加密保管箱';
+  $('p-headers').value = typeof src.headers === 'string' ? src.headers : JSON.stringify(src.headers || '', null, 0).replace(/^""$/, '');
+  $('p-map').value = src.map && Object.keys(src.map).length ? JSON.stringify(src.map, null, 2) : '';
+  const host = $('p-packs');
+  host.textContent = '';
+  const packs = (p?.packs || []).length ? p.packs : [{}];
+  for (const pk of packs) host.appendChild(planPackRow(pk));
+  setPlanModalTab('basic');
+  $('pmodal').hidden = false;
+  $('p-product').focus();
+  planSyncKind();
+}
+function closePlanModal() {
+  $('pmodal').hidden = true;
+  planEditing = null;
+}
+/* 手工登记那条路不需要接口、Cookie、映射：选手工就把它们灰掉，省得以为没填全 */
+function planSyncKind() {
+  const web = $('p-kind').value === 'web';
+  for (const id of ['p-url', 'p-method', 'p-body', 'p-cookie', 'p-headers', 'p-map', 'p-map-sample']) {
+    const n = $(id);
+    if (n) n.disabled = !web;
+  }
+  $('pm-fetch').disabled = !web;
+}
+async function savePlan(fetchAfter) {
+  const mapText = $('p-map').value.trim();
+  let map = {};
+  if (mapText) {
+    try { map = JSON.parse(mapText); } catch { toast('字段映射不是合法 JSON', false); return; }
+  }
+  const item = {
+    id: planEditing?.id || '',
+    base_updated: planEditing?.updated ?? null,
+    product: $('p-product').value.trim(),
+    account: $('p-account').value.trim(),
+    name: $('p-name').value.trim(),
+    unit: $('p-unit').value,
+    note: $('p-note').value.trim(),
+    owner: planEditing?.owner || { kind: '', id: '' },
+    packs: collectPlanPacks(),
+    source: {
+      kind: $('p-kind').value,
+      url: $('p-url').value.trim(),
+      method: $('p-method').value,
+      body: $('p-body').value.trim(),
+      headers: $('p-headers').value.trim(),
+      cookie_file: planEditing?.source?.cookie_file || '',
+      map,
+      period_end: planEditing?.source?.period_end || '',
+    },
+  };
+  const cookie = $('p-cookie').value.trim();
+  if (cookie) item.cookie = cookie;
+  const r = await invoke('action', { payload: { action: 'plan_save', item } });
+  if (!r.ok) { toast(r.msg, false); return; }
+  toast(r.msg, true);
+  closePlanModal();
+  await load();
+  if (fetchAfter && r.id) await run('plan_fetch', { id: r.id });
 }
 
 function renderKeys(d) {
@@ -6068,6 +6577,7 @@ function renderKeyList(d) {
             })()),
             el('th', { class: 'k-label' }, '名称'),
             el('th', { class: 'k-src' }, '来源'),
+            el('th', { class: 'k-group' }, '分组'),
             el('th', { class: 'k-key' }, '密钥'),
             el('th', { class: 'k-exp' }, '截止日期'),
             el('th', { class: 'k-st' }, '测试'),
@@ -6094,7 +6604,7 @@ function renderKeyList(d) {
 function siteInfo(p) {
   const bases = (p.base_urls || []).filter((b) => String(b.url || '').trim());
   const models = String(p.models_list || '').split(/[,，\s]+/).filter(Boolean);
-  if (!bases.length && !models.length) return null;
+  if (!bases.length && !models.length && !(p.keys || []).length && !(p.key_groups || []).length) return null;
 
   const rows = el('div', { class: 'sibases' });
   for (const b of bases) {
@@ -6106,8 +6616,8 @@ function siteInfo(p) {
         chip(label, 'fmt'),
         el('span', { class: 'url', title: b.url }, b.url)),
       btn('复制', 'plain sm', () => copyText(b.url), '复制这个接入点'),
-      btn('获取模型', 'plain sm', () => pullSiteModels(p, b),
-        `向 ${b.url}/models 发一次请求，把拉到的模型并进站点的「可用模型」`)));
+      btn('连通检测', 'plain sm', () => keyTools.openProbe(p, { base: b }),
+        '固定这个接入点，只选一把密钥和一个模型检测')));
   }
 
   const chips = el('div', { class: 'sichips' });
@@ -6132,16 +6642,15 @@ function siteInfo(p) {
 
   return el('div', { class: 'siteinfo' },
     bases.length ? rows : null,
-    models.length
-      ? el('div', { class: 'sigroup' }, el('span', { class: 'silab' }, `模型 ${models.length}`), chips)
-      : null);
-}
-
-async function pullSiteModels(site, b) {
-  toast(`正在向 ${b.url} 要模型清单…`, true);
-  const r = await invoke('action', { payload: { action: 'site_models', site: site.id, base: b.url } });
-  toast(r.msg, r.ok);
-  if (r.ok) load();
+    el('div', { class: 'sigroup' },
+      models.length
+        ? el('span', { class: 'silab', title: '站点汇总目录，不代表每把密钥都有调用权限' }, `模型 ${models.length}`)
+        : null,
+      chips,
+      // 「获取模型」跟在模型清单这一行的最右侧（她 2026-11-21 要求），
+      // 不再单独占一整行，否则上方留一条空带。
+      btn('分组管理', 'plain sm', () => keyTools.openGroupManager(p), '管理本站的分组：改名、写介绍、删除'),
+      btn('获取模型', 'plain sm', () => keyTools.openModels(p), '选择分组中的一把密钥获取模型目录')));
 }
 
 /* API 页左菜单：站点一多，光靠滚动找太累 */
@@ -6324,8 +6833,7 @@ function keyRow(site, k) {
   cb.checked = keySel().has(sig);
   cb.title = '勾上之后到页面顶部那条操作条里批量处理';
   cb.addEventListener('change', () => keySelToggle(sig, cb.checked));
-  // ⠿ 排序手柄放在行尾操作列（她 2026-10-28 点名挪过去的），测试后 patchKeyAct
-  // 定点换操作格时会补回一个新的（见下）
+  // 排序手柄保留在行尾；连通检测在弹窗中进行，不再替换这行操作格。
   const rowDot = dragDot('按住拖动，调整这条密钥在站点内的顺序');
   const actTd = keyActTd(site, k);
   actTd.appendChild(rowDot);
@@ -6336,6 +6844,7 @@ function keyRow(site, k) {
     el('td', { class: 't', title: [k.label, k.note].filter(Boolean).join('\n') },
       k.label || el('span', { class: 'muted' }, '未命名')),
     el('td', { class: 't', title: k.source || '' }, k.source || el('span', { class: 'muted' }, '—')),
+    el('td', { class: 'k-group' }, keyTools.groupPicker(site, k, { inline: true })),
     el('td', { class: 'k-key', title: '点「复制」取全文' },
       el('span', { class: 'mono' }, k.masked || '—'),
       k.use_in_proxy ? chip('进反代', 'swap') : null,
@@ -6345,7 +6854,7 @@ function keyRow(site, k) {
         class: 'tag', title: `这条密钥自己带接入点：${k.base_url}\n它优先于站点里配的地址，测试和调用都走它`,
       }, `自带 · ${keyBaseHost(k.base_url)}`) : null),
     el('td', {}, expChip(k)),
-    el('td', {}, k.last_status ? chip(k.last_status === 'ok' ? '可用' : '失败', k.last_status) : chip('未测', '')),
+    el('td', {}, keyTools.probeChip(k)),
     actTd);
   wireKeyDrag(rowDot, tr, site, k);
   return tr;
@@ -6572,8 +7081,7 @@ function renderBd() {
         el('b', {}, k.label || '未命名'),
         el('span', { class: 'muted' }, k.site_name),
         k.masked ? el('span', { class: 'mono' }, k.masked) : null,
-        k.last_status === 'ok' ? chip('可用', 'ok')
-          : k.last_status === 'fail' ? chip('失败', 'fail') : null,
+        k.last_status ? chip(k.last_status === 'ok' ? '旧目录可读' : '旧目录未读到', '') : null,
         k.use_in_proxy ? chip('进反代', 'swap') : null,
         k.left != null ? el('span', { class: 'kv' }, `剩 ${nfmt(Number(k.left))}`) : null,
         k.days_left != null ? el('span', { class: 'kv' }, `${k.days_left} 天后过期`) : null));
@@ -6624,6 +7132,10 @@ const BE_FIELDS = [
     f: 'use_in_proxy', label: '进反代', kind: 'bool',
     hint: '这批密钥要不要被本机反代拿来分发',
   },
+  {
+    f: 'group', label: '分组', kind: 'text', ph: '已有或新分组名称',
+    hint: '同站点内一个分组可包含任意多把密钥；留空 = 未分组',
+  },
 ];
 
 function openKeyEdit(preselect) {
@@ -6634,7 +7146,7 @@ function openKeyEdit(preselect) {
       site_name: p.name,
       entries: (p.keys || []).map((k) => ({
         site: p.id, site_name: p.name, id: k.id, label: k.label, masked: k.masked,
-        source: k.source, expires_on: k.expires_on, note: k.note,
+        source: k.source, group: k.group || '', expires_on: k.expires_on, note: k.note,
         base_url: k.base_url, use_in_proxy: k.use_in_proxy,
         last_status: k.last_status, days_left: k.days_left,
       })),
@@ -6684,8 +7196,7 @@ function renderBe() {
         el('b', {}, k.label || '未命名'),
         k.masked ? el('span', { class: 'mono' }, k.masked) : null,
         k.expires_on ? el('span', { class: 'kv' }, dtxt(k.expires_on)) : null,
-        k.last_status === 'ok' ? chip('可用', 'ok')
-          : k.last_status === 'fail' ? chip('失败', 'fail') : null,
+        k.last_status ? chip(k.last_status === 'ok' ? '旧目录可读' : '旧目录未读到', '') : null,
         k.use_in_proxy ? chip('进反代', 'swap') : null));
     }
   }
@@ -7040,14 +7551,14 @@ function renderDetail() {
     row('所属程序', '', value(i.app_name)),
     row('登记日期', '', value(i.created || '未记录')),
     ...sub('身份与档案'),
-    row('登录状态', '', value(i.logged_in ? '本机当前登录' : i.cli_auth
+    row('登录状态', '', value(a.identity_only ? (i.identity_match ? '与本机缓存一致；在线状态未验证' : '仅登记身份；请在客户端确认') : i.logged_in ? '本机当前登录' : i.cli_auth
       ? cliAuthLabel(i.cli_auth) : i.auth_pack ? '凭据已保存' : '未确认')),
     ...(shared || q.local_account || meta.quota_account ? [
       row('关联账号', '', value(q.local_account || meta.quota_account || '未读取')),
-      ...(a.machine?.value?.ok ? [row('本机登录账号', '', value(a.machine.value.account || '未读取'))] : []),
+      ...(a.machine?.value?.ok ? [row(a.identity_only ? '本机缓存账号' : '本机登录账号', '', value(a.machine.value.account || '未读取'))] : []),
     ] : []),
-    row('档案状态', '', value(profileStatus(i))),
-    row('档案来源', '', value(originText(i) || '未登记')));
+    row('档案状态', '', value(a.identity_only ? '未接管共享档案' : profileStatus(i))),
+    row('档案来源', '', value(a.identity_only ? '只保存身份卡元数据，无独立登录档案' : originText(i) || '未登记')));
 
   secs.run = () => secPanel('运行与切换', ...runRows);
 
@@ -7313,6 +7824,12 @@ function openKeyModal(site, k) {
     : `为「${site.name}」添加密钥`;
   $('k-label').value = k?.label || '';
   $('k-source').value = k?.source || '';
+  $('k-group')?.remove();
+  $('k-group-label')?.remove();
+  $('k-source').previousElementSibling.before(
+    el('label', { id: 'k-group-label', htmlFor: 'k-group' }, '分组'),
+    keyTools.groupPicker(site, k || {}, { id: 'k-group' }));
+  $('km-test').textContent = '保存并检测';
   $('k-key').value = '';
   // 截止日期是文本框：能直接敲（含 2026-10-20 21:00 这种带时间的写法），
   // 也能点旁边的「选日期」从日历里挑。存的时候统一归一化。
@@ -7330,8 +7847,12 @@ function openKeyModal(site, k) {
   $('kmodal').hidden = false;
   $('k-label').focus();
   if (k) {
+    const editing = keyEditing;
+    const input = $('k-key');
+    let changed = false;
+    input.addEventListener('input', () => { changed = true; }, { once: true });
     invoke('get_key_plain', { site: site.id, id: k.id })
-      .then((v) => { $('k-key').value = v || ''; })
+      .then((v) => { if (keyEditing === editing && !changed) input.value = v || ''; })
       .catch(() => {});
   }
 }
@@ -7479,6 +8000,7 @@ async function kmSaveCands() {
       id: '',
       label: c.label,
       source: c.source || '',
+      group: $('k-group')?.value.trim() || '',
       base_url: c.base_url,
       key: c.key,
       models_list: '',
@@ -7534,6 +8056,7 @@ function collectKeyItem() {
     id,                                   // 空 id = 新建；同 id = 覆盖更新
     label: $('k-label').value.trim(),
     source: $('k-source').value.trim(),
+    group: $('k-group')?.value.trim() || '',
     base_url: ownBase,
     key: $('k-key').value.trim(),
     models_list: old.models_list || '',
@@ -8080,10 +8603,14 @@ function openWizard() {
 async function loadSeedSources() {
   const w = S.wizard;
   if (!w) return;
+  if (w.app.identity_only) {
+    w.sources = []; w.recommend = 'identity_only'; w.origin = 'identity_only'; w.mode = 'app'; w.claimer = '';
+    renderWizard(); return;
+  }
   const r = await run('seed_sources', { app: w.app.id });
   if (!r || !r.ok || S.wizard !== w) return;
   w.sources = r.sources || [];
-  w.recommend = r.recommend || '';
+  w.recommend = Array.isArray(w.app.independent_windows) && r.recommend === 'copy' ? 'fresh' : (r.recommend || '');
   w.recommend_from = r.recommend_from || '';
   w.claimed_by = r.default_claimed_by || '';
   renderWizard();
@@ -8129,18 +8656,24 @@ async function wzReadLogin(auto) {
   if (!w) return null;
   const r = await run('machine_login', { app: w.app.id, refresh: true });
   if (S.wizard !== w) return null;
+  const before = JSON.stringify(w.login || null);
   w.login = r && r.ok !== undefined ? r : null;
   const L = w.login;
   if (L && L.ok && L.account) {
     const dup = S.data.instances.find(
-      (i) => i.app === w.app.id && (i.quota?.user_id === L.user_id || i.quota?.local_account === L.account));
+      (i) => i.app === w.app.id && (w.app.identity_only
+        ? !!L.user_id && i.quota?.user_id === L.user_id
+        : i.quota?.user_id === L.user_id || i.quota?.local_account === L.account));
     L.card = dup ? dup.name : '';
     // 名字跟着"最新读到的那个号"走：她在客户端里来回切号时，第一次读到的号不算数。
     // 只有她自己动过名称输入框才不再覆盖（nameTouched）。
     if (!w.nameTouched) w.name = safeCardName(L.account) || w.name;
     if (auto && w.step === 1 && !dup) { w.step = 2; renderWizard(); return L; }
   }
-  renderWizard();
+  // 轮询（每 3 秒一次）读到的东西跟上次一模一样时别整页重画：
+  // 重画会把正文里的按钮连同监听一起换掉，正好在点击之间重画一次，
+  // 那一下点击就落在了一个已经被替换掉的元素上——"点了没反应"就是这么来的。
+  if (!auto || JSON.stringify(w.login || null) !== before) renderWizard();
   return L;
 }
 function stopWzPoll() {
@@ -8156,7 +8689,7 @@ async function wzOpenClient() {
   // 读不到登录态的程序（Marvis 这类没有登记本机直读通道的）：说清楚"不会自动进
   // 下一步"，别让人对着一个不动的干等——以前她点完"打开客户端"就是这么卡住的
   const a = (S.data.apps || []).find((x) => x.id === w.app.id);
-  const blind = a && !a.local_quota && !a.web_quota;
+  const blind = a && !a.local_identity && !a.local_quota && !a.web_quota;
   toast(
     blind
       ? `${r.msg || '已打开客户端'}。这个程序的登录态驾驶舱读不到，不会自动进下一步——`
@@ -8188,11 +8721,10 @@ function renderWizard() {
   $('wz-back').toggleAttribute('disabled', w.step === 0);
   const next = $('wz-next');
   clear(next);
-  next.append(
-    sid === 'done' ? '创建账号'
-      : (sid === 'login' && w.m !== 'apikey'
-        ? (w.login && w.login.ok && w.login.account ? '继续' : '读取登录状态')
-        : '继续'));
+  // 正在等后端回话时（wzBusy）保持"读取中…/处理中…"和禁用态，
+  // 别让一次轮询重画把这一步的反馈擦掉
+  if (!wzBusy) next.disabled = false;
+  next.append(wzNextLabel(sid, w));
 
   if (isQoderAccount(w.app.id) && w.m !== 'apikey') {
     if (sid === 'login') {
@@ -8254,6 +8786,11 @@ function renderWizard() {
     if (isQoderAccount(w.app.id) && w.m !== 'apikey') {
       w.origin = 'fresh'; w.claimer = ''; w.plan = 'new';
       body.append(el('p', {}, '为这个账号创建独立卡片。浏览器授权只用于查询额度，客户端档案可在卡片上单独管理。'));
+    } else if (w.app.identity_only) {
+      w.origin = 'identity_only'; w.mode = 'app'; w.claimer = ''; w.plan = 'new';
+      body.append(el('p', {}, '只登记账号身份，不接管共享档案。'),
+        el('div', { class: 'hintline' }, '超级小爱与小米互联共用宿主。这张卡不复制、不移动、不认领它的资料目录，也不保存登录令牌。'),
+        el('p', {}, '账号在官方客户端内切换；驾驶舱暂不支持自动换号或隔离多开。'));
     } else if (w.m === 'apikey') {
       body.append(
         el('p', {}, 'API Key 账号＝一个上游 + 一把 key：登录态不在本地，没有对话可继承，从空档开始。'));
@@ -8274,8 +8811,8 @@ function renderWizard() {
         w.mode = w.app.kind === 'plain' ? 'app' : 'swap';
         w.claimer = claimer;
         body.append(
-          el('p', {}, '这个程序在这台机器上只有一份档案，账号在客户端里切换。',
-            ihelp('对话历史、记忆、设置都在这同一份档案里，所有账号共用。'
+          el('p', {}, Array.isArray(w.app.independent_windows) ? '这张账号卡可以使用原客户端，也可以单独启动。' : '这个程序在这台机器上只有一份档案，账号在客户端里切换。',
+            ihelp(Array.isArray(w.app.independent_windows) ? '换号使用原客户端的档案。多开时，独立窗口保存自己的登录、设置和缓存。' : '对话历史、记忆、设置都在这同一份档案里，所有账号共用。'
               + '建这张卡不搬、不复制、不删任何文件，只记下"这份档案现在登的是哪个号"，让额度提醒对得上人。')),
           el('div', { class: 'hintline' },
             `档案位置：${prof ? prof.path : '（没登记到路径）'}`
@@ -8298,7 +8835,7 @@ function renderWizard() {
             '一份档案挂一张卡。卡片名字跟着现在登录的号变，额度按当前读数重写。', true));
         }
         body.appendChild(el('div', { class: 'hintline' },
-          w.app.kind === 'plain'
+          Array.isArray(w.app.independent_windows) ? '建卡后，在账号卡上选择启动实例或在原客户端换号。' : w.app.kind === 'plain'
             ? '管理方式：不支持独立数据目录，账号靠客户端里切换'
               + '（退出登录 → 登另一个号）。'
             : '管理方式：不能同时多开，账号靠客户端里切换'
@@ -8338,22 +8875,26 @@ function renderWizard() {
         body.appendChild(mkChoice('fresh', '创建空白档案',
           '新实例使用独立的空目录，首次启动需登录。',
           '', true));
-        body.appendChild(el('p', { style: 'margin-top:14px' }, '实例运行方式'));
-        const iso = el('div', { class: 'choice', aria: { checked: w.mode === 'isolate' } },
-          el('div', {},
-            el('div', { class: 't' }, '独立实例'),
-            // 隔离参数各家不同：electron 系 --user-data-dir，CLI 系是环境变量
-            el('div', { class: 'd' }, w.app.kind === 'cli'
-              ? `启动时把 ${w.app.env || '数据目录'} 指向这个账号的目录，可以同时开多个账号窗口。`
-              : '启动时传 --user-data-dir，可以同时开多个账号窗口。')));
-        const swp = el('div', { class: 'choice', aria: { checked: w.mode === 'swap' } },
-          el('div', {},
-            el('div', { class: 't' }, '切换默认档案'),
-            el('div', { class: 'd' }, '把默认档案目录指向这个账号（NTFS junction，零额外空间）。')));
-        iso.addEventListener('click', () => { w.mode = 'isolate'; renderWizard(); });
-        if (w.app.swap_ok) swp.addEventListener('click', () => { w.mode = 'swap'; renderWizard(); });
-        body.appendChild(iso);
-        if (w.app.swap_ok) body.appendChild(swp);
+        if (Array.isArray(w.app.independent_windows)) {
+          body.appendChild(el('p', {}, '建卡后，在账号卡上选择启动实例或切换账号。'));
+        } else {
+          body.appendChild(el('p', { style: 'margin-top:14px' }, '实例运行方式'));
+          const iso = el('div', { class: 'choice', aria: { checked: w.mode === 'isolate' } },
+            el('div', {},
+              el('div', { class: 't' }, '独立实例'),
+              // 隔离参数各家不同：electron 系 --user-data-dir，CLI 系是环境变量
+              el('div', { class: 'd' }, w.app.kind === 'cli'
+                ? `启动时把 ${w.app.env || '数据目录'} 指向这个账号的目录，可以同时开多个账号窗口。`
+                : '启动时传 --user-data-dir，可以同时开多个账号窗口。')));
+          const swp = el('div', { class: 'choice', aria: { checked: w.mode === 'swap' } },
+            el('div', {},
+              el('div', { class: 't' }, '切换默认档案'),
+              el('div', { class: 'd' }, '把默认档案目录指向这个账号（NTFS junction，零额外空间）。')));
+          iso.addEventListener('click', () => { w.mode = 'isolate'; renderWizard(); });
+          if (w.app.swap_ok) swp.addEventListener('click', () => { w.mode = 'swap'; renderWizard(); });
+          body.appendChild(iso);
+          if (w.app.swap_ok) body.appendChild(swp);
+        }
       }
     }
   }
@@ -8410,8 +8951,14 @@ function renderWizard() {
           : loginHint(w.app)),
         el('div', { class: 'ctlrow' },
           ...(importing ? [] : [btn('▶ 打开客户端登录', 'primary', wzOpenClient)]),
-          btn(importing ? '读取登录状态' : '重新读取', 'sm', () => wzReadLogin(true),
-            '打开客户端后每 3 秒也会自动重读；等不及就点这个立刻再读一次'),
+          btn(importing ? '读取登录状态' : '重新读取', 'sm', async (ev) => {
+            // 读一次要几秒，按钮上得当场有动静，否则看着就是"点了没反应"
+            const b = ev && ev.currentTarget;
+            const old = b ? b.textContent : '';
+            if (b) { b.disabled = true; b.textContent = '读取中…'; }
+            try { await wzReadLogin(true); }
+            finally { if (b && b.isConnected) { b.disabled = false; b.textContent = old; } }
+          }, '打开客户端后每 3 秒也会自动重读；等不及就点这个立刻再读一次'),
           btn('跳过此步', 'sm', () => { w.step += 1; renderWizard(); })));
       const L = w.login;
       if (L && !L.ok) {
@@ -8422,13 +8969,17 @@ function renderWizard() {
       } else if (L) {
         body.append(
           el('ol', { class: 'wl' },
-            el('li', { class: 'ok' }, `登录到了「${L.account}」${L.user_type ? `（${L.user_type}）` : ''}`),
+            el('li', { class: 'ok' }, `${L.identity_cached ? '本机缓存身份' : '登录到了'}「${L.account}」${L.user_type ? `（${L.user_type}）` : ''}`),
             // 只有登录身份、没有余额接口的店（MiMo/Antigravity/Coze）：不能说"剩 0 / 共 0"——
             // 那不是没读到，是厂商根本没有这一项。live_error 里那句为什么照原样带上。
             L.account_only
-              ? el('li', { class: 'ok' }, `没有可查的余额：${L.live_error || '厂商没有可调的余额接口'}`)
-              : el('li', { class: 'ok' }, `服务端读数：剩 ${nfmt(L.left ?? null)} / 共 ${nfmt(L.total ?? null)}`
-                + `${L.expires_on ? ` · 到期 ${dtxt(L.expires_on)}` : ''} · 来源 ${L.source || '未知'}`),
+              ? el('li', { class: 'ok' }, L.identity_only
+                ? `积分缓存没读到：${L.quota_error || '先在客户端打开一次积分页'}`
+                : `没有可查的余额：${L.live_error || '厂商没有可调的余额接口'}`)
+              : el('li', { class: 'ok' }, `积分：剩 ${nfmt(L.left)} / 共 ${nfmt(L.total)}`
+                + `${L.used != null ? ` · 已用 ${nfmt(L.used)}` : ''}`
+                + `${L.expires_on ? ` · ${L.expires_on} 重置` : ''}`
+                + `${L.plan_name ? ` · ${L.plan_name}` : ''}`),
             el('li', {}, L.auth_from ? `登录档案 ${L.auth_from}` : `ID ${String(L.user_id || '').slice(0, 8)}…`),
             L.card ? el('li', { class: 'ok' }, `这个号已经有卡片「${L.card}」了`) : null),
           L.card
@@ -8440,6 +8991,34 @@ function renderWizard() {
 
   /* ---- ⑤ 额度：只自动读（官网逐包 → 服务端 → 本机），界面上不手填 ---- */
   if (sid === 'quota') {
+    if (w.app.identity_only) {
+      w.quotaTried = true;
+      const L = w.login || {};
+      const parts = (L.ok && Array.isArray(L.portions)) ? L.portions : [];
+      // 只搬这一层：卡上写的就是读到的数，没读到就留空，绝不用 0 顶替
+      w.credits = parts.map((p) => ({
+        label: p.label, left: p.left, total: p.total, expires_on: p.expires_on, unit: p.unit,
+      }));
+      if (L.ok && L.left != null) {
+        body.append(
+          el('p', {}, `积分：剩 ${nfmt(L.left)} / 共 ${nfmt(L.total)}`
+            + `${L.used != null ? ` · 已用 ${nfmt(L.used)}` : ''}`),
+          el('div', { class: 'hintline' },
+            `${L.plan_name ? `套餐 ${L.plan_name}` : '套餐未给出'}`
+            + `${L.expires_on ? ` · ${L.expires_on} 重置` : ''}`),
+          el('div', { class: 'hintline' }, L.quota_note || '来源：小爱客户端本地缓存'),
+          el('div', { class: 'ctlrow' }, btn('重新读取积分', 'sm', async () => {
+            await wzReadLogin(true); renderWizard();
+          }, '再读一次小爱客户端的本地积分缓存（不联网）')),
+          el('div', { class: 'hintline' }, '积分只从小爱客户端的本地缓存读，驾驶舱不联网、不拿你的令牌；打开客户端会自动更新。'
+            + '继续下一步即可登记身份卡。'));
+      } else {
+        body.append(
+          el('p', {}, `积分这次没读到：${L.quota_error || '请先在客户端打开一次「我的积分」页'}`),
+          el('div', { class: 'hintline' }, '身份已经读到了，可以先建卡；之后在卡片上点「刷新额度」再试。'));
+      }
+      return;
+    }
     w.credits = w.credits || [];
     if (!w.quotaTried) { w.quotaTried = true; wzLoadQuota(); }
     const W = w.web;
@@ -8522,18 +9101,18 @@ function renderWizard() {
       el('ol', { class: 'wl' },
         el('li', { class: L.ok ? 'ok' : '' }, `账号：${w.name}${L.ok ? `（登录账号 ${L.account}）` : '（没读到登录账号）'}`),
         el('li', {}, `工作目录：${w.workdir || '（留空，用程序默认）'}`),
-        el('li', {}, `数据来源：${ORIGIN_TXT[chosen] || chosen}${src && src.path ? ` · ${src.path}` : ''}`),
+        el('li', {}, w.app.identity_only ? '数据来源：只登记身份，不接管任何小爱／互联档案' : `数据来源：${ORIGIN_TXT[chosen] || chosen}${src && src.path ? ` · ${src.path}` : ''}`),
         w.claimer && w.claimer !== w.name.trim()
           ? el('li', {}, `原来认领这份档案的「${w.claimer}」会被标成"已让位"，卡片留着、历史额度还能看（也不会动它的文件）`)
           : null,
-        el('li', {}, `管理方式：${w.mode === 'isolate' ? '独立实例' : '切换默认档案'}`),
+        el('li', {}, `管理方式：${w.app.identity_only ? '仅身份卡，不接管档案；客户端内手动换号' : Array.isArray(w.app.independent_windows) ? '在账号卡上选择启动或换号' : w.mode === 'isolate' ? '独立实例' : '切换默认档案'}`),
         el('li', { class: n ? 'ok' : '' }, n
           ? `额度：逐笔 ${n} 包，最早到期 ${dtxt((w.credits || []).map((c) => c.expires_on).filter(Boolean).sort()[0] || '')}`
           : '额度：这步没填，之后在卡片「账号设置 → 额度与用量」里补'),
         el('li', {}, `登录方式：${METHODS[w.m].t}`)),
       el('div', { class: 'hintline' },
         '其余设置（额度、逐包明细、工作目录、备份恢复、改名、删除）都在卡片的「账号设置」里。',
-        ihelp('卡片上只有一个主按钮，按状态自动变：已运行→「结束」；不是当前账号→「切到本账号并打开」；是当前账号→「启动」。')));
+        ihelp(Array.isArray(w.app.independent_windows) ? '「启动」打开这张卡的实例。旁边的换号按钮使用原客户端。' : '卡片上只有一个主按钮，按状态自动变：已运行→「结束」；不是当前账号→「切到本账号并打开」；是当前账号→「启动」。')));
   }
 }
 // 第 5 步的自动取数：官网逐包优先（它有每个资源包的到期日），没有就退回服务端/本机
@@ -8543,6 +9122,7 @@ const wzUid = () => (S.wizard && S.wizard.login && S.wizard.login.user_id) || ''
 async function wzLoadQuota(force) {
   const w = S.wizard;
   if (!w) return;
+  if (w.app.identity_only) { w.credits = []; return; }
   // 和卡片上那颗「刷新额度」同一套顺序：官网逐包读得到就用它（每包自己的到期时间只有那里有），
   // 读不到当场接着退到服务端/本机，不再要人多点一颗按钮
   let webOk = false;
@@ -8601,6 +9181,7 @@ async function wzCreate() {
   const nmWhy = nameProblem(nm);
   if (nmWhy) { wzFixName(nmWhy); return; }
   if (nm !== w.name.trim()) w.name = nm;
+  if (w.app.identity_only) { w.origin = 'identity_only'; w.mode = 'app'; w.claimer = ''; w.credits = []; }
   const chosen = w.origin === 'auto' ? (w.recommend || 'fresh') : w.origin;
   const payload = {
     app: w.app.id, name: nm, workdir: w.workdir,
@@ -8614,7 +9195,7 @@ async function wzCreate() {
     if (w[k]) payload[{ total: 'credits_total', left: 'credits_left', exp: 'expires_on' }[k]] = w[k];
   }
   // 把这一趟读到的身份一起写进去：卡片一建出来就知道自己的数是谁的、从哪来的
-  const W = w.web && w.web.ok ? w.web : null;
+  const W = !w.app.identity_only && w.web && w.web.ok ? w.web : null;
   const L = w.login && w.login.ok ? w.login : null;
   if (W) {
     Object.assign(payload, {
@@ -8657,6 +9238,11 @@ async function wzCreate() {
     closeWizard();
     return;
   }
+  if (Array.isArray(w.app.independent_windows)) {
+    closeWizard();
+    toast(`已添加「${nm}」，可在账号卡上启动实例或换号。`, true);
+    return;
+  }
   // 建卡之后的"打开"按模式分流，且每一步都看返回值：以前不管启动成不成都弹
   // "已建好"，客户端明明没起来也照样报喜（Marvis 打开无反应就是这么来的）。
   let opened = true;
@@ -8677,14 +9263,43 @@ async function wzCreate() {
   closeWizard();
   toast(
     opened
-      ? `已建好「${nm}」。${cr.length ? `额度记了 ${cr.length} 笔。` : '额度还没填，可在账号设置里补。'}`
+      ? `已建好「${nm}」。${w.app.identity_only ? '仅登记缓存身份；未接管小米互联档案，账号在客户端内切换。' : cr.length ? `额度记了 ${cr.length} 笔。` : '额度还没填，可在账号设置里补。'}`
       : `卡「${nm}」建好了，但客户端没打开：${why || '原因没说出来'}。在卡片上点「▶ 打开」再试。`,
     opened);
 }
+/// 底部主按钮此刻该写什么。renderWizard 和"读完登录态后恢复按钮"都走这一份，别两处各写一遍。
+function wzNextLabel(sid, w) {
+  return sid === 'done' ? '创建账号'
+    : (sid === 'login' && w.m !== 'apikey'
+      ? (w.login && w.login.ok && w.login.account ? '继续' : '读取登录状态')
+      : '继续');
+}
+// 这个按钮会连着调后端（读登录态、建卡，一次好几秒）。以前不挡重入：
+// 点一下没动静再点一下，几次 await 陆续返回，各走一次 `w.step += 1`，
+// 于是"点着没反应，过一会儿一下跳到最后一页"。同一时刻只许一件在跑。
+let wzBusy = false;
 async function wizardNext() {
   const w = S.wizard;
-  if (!w) return;
-  const sid = WZ_STEPS[w.step].id;
+  if (!w || wzBusy) return;
+  const nextBtn = $('wz-next');
+  const sid0 = WZ_STEPS[w.step].id;
+  wzBusy = true;
+  if (nextBtn) {
+    nextBtn.disabled = true;
+    nextBtn.textContent = sid0 === 'login' ? '读取中…' : '处理中…';
+  }
+  try {
+    await wizardStep(w, sid0);
+  } finally {
+    wzBusy = false;
+    // 建卡成功会关掉向导（S.wizard 变 null），那种情况别再去碰按钮
+    if (S.wizard === w && nextBtn) {
+      nextBtn.disabled = false;
+      nextBtn.textContent = wzNextLabel(WZ_STEPS[w.step].id, w);
+    }
+  }
+}
+async function wizardStep(w, sid) {
   if (sid === 'login') {
     if (w.m === 'apikey') {
       const up = w.up;
@@ -9757,7 +10372,7 @@ function renderSettings() {
 
   if (setSection === 'advanced') {
     body.appendChild(panel('高级',
-      row('重新扫描本机程序', '查找本机快捷方式、安装记录、已知 CLI 和登记的 AI 安装目录',
+      row('重新扫描本机程序', '先盘点程序，再识别 AI；未知软件保留待确认，所有分析均在本机',
         actBtn('重新扫描', () => run('rescan'))),
       row('重置多开能力判定', '清掉实测记录，下次启动账号时重新判断该产品能否独立目录多开',
         actBtn('重置', () => run('reset_caps'))),
@@ -9801,11 +10416,15 @@ function renderSettings() {
     body.appendChild(el('section', { class: 'panel' },
       el('h2', {}, '本机 Agent 盘点'),
       el('p', { style: 'font-size:12.5px;color:var(--text-muted);margin-bottom:10px' },
-        '点「扫描登记」查看安装记录、快捷方式、安装目录和已知 CLI 的变化。'
-        + '与上次快照比对，报出新装、卸载；新认出的程序会直接收进列表，'
-        + '内置清单里失效的路径会用痕迹里的新位置修好。'
-        + '预存的各家索引信息在 ~/.agents/catalog.json（由 agenthub catalog build 生成）。'),
+        '盘点安装记录、快捷方式、安装目录、用户 PATH、CLI 与运行中的程序线索。'
+        + '有明确产品证据才自动收录，未知软件在下方候选区确认；不会启动候选或读取其登录态。'
+        + '未扫到不等于卸载，账号与档案均不会因此删除。'),
       ...invKids));
+    if (discoveryReview) {
+      const reviewHost = el('div');
+      body.appendChild(reviewHost);
+      discoveryReview.render(reviewHost);
+    }
 
     const bs = S.data.backups || [];
     const totalMb = bs.reduce((s, b) => s + (b.mb || 0), 0);
@@ -10403,7 +11022,11 @@ function bindCtx() {
   });
   document.addEventListener('click', (e) => { if (!e.target.closest('#ctx')) hideCtx(); });
   window.addEventListener('blur', hideCtx);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideCtx(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || $('ctx').hidden) return;
+    e.stopPropagation();   // 右键菜单开着时，Esc 只收菜单
+    hideCtx();
+  });
 }
 
 /* ---------------- 侧栏宽度：拖动 / 双击复位 / 方向键微调 ---------------- */
@@ -10620,6 +11243,8 @@ const MENU_ICONS = {
   proxy: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 8h5.4"/><circle cx="9.7" cy="8" r="1.7"/><path d="M11.4 8h2.5"/><path d="M12.4 6.2 14.2 8l-1.8 1.8"/></svg>',
   checkin: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.7" y="3.5" width="10.6" height="9.2" rx="1.7"/><path d="M5.4 2.1v2.4M10.6 2.1v2.4M2.7 6.6h10.6"/><path d="M5.6 9.7l1.8 1.8 3.2-3.2"/></svg>',
   remote: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4.7" y="1.9" width="6.6" height="12.2" rx="1.6"/><path d="M7.3 11.9h1.4"/></svg>',
+  // 叠层额度包，与侧栏其余图标共用线宽与前景色。
+  plans: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 1.75 6.25 3.5L8 8.75l-6.25-3.5L8 1.75Z" fill="currentColor" fill-opacity=".12"/><path d="M1.75 8.4 8 11.9l6.25-3.5M1.75 11.55 8 15.05l6.25-3.5"/></svg>',
   appearance: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.8"/><path d="M8 2.2a5.8 5.8 0 0 1 0 11.6Z" fill="currentColor" stroke="none"/></svg>',
   menuEdit: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 4h5.4M2.6 7.2h5.4M2.6 10.4h3.4"/><path d="M12 6.7l1.6 1.6-5.2 5.2h-1.6v-1.6l5.2-5.2Z"/></svg>',
   logs: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.3" y="3.1" width="11.4" height="9.8" rx="1.6"/><path d="M4.9 6.5l2 1.9-2 1.9"/><path d="M8.7 10.3h2.9"/></svg>',
@@ -10641,6 +11266,8 @@ const SIDE_MENU_ITEMS = {
   usage: ['用量统计', () => { S.view = 'usage'; }],
   collab: ['协作', () => { S.view = 'collab'; ensureCollab(false); }],
   keys: ['密钥管理', () => { S.view = 'keys'; }],
+  // 订阅套餐和密钥管理并列：套餐是账号级的额度，不是一把 key
+  plans: ['订阅套餐', () => { S.view = 'plans'; }],
   proxy: ['模型反代', () => { S.view = 'proxy'; }],
   checkin: ['每日签到', () => { S.view = 'checkin'; }],
   // 远程控制是独立一整页（跟密钥管理 / 模型反代并列），不再挂在设置里当一节
@@ -10772,7 +11399,11 @@ function renderViewlist() {
 function bindSideMenuClosers() {
   window.addEventListener('resize', positionSidePopup);
   document.addEventListener('click', closeSideMenu);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSideMenu(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !sidePop) return;
+    e.stopPropagation();   // 侧栏弹出菜单开着时，Esc 只收菜单
+    closeSideMenu();
+  });
 }
 
 /* 「模型反代 → 高级」里那两个数字框：随分组从设置页一起搬过来，
@@ -10826,16 +11457,17 @@ function bind() {
       return;
     }
     b.disabled = false; b.textContent = old;
+    if (!r || r.ok === false) { toast(r?.msg || '盘点未成功，上次记录保留', false); return; }
     S.inv = r;
     toast(r.first_run
-      ? `本机盘点完成：认出 ${r.detected} 家（第一次跑，只存基线，不报增减）`
-      : `本机盘点完成：${r.detected} 家 · 新装 ${r.new.length} · 卸载 ${r.gone.length}`
+      ? `首次盘点完成：识别 ${r.detected} 个 AI 产品；未知程序已保留在候选区`
+      : `本机盘点完成：${r.detected} 个 AI 产品 · 新发现 ${r.new.length} · 未再发现 ${r.gone.length}`
         + (r.stale_paths.length ? ` · 内置路径失效 ${r.stale_paths.length}` : '')
         + (r.collected?.length ? ` · 已收进 ${r.collected.length} 个` : '')
         + (r.repaired?.length ? ` · 已修复 ${r.repaired.length} 条` : ''));
     setSection = 'advanced';
     S.view = 'settings';
-    render();
+    await load();
   });
   $('btn-hide').addEventListener('click', async () => {
     const a = S.data.apps.find((x) => x.id === S.cur);
@@ -10932,6 +11564,62 @@ function bind() {
   });
   $('btn-keys-edit').addEventListener('click', () => openKeyEdit());
   $('btn-keys-batch').addEventListener('click', () => openKeyBatch('all'));
+  // 订阅套餐页：登记 / 编辑弹窗。规矩同密钥弹窗——点保存才落盘，Enter 保存，Esc/点外面关掉
+  $('btn-plan-new').addEventListener('click', () => openPlanModal(null));
+  $('btn-plans-fetch-all').addEventListener('click', async () => {
+    const plans = (S.data?.plans?.plans || []).filter((p) => p.source?.kind === 'web');
+    if (!plans.length) { toast('没有配了接口的套餐（手工登记的不需要读）', false); return; }
+    const button = $('btn-plans-fetch-all');
+    button.disabled = true;
+    const failures = [];
+    try {
+      for (const p of plans) {
+        try {
+          const result = await invoke('action', { payload: { action: 'plan_fetch', id: p.id } });
+          if (!result?.ok) failures.push(`${p.product}：${result?.msg || '读取失败'}`);
+        } catch (error) {
+          failures.push(`${p.product}：${String(error)}`);
+        }
+      }
+      const summary = `已读 ${plans.length - failures.length} 份套餐`;
+      toast(failures.length ? `${summary}，失败 ${failures.length} 份。
+${failures.join('；')}` : summary, !failures.length);
+      await load();
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $('p-pack-add').addEventListener('click', () => $('p-packs').appendChild(planPackRow()));
+  $('p-kind').addEventListener('change', planSyncKind);
+  $('p-map-sample').addEventListener('click', () => {
+    $('p-map').value = JSON.stringify({ list: 'data.packs', label: 'name', total: 'total',
+      used: 'used', left: 'left', expires: 'expire_at', expires_unit: 'ms' }, null, 2);
+  });
+  $('p-preset').addEventListener('change', () => {
+    const pre = (S.data?.plans?.presets || []).find((x) => x.id === $('p-preset').value);
+    if (!pre) return;
+    if (pre.product) $('p-product').value = pre.product;
+    if (pre.name) $('p-name').value = pre.name;
+    if (pre.unit) $('p-unit').value = pre.unit;
+    // 抓通了的预置会把接口整份带下来：地址、方法、请求体、请求头、字段映射
+    if (pre.source) {
+      $('p-kind').value = pre.source.kind === 'web' ? 'web' : 'manual';
+      if (pre.source.url) $('p-url').value = pre.source.url;
+      $('p-method').value = pre.source.method === 'post' ? 'post' : 'get';
+      $('p-body').value = pre.source.body || '';
+      if (pre.source.headers) $('p-headers').value = pre.source.headers;
+      if (pre.source.map) $('p-map').value = JSON.stringify(pre.source.map, null, 2);
+      planSyncKind();
+    }
+    $('p-preset').value = '';
+  });
+  $('pm-tab-basic').addEventListener('click', () => setPlanModalTab('basic'));
+  $('pm-tab-sync').addEventListener('click', () => setPlanModalTab('sync'));
+  $('pm-save').addEventListener('click', () => savePlan(false));
+  $('pm-fetch').addEventListener('click', () => savePlan(true));
+  $('pm-cancel').addEventListener('click', closePlanModal);
+  $('pmodal').addEventListener('click', (e) => { if (e.target.id === 'pmodal') closePlanModal(); });
+  $('p-product').addEventListener('keydown', (e) => { if (e.key === 'Enter') savePlan(false); });
   $('btn-checkin-refresh').addEventListener('click', () => loadCheckin(true));
   $('c-checkin').addEventListener('click', () => { S.view = 'checkin'; render(); });
   $('c-run').addEventListener('click', runChipGo);
@@ -10984,23 +11672,25 @@ function bind() {
   $('km-next').addEventListener('click', () => saveKeyModal(true));
   $('kmodal').addEventListener('click', (e) => { if (e.target.id === 'kmodal') closeKeyModal(); });
   $('km-test').addEventListener('click', async () => {
+    if (!keyEditing) return;
+    const editing = keyEditing;
     const item = collectKeyItem();
-    if (!item.key && !keyEditing.key.id) { toast('先填密钥原文', false); return; }
-    if (keyTestBusy(keyEditing.site.id, item.id)) { toast('这条正在测，等它回来', false); return; }
-    // 测试前先落盘（新建时用刚填的 key；编辑时后端会保留原 key）
-    const s = await invoke('action', { payload: { action: 'key_upsert_key', site: keyEditing.site.id, item } });
-    if (!s.ok) { toast(s.msg, false); return; }
-    keyEditing.key.id = item.id;
-    const btnTest = $('km-test');
-    btnTest.disabled = true;
-    btnTest.textContent = '测试中…';
+    if (!item.key && !editing.key.id) { toast('先填密钥原文', false); return; }
+    const save = $('km-test');
+    if (save.disabled) return;
+    save.disabled = true;
     try {
-      await keyTest(keyEditing.site.id, item.id);
-    } finally {
-      btnTest.disabled = false;
-      btnTest.textContent = '测试';
-    }
-    load();
+      const response = await invoke('action', { payload: { action: 'key_upsert_key', site: editing.site.id, item } });
+      if (!response.ok) { toast(response.msg, false); return; }
+      await load();
+      if (keyEditing !== editing) return;
+      const site = (S.data.keys || []).find((entry) => entry.id === editing.site.id);
+      const key = site?.keys?.find((entry) => entry.id === item.id);
+      closeKeyModal();
+      if (site && key) keyTools.openProbe(site, { key });
+      else toast('已保存，请从密钥行打开连通检测', true);
+    } catch (error) { toast(`未能保存：${error.message || error}`, false); }
+    finally { save.disabled = false; }
   });
   $('k-intake-go').addEventListener('click', () => intakeRegister());
   $('k-intake-img').addEventListener('click', () => $('k-intake-file').click());
@@ -11055,12 +11745,26 @@ function bind() {
       else if (!$('amodal').hidden) $('amodal').hidden = true;
       else if (!$('gdmodal').hidden) closeDistModal();
       else if (!$('kmodal').hidden) closeKeyModal();
+      else if (!$('pmodal').hidden) closePlanModal();
       else if (!$('injmodal').hidden) $('injmodal').hidden = true;
       else if (S.view !== 'agents') { S.view = 'agents'; render(); }
+      else escapeToTray();   // 浮层都关完了：再按一次就和右上角 × 一样收起窗口
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') { e.preventDefault(); load(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') { e.preventDefault(); $('btn-nav-toggle').click(); }
   });
+}
+
+/* Esc 兜底：弹窗、引导、侧栏菜单都关完了，再按一次就走和右上角 × 完全相同的路径
+   （hideToTray，所以「关闭时：直接退出」的用户按 Esc 也是退出，不会偷偷改成收托盘）。
+   正在输入框里按 Esc 只退出输入、不带走窗口，避免打字时手滑把驾驶舱收掉。 */
+function escapeToTray() {
+  const a = document.activeElement;
+  if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)) {
+    a.blur();
+    return;
+  }
+  hideToTray();
 }
 
 function hideToTray() {
@@ -11075,20 +11779,38 @@ let pollTimer = null;
 function schedulePoll() {
   if (pollTimer) clearInterval(pollTimer);
   const sec = Math.max(2, Math.min(60, Number(S.data?.settings?.general?.refresh_sec) || 4));
-  pollTimer = setInterval(() => { if (!document.hidden) load(); }, sec * 1000);
+  pollTimer = setInterval(() => { if (!document.hidden) load(false); }, sec * 1000);
+}
+
+async function startHome() {
+  invoke('get_startup_catalog').then(rows => {
+    catalog = rows;
+    renderStartupCatalog();
+  }).catch(() => {});
+  schedulePoll();
+  return load(false);
 }
 
 async function init() {
   if (!window.__TAURI__) await import('./mock.js');
   invoke = window.__TAURI__.core.invoke;
+  const { createKeyTools } = await import('./key-tools.js');
+  keyTools = createKeyTools({ el, btn, getSite: (id) => (S.data?.keys || []).find((site) => site.id === id),
+    invoke: (...args) => invoke(...args), toast, reload: () => load(),
+    // 分组改动后立刻重画密钥表：整页刷新要读全部账号状态，慢的时候会把新组拖到半分钟才出现。
+    onKeysChanged: () => { if (S.data) renderKeys(S.data); } });
+  const { createDiscoveryReview } = await import('./discovery-review.js');
+  discoveryReview = createDiscoveryReview({ el, btn, invoke: (...args) => invoke(...args), toast, reload: () => load() });
   win = window.__TAURI__.window.getCurrentWindow();
+  expiryAlerts = globalThis.ExpiryAlerts.create({ el, storage: localStorage, notify: toast,
+    onChange: () => render() });
   // 版本号钉在标题右下（她 10-25 点名要的）；拿不到就空着，不留半个 "v"
   try {
     const v = await window.__TAURI__.app.getVersion();
     $('brand-ver').textContent = v ? `v${v}` : '';
   } catch { /* 旧桥没有 app 模块：留着空 */ }
   bind();
-  await load();
+  await startHome();
   if (window.__TAURI__.event?.listen) {
     await window.__TAURI__.event.listen('companion-navigate', event => {
       const target = event.payload || {};
@@ -11109,14 +11831,14 @@ async function init() {
     await window.__TAURI__.event.listen('companion-pin-changed', event => {
       setDesktopSetting('pin', !!event.payload?.pin).catch(e => toast(String(e), false));
     });
-    const desktop = S.data.settings.desktop_companion || {};
+    const desktop = S.data?.settings?.desktop_companion || {};
     for (const kind of ['orb', 'pet', 'panel']) {
       if (desktop[kind]) invoke('desktop_companion', {op:'show', p:{kind}}).catch(e => toast(String(e), false));
     }
   }
   // 主题搬进设置后，把旧版存在 localStorage 里的偏好迁移过来，别让默认值盖掉用户的选择
   const legacy = localStorage.getItem('cockpit-theme');
-  if (legacy) {
+  if (legacy && S.data) {
     localStorage.removeItem('cockpit-theme');
     await setSetting('appearance', 'theme', legacy);
     toast(`已沿用你之前的主题：${{ light: '浅色', dark: '深色', system: '跟随系统' }[legacy] || legacy}`);

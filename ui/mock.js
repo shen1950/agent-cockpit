@@ -615,6 +615,46 @@ DATA.instances.forEach((i) => {
 });
 DATA.app_version = '2.0.0';
 
+if (new URLSearchParams(location.search).has('expiry-preview')) {
+  const date = (offset, clock) => {
+    const d = new Date();
+    d.setDate(d.getDate() + offset);
+    const pad = value => String(value).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clock}`;
+  };
+  const rows = [
+    ['past-a', 'workbuddy', '演示账号 A', '签到积分', -1, '09:58', 0, { used: 59, total: 100, voided: 41 }],
+    ['past-b', 'qoder', '演示账号 B', '平台奖励积分', -1, '14:57', 0, { used: 0, total: 100, voided: 100 }],
+    ['today-a', 'workbuddy', '常用账号', '平台奖励积分', 0, '00:00', 0, { used: 31.41, total: 100, voided: 68.59 }],
+    ['today-b', 'qoder', '仅有历史记录', '签到积分', 0, '00:00', 45, { used: 55, total: 100, from_ledger: true }],
+    ['soon-a', 'workbuddy', '长账号名称测试 abcdefghijklmnopqrstuv', '平台奖励积分', 0, '23:59:59', 41, { used: 59, total: 100 }],
+    ['soon-b', 'qoder', '演示账号 B', '签到积分', 1, '00:00', 616.29, { used: 383.71, total: 1000 }],
+    ['soon-c', 'zcode', '演示 token 账号', '平台奖励积分', 1, '09:00', 414062629, { used: 85937371, total: 500000000, unit: 'token' }],
+    ['soon-d', 'workbuddy', '演示国际版账号', '平台奖励积分', 1, '09:58', 30, { used: 0, total: 30 }],
+    ['soon-e', 'qoder', '演示账号 C', '平台奖励积分', 1, '14:57', 100, { used: 0, total: 100 }],
+    ['later-a', 'qoder', '演示账号 D', '通用积分', 2, '15:06', 29, { used: 1, total: 30 }],
+    ['later-b', 'qoder-cn', '演示账号 E', '平台奖励积分', 3, '13:20', 2, { used: 98, total: 100 }],
+  ];
+  DATA.instances = rows.map(([id, app, name, type, offset, clock, left, extra = {}]) => ({
+    app, name, quota: { user_id: id, stale: false, detail_stale: false,
+      groups: [{ name: type, gid: type, unit: 'credits', items: [{
+        resource_id: id, label: type, expires_on: date(offset, clock), left,
+        total: Math.max(left, 1000), unit: 'credits', ...extra,
+      }] }],
+    },
+  }));
+  DATA.settings.general.notify_alerts = false;
+  DATA.settings.appearance.theme = new URLSearchParams(location.search).get('theme') === 'dark' ? 'dark' : 'light';
+  DATA.settings.appearance.font_scale = 100;
+  const timer = setInterval(() => {
+    if (!document.getElementById('expiry-modal')) return;
+    clearInterval(timer);
+    if (!document.getElementById('tour').hidden) document.getElementById('tour-skip').click();
+    document.getElementById('c-alerts').click();
+  }, 100);
+  setTimeout(() => clearInterval(timer), 10000);
+}
+
 DATA.backups = [
   { file: 'workbuddy__demo_account_c__20261002-160701.zip', app: 'workbuddy', account: 'demo_account_c', bytes: 184549376, mb: 176.0, at: '2026-10-02 16:07' },
   { file: 'traework-cn__账号1__20261002-155822.zip', app: 'traework-cn', account: '账号1', bytes: 21495808, mb: 20.5, at: '2026-10-02 15:58' },
@@ -654,7 +694,21 @@ function mockProviderPool(row) {
 window.__TAURI__ = {
   core: {
     invoke(cmd, args = {}) {
-      if (cmd === 'get_state') { DATA.proxy.providers = mockProviderRows(); return Promise.resolve(JSON.parse(JSON.stringify(DATA))); }
+      if (cmd === 'get_proxy_details') {
+        const { running, port, base_url, ...details } = DATA.proxy;
+        return Promise.resolve(structuredClone({ ...details, providers: mockProviderRows() }));
+      }
+      if (cmd === 'startup_painted') return Promise.resolve();
+      if (cmd === 'get_startup_catalog') return Promise.resolve(DATA.apps.map(app => ({
+        ...app, accounts:DATA.instances.filter(row => row.app === app.id).map(row => row.name)
+      })));
+      if (cmd === 'get_state') {
+        DATA.proxy.providers = mockProviderRows();
+        const state = structuredClone(DATA);
+        const { running, port, base_url } = state.proxy;
+        if (args.homeOnly) state.proxy = { running, port, base_url };
+        return Promise.resolve(state);
+      }
       if (cmd === 'get_settings') return Promise.resolve(JSON.parse(JSON.stringify(DATA.settings)));
       if (cmd === 'set_settings') {
         const p = args.patch || {};

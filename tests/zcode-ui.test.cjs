@@ -43,7 +43,7 @@ function setup(options = {}) {
 }
 test('ZCode card opens its selected login instead of rebinding the active account', async () => {
   const s = setup(); const b=s.context.zcodeOpenButton(s.instance);
-  assert.equal(text(b),'切换并打开'); await b.action();
+  assert.equal(text(b),'切换账号'); await b.action();
   assert.deepEqual(JSON.parse(JSON.stringify(s.requests[0])),{action:'zcode_switch',app:'zcode',name:'demo_account_intl'});
   const current=s.context.zcodeOpenButton({...s.instance,zcode_auth:{...s.instance.zcode_auth,current:true}});
   assert.equal(text(current),'打开窗口'); await current.action(); assert.equal(s.requests.at(-1).action,'launch_app');
@@ -74,7 +74,7 @@ test('login view distinguishes platforms and does not offer logout for another a
 });
 test('missing login has capture actions rather than an unusable switch button', () => {
   const s=setup(); const panel=s.context.zcodeDetailPanel({...s.instance,zcode_auth:{has_auth:false,needs_login:true}},'auth');
-  assert.equal(button(panel,'切换并打开'),undefined); assert.ok(button(panel,'保存当前登录')); assert.ok(button(panel,'打开客户端登录'));
+  assert.equal(button(panel,'切换账号'),undefined); assert.ok(button(panel,'保存当前登录')); assert.ok(button(panel,'打开客户端登录'));
 });
 test('removal is a registration operation with a visible data-preservation statement', async () => {
   const s=setup(); let removed;

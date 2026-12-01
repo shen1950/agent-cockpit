@@ -50,6 +50,34 @@ class UsageAccounting(unittest.TestCase):
                                      "cached_input_tokens": 80, "reasoning_output_tokens": 20})
         self.assertEqual(values, (100, 25, 80, 125))
 
+    def test_cache_parts_split_input_and_mark_samples(self):
+        event = usage.event("a", "s", "2026-11-24T12:00:00+08:00", usage={
+            "input_tokens": 100, "output_tokens": 20,
+            "cached_input_tokens": 80, "cache_creation_input_tokens": 5})
+        self.assertEqual(event["cached_tokens"], 85)
+        self.assertEqual(event["cache_read_tokens"], 80)
+        self.assertEqual(event["cache_write_tokens"], 5)
+        self.assertEqual(event["uncached_input_tokens"], 20)
+        self.assertEqual(event["cache_samples"], 1)
+        plain = usage.event("b", "s", "2026-11-24T12:00:00+08:00", usage={"input_tokens": 10, "output_tokens": 2})
+        self.assertIsNone(plain["uncached_input_tokens"])
+        self.assertEqual(plain["cache_samples"], 0)
+
+    def test_only_paired_cache_samples_are_aggregated_and_detail_keeps_zero(self):
+        def event(key, fields, style="standard"):
+            return usage.event(key, "session", "2026-11-24", model="m", usage=fields, style=style)
+        for details in ("prompt_tokens_details", "input_tokens_details", "inputTokensDetails"):
+            hit = event("a", {"input_tokens": 100, details: {"cached_tokens": 80}})
+            missing = event("b", {"input_tokens": 900}, "claude")
+            result = usage.aggregate([hit, missing], "fixture", "s", 1)
+            for bucket in [result, result["days"][0], result["days"][0]["models"][0]]:
+                self.assertEqual((bucket["cache_read_tokens"], bucket["uncached_input_tokens"], bucket["cache_samples"]), (80, 20, 1))
+        write = event("write", {"input_tokens": 20, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 80}, "claude")
+        full = event("full", {"input_tokens": 100, "cached_input_tokens": 100})
+        rows = usage.aggregate([write, full], "fixture", "s", 1)["_records"]
+        self.assertEqual(rows[0]["cache_read_tokens"], 0)
+        self.assertEqual(rows[1]["uncached_input_tokens"], 0)
+
     def test_unchanged_log_does_not_rewrite_cache(self):
         log = self.jsonl("sessions/a.jsonl", [self.codex("2026-10-01T12:00:00+08:00", 100, 100)])
         cache_dir = self.root / "cache"

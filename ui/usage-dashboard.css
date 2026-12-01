@@ -13,7 +13,7 @@
 .ud-status { font-size: 12px; color: var(--text-muted); margin-bottom: 18px; line-height: 1.7; }
 .ud-error { border: 1px solid var(--danger-line); background: var(--danger-soft); color: var(--danger); padding: 12px 15px; margin-bottom: 16px; border-radius: 9px; line-height: 1.6; }
 .ud-body { display: flex; flex-direction: column; gap: 20px; }
-.ud-metrics { display: grid; grid-template-columns: 1.45fr 1fr 1fr 1fr; gap: 14px; }
+.ud-metrics { display: grid; grid-template-columns: 1.35fr repeat(4, minmax(0, 1fr)); gap: 14px; }
 .ud-metric { display: flex; flex-direction: column; gap: 10px; min-width: 0; border-radius: 12px; padding: 20px; border: 1px solid var(--line); background: var(--bg-raised); }
 .ud-metric-label { color: var(--text-muted); font-size: 13px; }
 .ud-metric strong { font-size: clamp(20px, 2.4vw, 32px); line-height: 1.2; font-weight: 650; letter-spacing: -.8px; font-variant-numeric: tabular-nums; }

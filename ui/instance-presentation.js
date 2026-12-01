@@ -23,14 +23,29 @@ function productEntries(apps) {
     ? [{ ...primary, name: 'Claude', runtimeIds: variants.map(item => item.id) }] : []);
 }
 
+function capabilityLabels(app) {
+  if (app.runtimeIds) return ['命令行与桌面端'];
+  if (isLaunchTool(app)) return ['启动工具'];
+  if (app.id === 'claude-desktop') return ['桌面客户端'];
+  const dedicatedSwitch = ['zcode', 'antigravity'].includes(app.id);
+  const multi = Array.isArray(app.independent_windows) || (!dedicatedSwitch && app.isolatable);
+  const labels = [];
+  if (dedicatedSwitch || app.auth_switch) labels.push('账号切换');
+  else if (multi && (app.shared_profile || ['raccoon', 'minimax', 'opencode'].includes(app.id))) labels.push('客户端内换号');
+  else if (multi && app.swap_ok && !app.identity_only) labels.push('账号切换');
+  else if (!multi && (app.shared_profile || app.swap_ok)) labels.push('账号切换');
+  if (multi) labels.push('支持多开');
+  return labels.length ? labels : [app.kind === 'cli' ? '命令行' : '桌面客户端'];
+}
+
 function capabilityLabel(app) {
-  if (app.runtimeIds) return '命令行与桌面端';
-  if (isLaunchTool(app)) return '启动工具';
-  if (app.id === 'claude-desktop') return '桌面客户端';
-  if (['zcode', 'antigravity'].includes(app.id)) return '账号切换';
-  if (app.isolatable) return '支持多开';
-  if (app.shared_profile || app.swap_ok) return '账号切换';
-  return app.kind === 'cli' ? '命令行' : '桌面客户端';
+  return capabilityLabels(app).join(' · ');
+}
+
+function capabilityBadges(app, style) {
+  return capabilityLabels(app).map(label => el('span', { class: style + ' ' + capabilityTone(label),
+    title: label === '账号切换' && app.swap_ok && !app.auth_switch && !['zcode', 'antigravity'].includes(app.id) ? '切换整个账号档案，各档案分别占用磁盘空间。'
+      : label === '客户端内换号' ? '打开原客户端，在同一份档案里退出并重新登录。' : label }, label));
 }
 
 /* 启动工具（Agent 驾驶舱、Magpie、Cockpit Tools 这类）：没有账号、没有额度，
@@ -105,6 +120,62 @@ function launchToolPanel(app, d) {
     el('div', { class: 'launch-tool-grid' }, info, status));
 }
 
+function capabilityTone(label) {
+  return label === '支持多开' ? 'yes' : label === '账号切换' ? 'no' : 'cli';
+}
+
+// Older named windows remain reachable until their owner retires them.
+function legacyWindows(app) {
+  const windows = app.independent_windows?.filter(w => w.legacy || w.orphan_dir);
+  if (!windows?.length) return null;
+  return el('div', { class: 'cpt-actions' }, windows.map(w => {
+    if (w.orphan_dir) return btn('已移除账号的档案 · ' + w.name.slice(0, 8), 'sm',
+      () => run('reveal_dir', { dir: w.orphan_dir }), '在文件管理器中查看保留的独立档案：' + w.orphan_dir);
+    const button = btn(w.name + (w.running ? ' · 运行中' : ''), 'sm',
+      () => run('profile_open', { app: app.id, name: w.name }));
+    button.disabled = w.running;
+    return button;
+  }));
+}
+
+function accountWindowActions(i, app) {
+  if (!Array.isArray(app?.independent_windows)) return null;
+  const bound = app.independent_windows.find(w => w.account === i.name);
+  const current = !!(i.logged_in || i.zcode_auth?.current || i.antigravity_auth?.current || (i.swapped && !app.shared_profile && !app.auth_switch));
+  const existingInstance = app.isolatable && !app.shared_profile && !i.in_place;
+  const native = !bound && current && !existingInstance;
+  const payload = { app: i.app, name: i.name };
+  const start = btn('启动', 'primary sm', () => {
+    if (native) return openClient(i.app, i.name);
+    return run(!bound && existingInstance ? 'launch' : 'profile_start_account', payload);
+  }, native ? '打开本机当前账号，复用现有档案。' : '打开这个账号的实例。首次使用独立档案时，在客户端登录一次。');
+  if (bound?.running || (!bound && existingInstance && i.running)) {
+    start.disabled = true;
+    start.textContent = '已启动';
+  }
+  const switchOpen = (fn, tip) => btn('切换账号并打开', 'sm', fn, tip);
+  const open = () => openClient(i.app, i.name);
+  let change;
+  if (current) {
+    change = switchOpen(open, '本机已经是这个账号，直接打开原客户端。');
+  } else if (i.app === 'zcode' || i.app === 'antigravity') {
+    const saved = i.app === 'zcode' ? i.zcode_auth?.has_auth : i.antigravity_auth?.ready;
+    change = saved ? switchOpen(() => i.app === 'zcode'
+      ? zcodeAction('zcode_switch', i.name) : antigravityAction('antigravity_switch', i.name), '使用已保存的登录重开原客户端。')
+      : btn('添加登录凭据', 'sm', () => openDetail(i.app, i.name, 'auth'));
+  } else if (i.pack_foreign && app.auth_switch) {
+    change = btn('恢复登录凭据', 'sm', () => recoverAuthPack(i.app, i.name));
+  } else if (app.auth_switch && i.auth_pack) {
+    change = switchOpen(() => authSwitch(i.app, i.name), '使用已保存的登录重开原客户端。');
+  } else if (app.swap_ok && !app.auth_switch && !app.shared_profile && !i.in_place &&
+      !capabilityLabels(app).includes('客户端内换号')) {
+    change = switchOpen(() => swapSetAndLaunch(i.app, i.name), '将默认入口切到这个账号的档案，再打开程序。');
+  } else {
+    change = btn('打开并手动换号', 'sm', open, '打开原客户端，在同一份档案里登录这个账号。');
+  }
+  return { start, change, running: !!bound?.running };
+}
+
 function renderClaudeRuntime(app, apps) {
   const host = $('claude-runtime');
   host.hidden = !isClaudeRuntime(app);
@@ -112,8 +183,9 @@ function renderClaudeRuntime(app, apps) {
   clear(host);
   const choices = el('div', { class: 'runtime-choices', role: 'group', aria: { label: 'Claude 运行环境' } });
   for (const [id, label] of [['claude', 'Claude Code 命令行'], ['claude-desktop', 'Claude 桌面客户端']]) {
-    if (!apps.some(a => a.id === id && !a.hidden)) continue;
-    const button = btn(label, 'sm', () => { S.cur = id; render(); });
+    const runtime = apps.find(a => a.id === id && !a.hidden);
+    if (!runtime) continue;
+    const button = btn(id === 'claude' && runtime.installed && runtime.isolatable ? label + ' · 支持多开' : label, 'sm', () => { S.cur = id; render(); });
     button.setAttribute('aria-pressed', String(id === app.id));
     choices.append(button);
   }

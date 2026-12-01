@@ -35,7 +35,7 @@ function zcodeOpenButton(instance) {
   const auth = instance.zcode_auth || {};
   const current = auth.current || instance.logged_in;
   if (current) return btn('打开窗口', 'primary sm', () => zcodeAction('launch_app', instance.name));
-  if (auth.has_auth) return btn('切换并打开', 'primary sm', () => zcodeAction('zcode_switch', instance.name));
+  if (auth.has_auth) return btn('切换账号', 'primary sm', () => zcodeAction('zcode_switch', instance.name), '切换保存的登录并打开原客户端。');
   return btn('添加登录凭据', 'primary sm', () => openDetail('zcode', instance.name, 'auth'));
 }
 

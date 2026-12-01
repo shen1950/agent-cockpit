@@ -77,7 +77,7 @@
         : !sourceId && apps.includes(s.app_id) ? s.app_days : null;
       if (!Array.isArray(rows)) return s;
       const status = sourceId ? (s.source_status || (rows.length ? 'ready' : 'duplicate')) : (s.app_status || (rows.length ? 'ready' : 'duplicate'));
-      return { ...s, days: rows, status, count_in_total: status === 'ready',
+      return { ...s, days: rows, status, count_in_total: status === 'ready' && (!!sourceId || !String(s.id).endsWith('|proxy-ledger') || s.count_in_total !== false),
         reason: status === 'duplicate' ? '这份记录已由同一 Agent 的其他来源计入。' :
           (s.status === 'duplicate' ? '这份历史在总览中已去重，当前筛选单独展示；共享历史不代表账号独立账单。' : s.reason),
         coverage: `${s.coverage || ''} 当前筛选展示${sourceId ? '此来源自己的历史' : '此 Agent 内去重后的历史'}；共享历史不代表账号独立账单。` };
@@ -112,9 +112,28 @@
       for (const item of source.days) {
         if ((from && item.date < from) || (to && item.date > to)) continue;
         sums.native += item.native;
-        // A vendor bill may cover calls already counted by a local token log.
-        // Keep the bill visible while excluding every metric from combined totals.
-        if (source.count_in_total === false || source.status === 'duplicate') continue;
+        const excluded = source.count_in_total === false || source.status === 'duplicate';
+        const day = days.get(item.date) || { date: item.date, exact: 0, estimated: 0, tokens: 0, requests: null,
+          costUsd: null, pricedRequests: 0, unpricedRequests: 0, cacheRead: 0, uncachedInput: 0, cacheSamples: 0, groups: new Map() };
+        const buckets = model ? item.models.filter(bucket => bucket && modelKey(bucket) === model) : [item];
+        for (const bucket of buckets) {
+          // Overlapping gateway history still owns its prices. Its tokens belong to the local source.
+          if (source.status !== 'duplicate') {
+            const priced = number(bucket.cost_priced_requests);
+            if (priced > 0 && known(bucket.cost_usd)) {
+              day.costUsd = number(day.costUsd) + bucket.cost_usd;
+              day.pricedRequests += priced;
+            }
+            day.unpricedRequests += number(bucket.cost_unpriced_requests);
+          }
+          if (!excluded && bucket.cache_samples > 0) {
+            day.cacheRead += number(bucket.cache_read_tokens);
+            day.uncachedInput += number(bucket.uncached_input_tokens);
+            day.cacheSamples += bucket.cache_samples;
+          }
+        }
+        if (day.pricedRequests || day.unpricedRequests || day.cacheSamples) days.set(item.date, day);
+        if (excluded) continue;
         const converted = !model && source.unit !== 'tokens' && source.unit !== 'token' && !item.exact_tokens && !item.estimated_tokens ? number(item.native * ratio) : 0;
         let e = item.exact_tokens, est = item.estimated_tokens + converted, recordCount = item.requests, sessionCount = item.sessions;
         if (model) {
@@ -131,11 +150,11 @@
             if (modelKey(bucket) !== model) continue;
             e += be; est += bs;
             if (known(bucket.requests)) recordCount = number(recordCount) + bucket.requests;
+
           }
           if (!e && !est && recordCount === null) continue;
         }
         const visible = e + (includeEstimated ? est : 0);
-        const day = days.get(item.date) || { date: item.date, exact: 0, estimated: 0, tokens: 0, requests: null, groups: new Map() };
         day.exact += e; day.estimated += est; day.tokens += visible;
         if (known(recordCount)) day.requests = number(day.requests) + recordCount;
         sums.exact += e; sums.estimated += est;
@@ -166,10 +185,25 @@
       sourceTotals.push(sums);
     }
     const sortedDays = [...days.values()].sort((a, b) => a.date.localeCompare(b.date));
+    let costUsd = 0, pricedRequests = 0, unpricedRequests = 0, cacheRead = 0, uncachedInput = 0, cacheSamples = 0;
+    for (const day of sortedDays) {
+      costUsd += number(day.costUsd);
+      pricedRequests += day.pricedRequests;
+      unpricedRequests += day.unpricedRequests;
+      cacheRead += day.cacheRead;
+      uncachedInput += day.uncachedInput;
+      cacheSamples += day.cacheSamples;
+      const input = day.cacheRead + day.uncachedInput;
+      day.cacheHitRate = day.cacheSamples && input > 0 ? day.cacheRead / input : null;
+    }
     return { sources: selected, sourceTotals, days: sortedDays, groups: [...groups.values()].sort((a, b) => b.tokens - a.tokens),
       exact, estimated, total: exact + (includeEstimated ? estimated : 0), requests: hasRequests ? requests : null,
       sessions: hasSessions ? sessions : null, activeDays: sortedDays.filter(d => d.tokens > 0).length,
-      peak: Math.max(0, ...sortedDays.map(d => d.tokens)) };
+      peak: Math.max(0, ...sortedDays.map(d => d.tokens)),
+      costUsd: pricedRequests ? costUsd : null, pricedRequests, unpricedRequests,
+      costCoverage: pricedRequests + unpricedRequests || null,
+      cacheHitRate: cacheSamples > 0 && cacheRead + uncachedInput > 0 ? cacheRead / (cacheRead + uncachedInput) : null,
+      cacheRead, uncachedInput, cacheSamples };
   }
   function fillDays(days, from, to) {
     if (!validDate(from) || !validDate(to) || from > to) return [];
@@ -183,10 +217,15 @@
     return out;
   }
   const format = value => !known(value) ? '未记录' : value >= 1e9 ? `${(value / 1e9).toFixed(2)}B` : value >= 1e6 ? `${(value / 1e6).toFixed(2)}M` : value >= 1e3 ? `${(value / 1e3).toFixed(1)}K` : value.toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+  const usd = value => !known(value) ? '未记录' : `$${value.toFixed(value < .01 ? 6 : value < 1 ? 4 : 2)}`;
   const full = value => number(value).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
   const csvCell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
   function csvRows(data) {
-    return [['日期', '实测 Token', '估算 Token', '图表 Token', '模型用量记录数'], ...data.days.map(d => [d.date, d.exact, d.estimated, d.tokens, d.requests])]
+    return [['日期', '实测 Token', '估算 Token', '图表 Token', '缓存命中率', '已计价成本 USD', '模型用量记录数'], ...data.days.map(d => [
+      d.date, d.exact, d.estimated, d.tokens,
+      known(d.cacheHitRate) ? `${(d.cacheHitRate * 100).toFixed(1)}%` : '',
+      known(d.costUsd) ? d.costUsd.toFixed(6) : '', d.requests,
+    ])]
       .map(row => row.map(csvCell).join(',')).join('\r\n');
   }
   function monitorValues(monitor = {}, includeEstimated = true) {
@@ -650,8 +689,14 @@
   function dailyTable(data) {
     const details = dom('details', 'ud-card ud-daily'); details.id = 'ud-daily'; details.append(dom('summary', '', `每日明细 · ${data.days.length} 天`));
     const wrap = dom('div', 'ud-table-scroll'), table = dom('table', 'ud-table'), head = dom('tr');
-    for (const label of ['日期', '实测 Token', '估算 Token', '图表 Token']) head.append(dom('th', '', label)); table.append(head);
-    for (const day of [...data.days].reverse()) { const row = dom('tr'); for (const text of [day.date, full(day.exact), full(day.estimated), full(day.tokens)]) row.append(dom('td', '', text)); table.append(row); }
+    for (const label of ['日期', '实测 Token', '估算 Token', '图表 Token', '缓存命中率', '已计价成本']) head.append(dom('th', '', label)); table.append(head);
+    for (const day of [...data.days].reverse()) {
+      const row = dom('tr');
+      for (const text of [day.date, full(day.exact), full(day.estimated), full(day.tokens),
+        known(day.cacheHitRate) ? `${(day.cacheHitRate * 100).toFixed(1)}%` : '未记录',
+        known(day.costUsd) ? usd(day.costUsd) : '未记录']) row.append(dom('td', '', text));
+      table.append(row);
+    }
     wrap.append(table); details.append(wrap); return details;
   }
   function paint(force = false) {
@@ -669,8 +714,12 @@
     const detail = state.includeEstimated ? `实测 ${format(data.exact)} · 估算 ${format(data.estimated)}` : `仅实测 · ${format(data.estimated)} 估算未计入`;
     metrics.append(metric(rangeLabel(state.range), format(data.total), window ? `${window} · ${detail}` : detail, 'ud-metric-primary'),
       metric('模型用量记录', format(data.requests), '按模型调用或用量事件计数，口径随来源变化'),
-      metric('单日峰值', format(data.peak), `${data.activeDays} 个活跃日`),
-      metric('数据覆盖', `${data.sources.filter(s => s.days.length).length} / ${data.sources.length}`, '有历史记录的来源 / 已检查来源'));
+      metric('缓存命中率', known(data.cacheHitRate) ? `${(data.cacheHitRate * 100).toFixed(1)}%` : '未记录',
+        `${format(data.cacheRead)} 缓存输入 · ${format(data.uncachedInput)} 新增输入`),
+      metric('已计价成本', usd(data.costUsd), known(data.costCoverage) && data.costCoverage > 0
+        ? `${full(data.pricedRequests)} / ${full(data.costCoverage)} 次已计价 · 未计价 ${full(data.unpricedRequests)}`
+        : '仅统计驾驶舱反代并已匹配价格的请求'),
+      metric('单日峰值', format(data.peak), `${data.activeDays} 个活跃日`));
     const chartGrid = dom('div', 'ud-chart-grid'); chartGrid.append(barChart(data), donut(data));
     const requestMonitor = root.UsageRequestMonitor?.render({ app: activeApps(), sourceId: state.sourceId, model: state.model, paused: !state.interval });
     rootNode.replaceChildren(metrics, ...(requestMonitor ? [requestMonitor] : []), chartGrid, lineChart(data), heatmap(), monitoring(), coverage(data), dailyTable(data));

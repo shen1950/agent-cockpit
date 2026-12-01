@@ -36,6 +36,51 @@ test('overlapping vendor bills remain visible without double counting converted 
   assert.deepEqual(result.groups.map(g => g.key), ['native']);
 });
 
+test('cost and cache coverage expose priced requests without counting vendor bills twice', () => {
+  const sources = normalized([
+    source('gateway', 'tokens', [{ date: '2026-10-29', exact_tokens: 300, requests: 3,
+      cost_usd: .005, cost_priced_requests: 2, cost_unpriced_requests: 1,
+      cache_read_tokens: 150, uncached_input_tokens: 50, cache_samples: 2 }], { app_id: 'traework-cn', status: 'ready' }),
+    source('direct', 'tokens', [{ date: '2026-10-29', exact_tokens: 40, requests: 1, cache_read_tokens: 10, uncached_input_tokens: 10, cache_samples: 1 }]),
+    source('bill', 'tokens', [{ date: '2026-10-29', exact_tokens: 999, requests: 9,
+      cost_usd: .02, cost_priced_requests: 9, cost_unpriced_requests: 0,
+      cache_read_tokens: 900, uncached_input_tokens: 99, cache_samples: 9 }], { count_in_total: false }),
+  ]);
+  const all = usage.aggregate(sources, { ratios: {} });
+  assert.equal(all.total, 340);
+  assert.equal(all.costUsd, .025);
+  assert.equal(all.pricedRequests, 11);
+  assert.equal(all.unpricedRequests, 1);
+  assert.equal(all.cacheHitRate.toFixed(4), '0.7273');
+  const billOnly = usage.aggregate(sources.filter(s => s.id === 'bill'));
+  assert.equal(billOnly.total, 0);
+  assert.equal(billOnly.costUsd, .02);
+  assert.equal(billOnly.pricedRequests, 9);
+  assert.equal(usage.aggregate(sources, { model: 'none' }).cacheHitRate, null);
+  assert.match(usage.csvRows(all), /"72\.7%","0\.025000"/);
+});
+
+test('daily cost preserves unknown and priced zero, including cost-only dates and model filters', () => {
+  const date = '2026-11-24';
+  const model = { model: 'm', requests: 1, exact_tokens: 100, cache_samples: 1, cache_read_tokens: 80, uncached_input_tokens: 20 };
+  const direct = source('direct', 'tokens', [{ date, ...model, models: [model], cost_usd: 0 }]);
+  const ledger = source('direct|proxy-ledger', 'tokens', [{ date: '2026-11-23', cost_usd: .02, cost_priced_requests: 1,
+    models: [{ model: 'm', cost_usd: .02, cost_priced_requests: 1 }] }], { count_in_total: false });
+  const filtered = usage.aggregate(normalized([direct, ledger]), { model: 'm' });
+  assert.equal(filtered.cacheHitRate, .8);
+  assert.deepEqual(filtered.days.map(d => [d.date, d.costUsd, d.cacheHitRate]),
+    [['2026-11-23', .02, null], [date, null, .8]]);
+  assert.equal(filtered.costUsd, .02);
+  assert.equal(usage.aggregate(normalized([direct])).costUsd, null);
+  assert.equal(usage.aggregate(normalized([direct, ledger]), { model: 'unknown' }).costUsd, null);
+  for (const [priced, expected] of [[0, null], [1, 0]]) {
+    const sample = source('gateway', 'tokens', [{ date, cost_usd: 0, cost_priced_requests: priced, cost_unpriced_requests: 1 - priced }]);
+    const result = usage.aggregate(normalized([sample]));
+    assert.equal(result.days[0].costUsd, expected);
+    assert.equal(result.costUsd, expected);
+  }
+});
+
 test('newest source snapshot wins and repeated day snapshots do not add', () => {
   const sources = normalized([
     source('same', 'token', [{ date: '2026-10-28', credits: 200 }], { fetched_at: 10 }),
@@ -56,7 +101,7 @@ test('dates, Agent filters and unknown request counts preserve their meaning', (
   assert.equal(result.requests, null);
   assert.equal(result.days[0].requests, null);
   assert.equal(usage.aggregate(sources, { app: 'b' }).requests, 0);
-  assert.match(usage.csvRows(result), /"20","0","20",""$/);
+  assert.match(usage.csvRows(result), /"20","0","20","","",""$/);
   assert.equal(usage.aggregate(sources, { from: '2026-10-30', to: '2026-10-29' }).total, 0);
 });
 

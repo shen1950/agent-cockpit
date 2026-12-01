@@ -6,6 +6,7 @@
 <title>Agent 驾驶舱</title>
 <link rel="stylesheet" href="styles.css">
 <link rel="stylesheet" href="account-status.css">
+<link rel="stylesheet" href="expiry-alerts.css">
 <link rel="stylesheet" href="home-agent-sort.css">
 <link rel="stylesheet" href="usage-dashboard.css">
 <link rel="stylesheet" href="settings-ui.css">
@@ -34,7 +35,7 @@
     <span class="chip" id="c-inst"><i class="dot"></i><span>—</span></span>
     <span class="chip" id="c-run" role="button" tabindex="0"><i class="dot"></i><span>—</span></span>
     <span class="chip" id="c-proxy" role="button" tabindex="0"><i class="dot"></i><span>—</span></span>
-    <span class="chip expiring" id="c-alerts" hidden title="临期积分明细"><i class="dot"></i><span>—</span></span>
+    <button type="button" class="chip expiring" id="c-alerts" hidden title="到期提醒与近期过期记录"><i class="dot"></i><span>—</span></button>
     <span class="chip" id="c-checkin" hidden title="今天还能领的"><i class="dot"></i><span>—</span></span>
   </div>
 
@@ -351,6 +352,37 @@
       </div>
     </div>
 
+    <!-- ================= 订阅套餐（coding plan） ================= -->
+    <div id="view-plans" class="view" hidden>
+      <div class="toolbar">
+        <button class="btn sm back-agents" title="返回账号列表">← 返回</button>
+        <h1>订阅套餐<span class="ihelp" data-tip="额度跟着账号走、一次买好几笔、各自到期。支持自动定时同步与临期提醒。">?</span></h1>
+        <span class="count" id="plans-count"></span>
+        <span class="plan-sync-pill" id="plans-sync-state" hidden></span>
+        <span class="sp"></span>
+        <button class="btn" id="btn-plans-fetch-all" title="立即刷新所有联网套餐的剩余额度">
+          <svg class="btn-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
+          <span>全部刷新</span>
+        </button>
+        <button class="btn primary" id="btn-plan-new">
+          <svg class="btn-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
+          <span>登记套餐</span>
+        </button>
+      </div>
+      <div class="pagebody">
+        <div class="setlayout">
+          <aside class="plans-sidebar" aria-label="套餐目录">
+            <ul class="setnav plans-nav" id="plans-nav"></ul>
+            <div class="plans-nav-foot" id="plans-nav-foot"></div>
+          </aside>
+          <div class="setbody" id="plans-scroll">
+            <div class="hintline" id="plans-hint" hidden></div>
+            <div id="plans-body" class="plans"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div id="view-settings" class="view" hidden>
       <div class="toolbar"><button class="btn sm back-agents" title="返回账号列表">← 返回</button><h1>设置</h1><span class="sp"></span>
         <span class="count" id="set-hint">改动即时生效并保存在本机</span></div>
@@ -526,8 +558,100 @@
 </div>
 
 
-<!-- ================= 编辑积分包（改名 / 截止日期 / 备注；自定义包再加总额与剩余） ================= -->
-<div class="modal" id="qpmodal" hidden>
+<!-- ================= 登记 / 编辑订阅套餐 ================= -->
+<div class="modal" id="pmodal" hidden>
+  <div class="dialog wide pm-dialog" role="dialog" aria-modal="true" aria-labelledby="pm-title">
+    <div class="pm-head">
+      <h3 id="pm-title">登记套餐</h3>
+      <div class="seg pm-tabs" role="tablist" aria-label="套餐设置分组">
+        <button type="button" class="pm-tab" id="pm-tab-basic" role="tab" aria-selected="true">基本信息与额度</button>
+        <button type="button" class="pm-tab" id="pm-tab-sync" role="tab" aria-selected="false">自动同步设置</button>
+      </div>
+    </div>
+
+    <div id="pm-pane-basic" class="pm-pane">
+      <div class="pm-preset-bar">
+        <span class="kv">快速填充预置模板</span>
+        <select id="p-preset" title="选一个预置模板，自动填好产品名称、单位和同步接口"><option value="">选择常用平台预置…</option></select>
+      </div>
+      <div class="fields">
+        <label for="p-product">产品名称</label>
+        <input id="p-product" placeholder="例：LongCat 龙猫 / 阿里云百炼 / 云知声 U Plan" autocomplete="off">
+        <label for="p-account">关联账号</label>
+        <input id="p-account" placeholder="这份额度归属的账号标识（可留空）" autocomplete="off">
+        <label for="p-name">套餐名称</label>
+        <input id="p-name" placeholder="例：Token 资源包 / 每周积分" autocomplete="off">
+        <label for="p-unit">计量单位</label>
+        <select id="p-unit">
+          <option value="tokens">Token（自动按万换算）</option>
+          <option value="credits">积分</option>
+        </select>
+        <label for="p-note">备注说明</label>
+        <textarea id="p-note" rows="2" placeholder="可选，记录账号用途或核对说明" autocomplete="off"></textarea>
+      </div>
+      <div class="pkhead">
+        <b>逐笔资源包明细</b>
+        <span class="kv">每一笔各自计算到期并参与临期提醒；联网同步的套餐会自动更新</span>
+      </div>
+      <div class="pkcols" aria-hidden="true">
+        <span>资源包名称</span>
+        <span>总额</span>
+        <span>已用</span>
+        <span>剩余（留空自动算）</span>
+        <span>到期时间</span>
+        <span></span>
+      </div>
+      <div id="p-packs" class="packs"></div>
+      <div class="ctlrow" style="margin:8px 0 4px">
+        <button class="btn sm" id="p-pack-add" type="button">＋ 添加一笔</button>
+      </div>
+    </div>
+
+    <div id="pm-pane-sync" class="pm-pane" hidden>
+      <div class="fields">
+        <label for="p-kind">同步方式</label>
+        <select id="p-kind">
+          <option value="manual">手工登记（不联网，随时手动改）</option>
+          <option value="web">联网自动读取（后台定时 + 打开页面自动同步）</option>
+        </select>
+        <label for="p-url">接口地址</label>
+        <input id="p-url" class="mono" spellcheck="false" autocomplete="off"
+          placeholder="用量页 F12 → Network 里返回 JSON 的接口 URL">
+        <label for="p-method">请求方式</label>
+        <div class="fieldexp">
+          <select id="p-method">
+            <option value="get">GET</option>
+            <option value="post">POST</option>
+          </select>
+          <input id="p-body" class="mono grow" placeholder='POST 请求体，如 {}' autocomplete="off" spellcheck="false">
+        </div>
+        <label for="p-cookie">登录 Cookie</label>
+        <input id="p-cookie" type="password" autocomplete="off"
+          placeholder="仅保存在本机加密保管箱；编辑时留空表示不修改">
+        <label for="p-headers">请求头</label>
+        <input id="p-headers" class="mono" spellcheck="false" autocomplete="off"
+          placeholder='{"Referer":"https://..."}'>
+      </div>
+      <label class="flabel" for="p-map">字段映射（JSON）<span class="ihelp" data-tip="从接口返回的 JSON 里按点路径取值：list 是资源包数组路径，其余是每笔里的字段名。到期时间若是时间戳，用 expires_unit 指明 ms 或 s。">?</span></label>
+      <textarea id="p-map" rows="5" class="mono" spellcheck="false"
+        placeholder='{"list":"data.packs","label":"name","total":"total","used":"used","left":"left","expires":"expire_at","expires_unit":"ms"}'></textarea>
+      <div class="ctlrow" style="margin-top:6px">
+        <button class="btn sm" id="p-map-sample" type="button">填入示例映射</button>
+        <span class="kv">scale：接口返回最小单位时用于换算，默认 1</span>
+      </div>
+    </div>
+
+    <footer class="dialogfoot">
+      <button class="btn" id="pm-cancel">取消</button>
+      <span class="sp"></span>
+      <button class="btn" id="pm-save">仅保存</button>
+      <button class="btn primary" id="pm-fetch">保存并立即刷新</button>
+    </footer>
+  </div>
+</div>
+
+
+<!-- ================= 编辑积分包（改名 / 截止日期 / 备注；自定义包再加总额与剩余） ================= --><div class="modal" id="qpmodal" hidden>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="qp-title">
     <h3 id="qp-title">编辑积分包</h3>
     <div class="fields">
@@ -693,6 +817,7 @@
 <script src="gateway-suppliers.js"></script>
 <script src="client-connect.js"></script>
 <script src="gateway-routes.js"></script>
+<script src="expiry-alerts.js"></script>
 <script src="app.js"></script>
 <script src="home-agent-sort.js"></script>
 <script src="remote-online.js"></script>

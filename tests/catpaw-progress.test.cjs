@@ -24,7 +24,7 @@ const ctx = vm.createContext({
 });
 for (const name of ['nfmt', 'utxt', 'numv', 'unitPlan', 'scopeTag', 'quotaHasData', 'quotaRows',
   'quotaGroups', 'quotaPct', 'usedPct', 'pctTxt', 'quotaAgg', 'quotaCaveat', 'expKey',
-  'expCls', 'expText', 'expiryLabel', 'srcTxt', 'detailStamp', 'quotaPanel', 'renderQuotaDetail']) {
+  'expCls', 'expText', 'expiryLabel', 'expiryLine', 'srcTxt', 'detailStamp', 'quotaPanel', 'renderQuotaDetail']) {
   const fn = source.match(new RegExp('^function ' + name + '\\([^]*?^}', 'm'));
   assert.ok(fn, `missing function ${name}`);
   vm.runInContext(fn[0], ctx);
@@ -72,7 +72,11 @@ for (const [group, tab, expected] of [['套餐基础积分', 'live', 1], ['套�
   const list = ids.get('qm-list');
   const bars = findClass(list, 'cbar');
   assert.equal(bars.length, expected, `${group}/${tab} 每笔都有进度槽`);
-  assert.match(list.textContent, /推算/);
+  // 逐笔的「已用」不再挂「（推算）」：这个数是从厂商消耗流水逐笔扣出来的，
+  // 加总与官方余额精确相等（真机 748 + 100 = 848），是实数不是估值。
+  // 2026-11-26 用户明确反对在算准的数字旁边标「推算」。
+  assert.doesNotMatch(list.textContent, /推算/,
+    '逐笔已用算准了就不该标「推算」，那会让人觉得这数不可信');
   barWidths.push(...bars.map(b => b.children[0].attrs.style));
   if (tab === 'dead') {
     assert.match(list.textContent, /37\.82 \/ 200/);
@@ -85,3 +89,52 @@ assert.ok(barWidths.includes('width:100%'), '首月包满格');
 assert.ok(barWidths.some(w => Math.abs(parseFloat(w.slice(6)) - 18.91) < 0.001), '十月用量18.91%');
 assert.ok(barWidths.some(w => Math.abs(parseFloat(w.slice(6)) - 2.95) < 0.001), '注册奖励用量2.95%');
 console.log('PASS: 总览1条 + 分类2条 + 逐包7条；0/部分/全部使用及作废金额、推算标记、98.66%均正确。');
+
+// partial（余额读到了、只是明细/逐包不完整）必须有一个说得清的数据来源标签。
+// 2026-11-26：AStudio 的 balance 接口返回 849 完全正确，逐包摊派却与官方对不上，
+// agenthub 把说明写进 live_error 后卡片顶着「读不到服务端」。改成 source=partial 之后，
+// 这一行若返回空字符串，「数据来源」整句会从卡片上消失——同样是误导。
+assert.equal(vm.runInContext("srcTxt('partial')", ctx), '服务端实时（明细不全）');
+assert.equal(vm.runInContext("srcTxt('server')", ctx), '服务端实时');
+assert.equal(vm.runInContext("srcTxt('local-cache')", ctx), '客户端缓存');
+assert.equal(vm.runInContext("srcTxt('')", ctx), '');
+console.log('PASS: srcTxt 把 partial 标成「服务端实时（明细不全）」，不落空、也不冒充旧缓存。');
+
+// 逐笔「用量未知」时仍要有进度槽（空槽），不能整条消失。
+// 2026-11-26：AStudio 的逐笔 used 从「假的 0」改回「诚实的 null」之后，
+// usedPct 返回 null、整页一条进度条都不剩——用户第一反应是"进度条去哪了"。
+// 正确做法跟原来一样：知道发放额就画一条槽，用量没有就是空槽；
+// 右边那句「获得 100 积分」已经把"没有已用数据"说清楚了。
+{
+  const astudio = {
+    app: 'astudio', name: 'AStudio号', account: 'AStudio号',
+    quota: {
+      source: 'partial', fetched_at: 1795673860, unit: '积分', account_only: false,
+      groups: [{
+        name: '通用积分', unit: '积分', total: 4100, left: 848, used: 3252,
+        live_count: 3, expired_count: 0, usable_count: 3, expires: '2026-11-27 09:10',
+        items: [
+          { label: '每日登录赠送', total: 100, left: null, used: null, expires_on: '2026-11-27 09:10', expired: false, unit: '积分' },
+          { label: '每日登录赠送', total: 100, left: null, used: null, expires_on: '2026-11-28 09:09', expired: false, unit: '积分' },
+          { label: '1024 狂欢', total: 3900, left: null, used: null, expires_on: '2026-12-23 00:04', expired: false, unit: '积分' },
+        ],
+      }],
+    },
+  };
+  ctx.S.data.instances = [astudio];
+  ctx.inst = astudio;
+  ctx.qdetail = { app: 'astudio', name: 'AStudio号', group: '通用积分', tab: 'live' };
+  vm.runInContext('renderQuotaDetail()', ctx);
+  const list = ids.get('qm-list');
+  const bars = findClass(list, 'cbar');
+  assert.equal(bars.length, 3, '用量未知的三笔也要有进度槽，不能整条消失');
+  // 用量未知 → 空槽（width:0%），与原来一致
+  const widths = bars.map((b) => b.children[0].attrs.style);
+  assert.deepEqual(widths, ['width:0%', 'width:0%', 'width:0%'], '没有已用数据就画空槽');
+  // 正文写「获得」而不是「已用 0」——厂商没给用量，不能宣称一分没用
+  assert.match(list.textContent, /获得 100 积分/);
+  assert.doesNotMatch(list.textContent, /已用 0/);
+  // 悬停说明要说清"用量官方没给"，不能让人以为这条是 0
+  assert.match(bars[0].attrs.title, /用量官方没给/);
+}
+console.log('PASS: 逐笔用量未知时留空槽（不消失、也不宣称已用 0）。');

@@ -3,6 +3,17 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const monitor = require('../ui/usage-request-monitor.js');
 
+test('网关诊断展示本进程的保留上限和漏记数', () => {
+  const gateway = { available: true, retention_limit: 500, omitted: 17 };
+  const snapshot = { scope: 'machine', retention_limit: 3000, per_source_limit: 400, gateway };
+  const note = monitor.gatewayCoverage(snapshot);
+  assert.match(note, /500 条已结束调用/);
+  assert.match(note, /17 次调用.*未记录/);
+  assert.doesNotMatch(note, /3000|400/);
+  assert.doesNotMatch(monitor.gatewayCoverage({ ...gateway, omitted: 0 }), /未记录/);
+  assert.equal(monitor.gatewayCoverage({ scope: 'machine', available: true }), '');
+});
+
 test('generation speed and end-to-end throughput use different weighted denominators', () => {
   const result = monitor.summarize([
     { outcome: 'completed', duration_ms: 3000, first_content_ms: 1000, output_tokens: 100 },
@@ -60,6 +71,22 @@ test('Agent, model and status filters apply immediately without assigning calls 
   assert.equal(monitor.selectRows(snapshot, { status: 'failed' }).active.length, 0);
   assert.deepEqual(monitor.selectRows(snapshot, { sourceId: 'a|local-profile' }), { active: [], recent: [], gatewayActive: [] });
   assert.deepEqual(monitor.selectRows({ available: false }), { active: [], recent: [], gatewayActive: [] });
+});
+
+test('per-request cost, cache and timing stay separate and label missing data', () => {
+  const row = { outcome: 'completed', cost_usd: .006, cost_status: 'priced',
+    cache_read_tokens: 30, uncached_input_tokens: 10, input_tokens: 40, output_tokens: 50,
+    duration_ms: 3000, first_content_ms: 1000, output_tokens_per_second: 25,
+    end_to_end_tokens_per_second: 50 / 3 };
+  const missing = { outcome: 'completed', cost_status: 'missing_price', cached_tokens: 20, input_tokens: 50 };
+  assert.equal(monitor.dollars(row.cost_usd), '$0.006000');
+  assert.equal(monitor.cacheRate(row), .75);
+  assert.equal(monitor.cacheRate(missing), null);
+  assert.equal(monitor.cacheRate({ outcome: 'completed' }), null);
+  assert.equal(monitor.cacheRate({ cached_tokens: 30, input_tokens: 20 }), null);
+  assert.equal(monitor.cacheRate({ cache_read_tokens: 0, uncached_input_tokens: 20, cached_tokens: 80 }), 0);
+  assert.equal(monitor.cacheRate({ cache_read_tokens: 100, uncached_input_tokens: 0, input_tokens: 100 }), 1);
+  assert.equal(monitor.dollars(null), '未计');
 });
 
 test('machine default includes direct clients and does not add overlapping gateway history', () => {

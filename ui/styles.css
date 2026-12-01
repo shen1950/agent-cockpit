@@ -531,6 +531,8 @@ html.rail .layout.full { grid-template-columns: minmax(0, 1fr) }
   margin-top: 3px; min-width: 0; overflow: hidden;
 }
 .applist .nav-badges > * { min-width: 0 }
+#cur-cap.capabilities { display: inline-flex; gap: 4px; flex-wrap: wrap }
+#cur-cap.capabilities[hidden] { display: none }
 .applist .badge {
   font-size: 11px; color: var(--text-faint); padding: 1px 8px;
   border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--bg-raised);
@@ -1383,12 +1385,13 @@ html[data-theme="light"] .modal.blur { background: rgba(80, 72, 60, .30) }
    上一版给 22%，1058 的表只有 233px——差几像素，最右边那个 ⠿ 就被 clip 掉了。
    压的是「测试」列：一个 chip 只要 44px，9% 纯属浪费，让给操作列。
    七列百分比仍要正好 100%（多一分会被塞给最后一列、少一分最后一列被撑大）。 */
-.tbl.keys .k-label { width: 23% }
-.tbl.keys .k-src { width: 12% }
-.tbl.keys .k-key { width: 19% }
+.tbl.keys .k-label { width: 17% }
+.tbl.keys .k-src { width: 9% }
+.tbl.keys .k-group { width: 13% }
+.tbl.keys .k-key { width: 18% }
 .tbl.keys .k-exp { width: 10% }
-.tbl.keys .k-st { width: 8% }
-.tbl.keys .k-act { width: 24% }
+.tbl.keys .k-st { width: 9% }
+.tbl.keys .k-act { width: 20% }
 /* cell 模式的兜底：万一溢出，宁可裁掉也不画"…"骗人（悬停"…"会命中删除按钮） */
 .tbl.keys td.acts { text-overflow: clip }
 /* 压缩窗口适配（2026-10-29 她点名：窄窗把空白收一收、挤着排）：
@@ -1401,12 +1404,13 @@ html[data-theme="light"] .modal.blur { background: rgba(80, 72, 60, .30) }
   /* 窄窗：左菜单吃掉 240px，表格只剩 810 上下。图标**不缩**（她 2026-11-05 说得对，
      28px 本来就够看），改成把操作列的占比提上去、从名称/来源/测试身上让出来。
      30% × 810 = 243px，刚好装下 6 个图标 + ⠿ 手柄（实测要 236）。 */
-  .tbl.keys .k-label { width: 23% }
-  .tbl.keys .k-src { width: 10% }
+  .tbl.keys .k-label { width: 16% }
+  .tbl.keys .k-src { width: 8% }
+  .tbl.keys .k-group { width: 12% }
   .tbl.keys .k-key { width: 16% }
   .tbl.keys .k-exp { width: 9% }
-  .tbl.keys .k-st { width: 8% }
-  .tbl.keys .k-act { width: 30% }
+  .tbl.keys .k-st { width: 10% }
+  .tbl.keys .k-act { width: 25% }
   .tbl.keys thead th:last-child, .tbl.keys tbody td:last-child { padding-right: 8px }
   .panel.site .tablewrap { margin: 0 -4px }
   .sitehead { padding: var(--sp-2) var(--sp-3) }
@@ -1418,12 +1422,13 @@ html[data-theme="light"] .modal.blur { background: rgba(80, 72, 60, .30) }
 @media (max-width: 1040px) {
   .tbl.keys .iconbtn { width: 24px; height: 24px }
   .tbl.keys .iconbtn svg { width: 13px; height: 13px }
-  .tbl.keys .k-label { width: 23% }
-  .tbl.keys .k-src { width: 9% }
-  .tbl.keys .k-key { width: 15% }
+  .tbl.keys .k-label { width: 15% }
+  .tbl.keys .k-src { width: 8% }
+  .tbl.keys .k-group { width: 12% }
+  .tbl.keys .k-key { width: 14% }
   .tbl.keys .k-exp { width: 9% }
-  .tbl.keys .k-st { width: 8% }
-  .tbl.keys .k-act { width: 32% }
+  .tbl.keys .k-st { width: 10% }
+  .tbl.keys .k-act { width: 28% }
 }
 /* 操作列：LongCat 那种行内图标（测试/编辑/复制/接入/删除），悬停有 tooltip、不折行 */
 .tbl.keys td.acts { display: flex; align-items: center; gap: 4px; flex-wrap: wrap }
@@ -1475,6 +1480,68 @@ html[data-theme="light"] .modal.blur { background: rgba(80, 72, 60, .30) }
 }
 .tbl.keys td .muted { color: var(--text-faint) }
 .tbl.keys td.acts { display: flex; gap: 4px; flex-wrap: wrap }
+
+/* 分组与单次检测：紧凑表单，不再生成 key × endpoint 矩阵。 */
+.key-group-select { width: 100%; min-width: 0; padding: 4px 2px; font-size: 12px; text-overflow: ellipsis }
+.key-site-model-actions { display: flex; align-items: center; gap: 8px; min-width: 0 }
+.key-site-model-actions .sp { flex: 1 }
+/* 「获取模型」跟在模型清单同一行最右侧 */
+.sigroup > .btn { margin-left: auto; flex: none }
+.sigroup > .btn + .btn { margin-left: 6px }
+.key-tool-model { display: flex; flex-direction: column; gap: 6px; min-width: 0 }
+.key-tool-model select, .key-tool-model input { width: 100%; min-width: 0 }
+.key-tool-model.hidden { display: none }
+.key-model-note-row { display: flex; align-items: flex-start; gap: 8px; flex: none }
+.key-model-note { flex: 1; min-width: 0; resize: vertical; font: inherit; font-size: 12px; padding: 6px 8px;
+  border: 0.5px solid var(--line); border-radius: var(--r-sm); background: var(--bg-raised); color: var(--text) }
+.key-group-manager { width: min(520px, 100%); max-height: min(560px, calc(100dvh - 40px)) }
+.key-group-manager-list { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; min-height: 0 }
+.key-group-manager-row { padding: 8px 10px; border: 0.5px solid var(--line); border-radius: var(--r-sm); background: var(--bg-secondary) }
+.key-group-manager-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px }
+.key-group-manager-note { margin-top: 3px; overflow-wrap: anywhere }
+.key-group-manager-actions { display: flex; gap: 6px; margin-top: 6px }
+.key-tool-modal { z-index: 80; padding: 20px }
+.key-tool-dialog { width: min(480px, 100%); max-height: calc(100dvh - 40px); padding: 16px; font-size: 12.5px; overflow: auto }
+.key-tool-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px }
+.key-tool-head h3 { margin: 0; font-size: 14px }
+.key-tool-fixed { padding: 7px 9px; margin-bottom: 12px; border-radius: var(--r-sm); background: var(--bg-hover); color: var(--text); overflow-wrap: anywhere }
+.key-tool-fields { grid-template-columns: 78px minmax(0, 1fr); gap: 8px }
+.key-tool-dialog input, .key-tool-dialog select { min-width: 0; max-width: 100%; font-size: 12.5px; padding: 7px 8px }
+.key-tool-note { font-size: 11.5px; line-height: 1.55; color: var(--text-faint); margin: 8px 0 }
+.key-tool-result { margin-top: 10px; padding: 9px; background: var(--bg-hover); border-radius: var(--r-sm); overflow-wrap: anywhere }
+.key-tool-result[data-state="ok"] .key-tool-outcome { color: var(--ok) }
+.key-tool-result[data-state="fail"] .key-tool-outcome { color: var(--danger) }
+.key-tool-outcome { font-weight: 600; margin-bottom: 3px }
+.key-tool-meta, .key-tool-status { font-size: 11.5px; color: var(--text-muted); overflow-wrap: anywhere }
+.key-tool-details { margin-top: 6px; color: var(--text-muted); font-size: 11.5px }
+.key-tool-details > div { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px }
+.key-tool-dialog .dialogfoot { margin-top: 12px; gap: 8px }
+.key-group-editor { width: min(380px, 100%) }
+.key-group-editor > input { width: 100% }
+.key-model-dialog { width: min(760px, 100%); height: min(510px, calc(100dvh - 40px)); display: flex; flex-direction: column; overflow: hidden }
+.key-model-layout { display: grid; grid-template-columns: minmax(140px, 180px) minmax(0, 1fr); gap: 14px; flex: 1; min-height: 0 }
+.key-model-groups { display: flex; flex-direction: column; gap: 3px; min-height: 0; overflow-y: auto; overflow-x: hidden; padding-right: 8px; border-right: 1px solid var(--line) }
+.key-model-group.btn { display: flex; align-items: center; justify-content: space-between; gap: 5px; width: 100%; min-height: 34px; padding: 6px; border-color: transparent; font-size: 12px; flex: none }
+.key-model-group.active { background: var(--accent-soft); color: var(--accent) }
+.key-model-group[hidden] { display: none }
+.key-model-groups > input { width: 100%; flex: none }
+.key-model-group-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0 }
+.key-model-group-count { flex: none; font-size: 10.5px; color: var(--text-faint) }
+.key-model-detail { display: flex; flex-direction: column; min-width: 0; min-height: 0; gap: 7px; overflow: hidden }
+.key-model-toolbar { display: flex; align-items: center; gap: 6px; flex: none }
+.key-model-toolbar .sp { flex: 1 }
+.key-model-source { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; flex: none }
+.key-model-source select:first-child { grid-column: 1 / -1 }
+.key-model-detail > input { flex: none; width: 100% }
+.key-model-detail .key-tool-note { margin: 0 }
+.key-model-detail > .key-tool-status { flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.key-model-list { overflow-y: auto; overflow-x: hidden; min-height: 0; flex: 1; display: flex; flex-direction: column; gap: 0 }
+.key-model-id { display: block; padding: 5px 2px; font-family: var(--font-data); font-size: 12px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere }
+@media (max-width: 600px) {
+  .key-model-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(66px, 120px) minmax(0, 1fr); gap: 9px }
+  .key-model-groups { border-right: 0; border-bottom: 1px solid var(--line); padding: 0 0 6px }
+  .key-tool-dialog { padding: 12px }
+}
 
 /* 粘贴识别预览表 */
 .pastepreview { margin-top: var(--sp-3) }
@@ -2878,3 +2945,185 @@ table.tbl td.acts > *:last-child { margin-right: 0 }
   font: 12px/1.5 var(--font-mono); color: var(--text-muted);
 }
 .launch-actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; padding-top: var(--sp-3) }
+
+/* 订阅套餐：左目录 + 右详情，字体统一无衬线 + 等宽数字，进度条按剩余比例 */
+#view-plans .setlayout {
+  grid-template-columns: 236px minmax(0, 1fr);
+  max-width: 1680px;
+}
+@media (max-width: 1100px) {
+  #view-plans .setlayout { grid-template-columns: 196px minmax(0, 1fr) }
+}
+#view-plans .setbody { padding-right: 0 }
+.btn-ico { width: 14px; height: 14px; flex: none; vertical-align: -2px }
+.toolbar .btn { display: inline-flex; align-items: center; gap: 6px }
+.plan-sync-pill {
+  font-size: 11.5px; color: var(--text-muted); padding: 2px 9px;
+  border-radius: var(--r-pill); background: var(--bg-sunken); border: 1px solid var(--line);
+}
+.plans-sidebar {
+  display: flex; flex-direction: column; min-height: 0; gap: var(--sp-2);
+  border-right: 1px solid var(--line); padding-right: var(--sp-3);
+}
+.plans-nav { flex: 1; min-height: 0; gap: 4px }
+.plans-nav-item {
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 10px !important;
+}
+.plans-nav-ico {
+  width: 28px; height: 28px; border-radius: 8px; flex: none;
+  display: grid; place-items: center;
+  background: var(--bg-sunken); color: var(--accent); border: 1px solid var(--line);
+}
+.plans-nav-ico svg { width: 15px; height: 15px }
+.plans-nav-item[aria-current="true"] .plans-nav-ico {
+  background: var(--accent-soft); border-color: var(--accent);
+}
+.plans-nav-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px }
+.plans-nav-title {
+  font-size: 13px; font-weight: 600; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.plans-nav-sub {
+  font-size: 11px; color: var(--text-faint); font-variant-numeric: tabular-nums;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.plans-nav-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ok);
+}
+.plans-nav-dot.warn { background: var(--warn) }
+.plans-nav-dot.err { background: var(--danger) }
+.plans-nav-dot.muted { background: var(--text-faint) }
+.plans-nav-foot {
+  padding: 8px 10px; border-radius: var(--r-md); background: var(--bg-sunken);
+  border: 1px solid var(--line); font-size: 11.5px; color: var(--text-muted);
+  display: flex; flex-direction: column; gap: 2px; line-height: 1.45;
+}
+.plans-nav-foot b { font-size: 11.5px; color: var(--text); font-weight: 600 }
+
+.plans {
+  display: grid; gap: var(--sp-4);
+  grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr));
+  align-items: start;
+}
+.plans.single { grid-template-columns: minmax(0, 1fr); max-width: 920px }
+.plan { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0 }
+.planhead {
+  display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; min-width: 0;
+  padding-bottom: var(--sp-2); border-bottom: 1px solid var(--line);
+}
+.plan-brand-ico {
+  width: 30px; height: 30px; border-radius: 8px; flex: none;
+  display: grid; place-items: center;
+  background: var(--accent-soft); color: var(--accent); border: 1px solid var(--line);
+}
+.plan-brand-ico svg { width: 16px; height: 16px }
+.planhead-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0 }
+.planhead-title b { font: 600 15px/1.3 var(--font-sans); color: var(--text) }
+.plan-badge {
+  font: 500 11px/1.2 var(--font-sans); padding: 2px 7px; border-radius: var(--r-pill);
+  background: var(--bg-sunken); color: var(--text-muted); border: 1px solid var(--line);
+}
+.plan-badge.ok { color: var(--ok); border-color: var(--ok-line); background: var(--ok-soft) }
+.plan-badge.warn { color: var(--warn); border-color: var(--warn-line); background: var(--warn-soft) }
+.plan-badge.danger { color: var(--danger); border-color: var(--danger-line); background: var(--danger-soft) }
+.planacts { display: flex; gap: 6px; align-items: center; margin-left: auto; flex-wrap: wrap }
+.planacts .btn { display: inline-flex; align-items: center; gap: 4px }
+
+.plan-hero {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px 14px; border-radius: var(--r-md);
+  background: var(--bg-sunken); border: 1px solid var(--line);
+}
+.planbig { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+.planbig-main { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap }
+.planbig .planleft {
+  font: 700 28px/1.1 var(--font-sans); color: var(--text);
+  font-variant-numeric: tabular-nums; letter-spacing: -.01em;
+}
+.planbig .planunit { font: 500 13px/1 var(--font-sans); color: var(--text-muted) }
+.planbig-pct { font: 600 12.5px/1 var(--font-sans); color: var(--ok); font-variant-numeric: tabular-nums }
+.planbig-pct.warn { color: var(--warn) }
+.planbig-pct.low { color: var(--danger) }
+.bar.ok i { background: var(--ok) }
+.bar.warn i { background: var(--warn) }
+.planmeta {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font: 12px/1.5 var(--font-sans); color: var(--text-muted); overflow-wrap: anywhere;
+}
+.planmeta-err { color: var(--danger); font-weight: 500 }
+
+.plan-section {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px 14px; border-radius: var(--r-md);
+  border: 1px solid var(--line); background: var(--bg-raised);
+}
+.plan-sec-head {
+  display: flex; align-items: center; gap: 6px;
+  font: 600 13px/1.3 var(--font-sans); color: var(--text);
+}
+.plan-sec-head svg { width: 14px; height: 14px; color: var(--accent); flex: none }
+.planpacks { display: flex; flex-direction: column; gap: 6px }
+.planpack {
+  display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.3fr) minmax(0, auto);
+  gap: var(--sp-3); align-items: center;
+  padding: 7px 10px; border-radius: var(--r-sm); background: var(--bg-sunken);
+  font: 12.5px/1.4 var(--font-sans); color: var(--text-muted);
+}
+.planpack .ppname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 500 }
+.planpack .ppnum { font-variant-numeric: tabular-nums; white-space: nowrap }
+.planpack .ppexp { color: var(--text-faint); white-space: nowrap; font-variant-numeric: tabular-nums }
+.planpack.dead { opacity: .6 }
+.planpack.dead .ppexp { color: var(--danger) }
+
+.uplan-details { display: flex; flex-direction: column; gap: 12px; min-width: 0; font-size: 12.5px }
+.uplan-windows {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.uplan-window {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 12px; border-radius: var(--r-md);
+  background: var(--bg-sunken); border: 1px solid var(--line);
+}
+.uplan-rowhead { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+.uplan-rowhead b { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; color: var(--text) }
+.uplan-rowhead b svg { width: 13px; height: 13px; color: var(--accent) }
+.uplan-rowhead span { font-variant-numeric: tabular-nums; font-weight: 600; font-size: 12px }
+.uplan-gifts { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: left; font-size: 12.5px }
+.uplan-gifts th, .uplan-gifts td { padding: 7px 6px; text-align: left; vertical-align: middle; overflow-wrap: anywhere; white-space: normal }
+.uplan-gifts th { font-weight: 600; color: var(--text-muted); font-size: 12px; border-bottom: 1px solid var(--line-strong) }
+.uplan-gifts tr { border-bottom: 1px solid var(--line) }
+.uplan-gifts tbody tr:last-child { border-bottom: 0 }
+.uplan-gifts td .uplan-meter { margin-top: 5px }
+.uplan-gifts th:first-child { width: 26% }
+.uplan-gifts th:nth-child(2) { width: 24% }
+.uplan-model-id { font-family: var(--font-mono); font-size: 11.5px; color: var(--text) }
+
+/* 编辑弹窗：分页标签 + 资源包表头 */
+.pm-dialog { max-width: 740px }
+.pm-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; margin-bottom: var(--sp-3) }
+.pm-head h3 { margin: 0 }
+.pm-tabs { flex: none }
+.pm-tab {
+  padding: 5px 12px; border-radius: var(--r-pill); font-size: 12.5px; color: var(--text-muted);
+  transition: background .12s ease, color .12s ease;
+}
+.pm-tab[aria-selected="true"] { background: var(--bg-raised); color: var(--text); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.15) }
+.pm-preset-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3);
+  padding: 8px 12px; margin-bottom: var(--sp-3); border-radius: var(--r-md);
+  background: var(--bg-sunken); border: 1px solid var(--line);
+}
+.pm-preset-bar select { min-width: 210px }
+.pm-pane[hidden] { display: none }
+.pm-pane textarea { width: 100%; resize: vertical }
+.pkhead { display: flex; align-items: baseline; gap: var(--sp-3); margin: var(--sp-3) 0 var(--sp-2) }
+.pkhead b { font: 600 13px/1.4 var(--font-sans) }
+.pkcols {
+  display: grid; grid-template-columns: minmax(0, 1.3fr) repeat(3, minmax(0, .85fr)) minmax(0, 1.35fr) 30px;
+  gap: 6px; padding: 0 2px 4px; font-size: 11.5px; font-weight: 600; color: var(--text-muted);
+}
+.packs { display: flex; flex-direction: column; gap: 6px }
+.pkrow { display: grid; grid-template-columns: minmax(0, 1.3fr) repeat(3, minmax(0, .85fr)) minmax(0, 1.35fr) 30px; gap: 6px; align-items: center }
+.pkrow input { min-width: 0; font-variant-numeric: tabular-nums }

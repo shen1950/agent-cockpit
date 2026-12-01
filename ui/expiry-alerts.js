@@ -1,0 +1,395 @@
+(() => {
+  const number = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const pad = value => String(value).padStart(2, '0');
+  const localDay = date => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  const dayNumber = date => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000;
+  const units = { credits: '积分', credit: '积分', points: '积分', tokens: 'token', token: 'token' };
+  const format = value => value.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+
+  function expiry(value) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(String(value || '').trim());
+    if (!match) return null;
+    const [, year, month, day, hour, minute, second] = match;
+    const dateOnly = hour === undefined;
+    const h = dateOnly ? 23 : Number(hour);
+    const m = dateOnly ? 59 : Number(minute);
+    const s = dateOnly ? 59 : Number(second || 0);
+    const date = new Date(Number(year), Number(month) - 1, Number(day), h, m, s);
+    if (date.getFullYear() !== Number(year) || date.getMonth() !== Number(month) - 1
+      || date.getDate() !== Number(day) || h > 23 || m > 59 || s > 59) return null;
+    return { date, dateOnly, clock: `${pad(h)}:${pad(m)}:${pad(s)}` };
+  }
+
+  function expiryGroup(dayOffset, expired) {
+    if (expired) return dayOffset < 0 ? 'yesterday' : 'expired-today';
+    if (dayOffset === 0) return 'today';
+    return dayOffset === 1 ? 'tomorrow' : 'later';
+  }
+
+  function collect(data, now = new Date()) {
+    const rows = [];
+    const seen = new Set();
+    const today = dayNumber(now);
+    const warnDays = Math.max(1, Math.min(365, number(data.settings?.quota?.warn_days) ?? 30));
+    const names = new Map((data.apps || []).map(app => [app.id, app.name]));
+    for (const instance of data.instances || []) {
+      const quota = instance.quota || {};
+      const accountFresh = !quota.stale && !quota.bound_mismatch;
+      const summaryEnd = quota.detail_stale && accountFresh
+        ? expiry(quota.expires_on) : null;
+      const summaryDay = summaryEnd && dayNumber(summaryEnd.date) - today;
+      const useAccountSummary = summaryEnd != null && summaryDay >= -1 && summaryDay <= warnDays;
+      const add = (item, type, groupId, { summary = false, accountSummary = false } = {}) => {
+        if (item.spec) return;
+        const end = expiry(item.expires_on);
+        if (!end) return;
+        // 同刻的旧汇总由新汇总代替。逐笔按到期窗口完整展示，包括余额已用尽的包。
+        if (summary && !accountSummary && useAccountSummary && end.date.getTime() === summaryEnd.date.getTime()) return;
+        const dayOffset = dayNumber(end.date) - today;
+        if (dayOffset < -1 || dayOffset > warnDays) return;
+        const expired = end.date.getTime() <= now.getTime();
+        const left = number(item.left);
+        const voided = number(item.voided);
+        // 缺少厂商 ID 时 iid 只是「档名:笔名」，多批同名奖励会共用它。
+        const identity = item.resource_id || item.pid || [
+          groupId, item.orig || item.label || '', item.pool || '', item.expires_on,
+          item.granted_src === 'snapshot' ? '' : item.granted_on || '', number(item.total),
+        ];
+        const key = JSON.stringify([instance.app, quota.user_id || instance.name, identity]);
+        if (seen.has(key)) return;
+        seen.add(key);
+        const group = expiryGroup(dayOffset, expired);
+        const recomputed = number(item.total) != null && number(item.used) != null
+          ? Math.max(0, number(item.total) - number(item.used)) : null;
+        const known = expired ? (voided ?? left ?? recomputed) : (left ?? recomputed);
+        const amount = known;
+        const unit = item.unit || quota.unit || 'credits';
+        rows.push({
+          key, appId: instance.app, app: names.get(instance.app) || instance.app,
+          account: instance.name, type, label: item.label || '', resourceId: item.resource_id || '',
+          group, dayOffset, expired, fresh: accountFresh && (accountSummary || !quota.detail_stale), summary,
+          status: expired ? (dayOffset === -1 ? '昨天已过期' : '今天已过期')
+            : dayOffset === 0 ? '今天将过期' : `${dayOffset} 天后过期`,
+          expires: String(item.expires_on), expiresTime: end.date.getTime(),
+          date: localDay(end.date), clock: end.clock, dateOnly: end.dateOnly,
+          used: number(item.used), total: number(item.total),
+          usageEstimated: !!(item.used_est || item.used_derived),
+          amount, amountKind: expired ? (voided != null ? 'voided' : left != null ? 'snapshot'
+            : recomputed != null ? 'estimated' : 'unknown')
+            : (left != null ? 'remaining' : recomputed != null ? 'estimated' : 'unknown'),
+          snapshot: amount == null ? left : null, unit: units[unit] || unit,
+          manual: !!item.expires_manual, estimated: !!item.expires_est,
+        });
+      };
+      if (useAccountSummary) {
+        add({ ...quota, unit: quota.unit || quota.groups?.[0]?.unit }, '账号汇总（逐笔明细待刷新）',
+          'account-summary', { summary: true, accountSummary: true });
+      }
+      if (quota.groups?.length) {
+        for (const group of quota.groups) {
+          const type = group.name || '积分';
+          const id = group.gid || group.orig || type;
+          const manualEnd = expiry(group.manual_expires_on);
+          if (manualEnd || !group.items?.length) {
+            add({ ...group, expires_on: group.manual_expires_on || group.expires || group.expires_on,
+              left: number(group.expires_left) ?? number(group.left) }, type, id,
+              { summary: true });
+          }
+          for (const item of group.items || []) {
+            add({ ...item, unit: item.unit || group.unit }, type, id);
+          }
+        }
+      } else if (quota.credits?.length) {
+        for (const item of quota.credits) {
+          add(item, item.category || '积分', item.category || '积分');
+        }
+      } else if (!useAccountSummary) {
+        add(quota, '积分', '积分', { summary: true });
+      }
+    }
+    // 订阅套餐（百炼 Token Plan / 龙猫 Token 资源包）：和账号额度一起进同一个徽章与弹窗。
+    // 数据来自 state.plans（plans.rs），这里只负责摊成同一种行——
+    // 不另写一套提醒通道，否则同一个到期日在两处会给出两个说法。
+    for (const plan of data.plans?.plans || data.plans || []) {
+      if (!plan || plan.stale) continue;
+      const planUnit = plan.unit || 'tokens';
+      const legacyCounts = new Map();
+      const planName = [plan.product, plan.name].filter(Boolean).join(' · ') || '订阅套餐';
+      for (const pack of plan.packs || []) {
+        const end = expiry(pack.expires_on);
+        if (!end) continue;
+        const dayOffset = dayNumber(end.date) - today;
+        if (dayOffset < -1 || dayOffset > warnDays) continue;
+        const expired = end.date.getTime() <= now.getTime();
+        const left = number(pack.left);
+        let key;
+        if (pack.resource_id) {
+          key = JSON.stringify(['plan', plan.id, pack.resource_id]);
+        } else {
+          const parts = ['plan', plan.id, pack.label || '', pack.expires_on, number(pack.total)];
+          const original = JSON.stringify(parts);
+          const ordinal = legacyCounts.get(original) || 0;
+          legacyCounts.set(original, ordinal + 1);
+          key = ordinal ? JSON.stringify([...parts, ordinal]) : original;
+        }
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push({
+          key, appId: `plan:${plan.id}`, app: planName, account: plan.account || '',
+          type: '订阅套餐', label: pack.label || '', resourceId: pack.resource_id || '',
+          group: expiryGroup(dayOffset, expired),
+          dayOffset, expired, fresh: true, summary: false,
+          status: expired ? (dayOffset === -1 ? '昨天已过期' : '今天已过期')
+            : dayOffset === 0 ? '今天将过期' : `${dayOffset} 天后过期`,
+          expires: String(pack.expires_on), expiresTime: end.date.getTime(),
+          date: localDay(end.date), clock: end.clock, dateOnly: end.dateOnly,
+          used: number(pack.used), total: number(pack.total),
+          usageEstimated: false,
+          amount: left, amountKind: expired ? 'snapshot' : left != null ? 'remaining' : 'unknown',
+          snapshot: null, unit: units[pack.unit || planUnit] || pack.unit || planUnit,
+          manual: false, estimated: false,
+          // 厂商把这笔从接口里删了（过期后连状态都不返回），本地留的是过期前最后一次读数
+          gone: !!pack.gone,
+        });
+      }
+    }
+    return rows.sort((a, b) => a.expiresTime - b.expiresTime
+      || a.app.localeCompare(b.app) || a.account.localeCompare(b.account) || a.key.localeCompare(b.key));
+  }
+
+  function countdownText(expiresTime, now = Date.now()) {
+    const remaining = expiresTime - now;
+    if (remaining <= 0 || remaining > 48 * 60 * 60 * 1000) return null;
+    const seconds = Math.ceil(remaining / 1000);
+    return `${Math.floor(seconds / 3600)}小时${Math.floor(seconds % 3600 / 60)}分${seconds % 60}秒后过期`;
+  }
+
+  function usageLine(row, el) {
+    const value = n => n == null ? '—' : format(n);
+    return el('div', { class: 'expiry-usage' },
+      el('span', { class: 'expiry-used' }, '已使用 ',
+        el('span', { class: 'expiry-usednum' }, value(row.used)),
+        el('span', { class: 'expiry-total' }, `/${value(row.total)}`), ` ${row.unit}`),
+      el('span', { class: 'expiry-remaining' }, '剩余 ', el('strong', {}, value(row.amount)), ` ${row.unit}`),
+      el('time', { class: 'expiry-when', title: row.dateOnly ? `${row.expires}（仅提供日期，按当日结束计算）` : row.expires,
+        dateTime: `${row.date}T${row.clock}` }, `${row.date.slice(5)} ${row.clock}`));
+  }
+
+  function createHiddenStore(storage) {
+    const storageKey = 'ac.expiry.hidden.v1';
+    let keys = new Set();
+    let error = null;
+    try {
+      const value = JSON.parse(storage.getItem(storageKey) || '[]');
+      if (!Array.isArray(value) || value.some(key => typeof key !== 'string')) throw new Error('隐藏设置格式不正确');
+      keys = new Set(value);
+    } catch (e) { error = e; }
+    const save = next => {
+      storage.setItem(storageKey, JSON.stringify([...next]));
+      keys = next;
+      error = null;
+    };
+    return {
+      has: key => keys.has(key),
+      get size() { return keys.size; },
+      get error() { return error; },
+      hide(key) { save(new Set([...keys, key])); },
+      restore(key) { const next = new Set(keys); next.delete(key); save(next); },
+      clear() { save(new Set()); },
+    };
+  }
+
+  function create({ el, storage, notify, onChange }) {
+    const hidden = createHiddenStore(storage);
+    let rows = [];
+    let showHidden = false;
+    const folded = { expired: true, spent: true };
+    let lastSignature = '';
+    let returnFocus = null;
+    let currentData = {};
+    let renderedDay = localDay(new Date());
+    let countdownTimer = null;
+    let countdownNodes = [];
+    const button = (label, className, onclick, title) => el('button', {
+      type: 'button', class: className, onclick, title,
+    }, label);
+    const heading = el('h3', { id: 'expiry-title', tabIndex: -1 }, '⏳ 积分临期');
+    const foldControls = [
+      { key: 'expired', label: '已过期', matches: row => row.expired },
+      { key: 'spent', label: '已用完', matches: row => !row.expired && row.amount != null && row.amount <= 0 },
+    ].map(control => {
+      const toggle = button(`折叠${control.label}`, `btn sm expiry-fold expiry-fold-${control.key}`, () => {
+        folded[control.key] = !folded[control.key];
+        body.scrollTop = 0;
+        draw(true);
+      });
+      toggle.setAttribute('aria-controls', 'expiry-details');
+      return { ...control, toggle };
+    });
+    const hiddenButton = button('查看已隐藏', 'expiry-hidden-toggle', () => {
+      showHidden = !showHidden;
+      draw(true);
+    });
+    hiddenButton.setAttribute('aria-pressed', 'false');
+    const restoreAll = button('全部恢复', 'expiry-restore-all', () => changeHidden(() => hidden.clear(), '已恢复全部提醒'));
+    restoreAll.hidden = true;
+    const status = el('span', { class: 'expiry-action-status', role: 'status', aria: { live: 'polite' } });
+    const body = el('div', { id: 'expiry-details', class: 'expiry-scroll', tabIndex: 0, aria: { label: '到期积分明细' } });
+    const recovery = el('div', { class: 'expiry-recovery', hidden: true }, hiddenButton, restoreAll);
+    const dialog = el('div', { class: 'dialog expiry-dialog', role: 'dialog', aria: { modal: 'true', labelledby: 'expiry-title' } },
+      el('header', { class: 'expiry-head' }, heading,
+        el('div', { class: 'expiry-fold-controls' }, ...foldControls.map(({ toggle }) => toggle))),
+      body, recovery, status);
+    const modal = el('div', { class: 'modal', id: 'expiry-modal', hidden: true }, dialog);
+    document.body.appendChild(modal);
+    modal.addEventListener('click', event => { if (event.target === modal) close(); });
+    document.addEventListener('keydown', event => {
+      if (modal.hidden || !document.getElementById('ask')?.hidden) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        close();
+      } else if (event.key === 'Tab') {
+        const focusable = [...dialog.querySelectorAll('button:not([hidden]):not([disabled]), [tabindex="0"]')]
+          .filter(node => !node.closest('[hidden]'));
+        const first = focusable[0], last = focusable[focusable.length - 1];
+        if (event.shiftKey && (document.activeElement === first || document.activeElement === heading || !dialog.contains(document.activeElement))) {
+          event.preventDefault(); last.focus();
+        } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+          event.preventDefault(); first.focus();
+        }
+      }
+    }, true);
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) tickCountdown();
+    });
+
+    function tickCountdown() {
+      if (modal.hidden) return;
+      const now = new Date();
+      if (localDay(now) !== renderedDay || rows.some(row => !row.expired && row.expiresTime <= now.getTime())) {
+        rows = collect(currentData, now);
+        renderedDay = localDay(now);
+        draw(true);
+        onChange();
+        return;
+      }
+      for (const { row, node } of countdownNodes) {
+        const label = countdownText(row.expiresTime, now.getTime()) ?? row.status;
+        if (node.textContent !== label) node.textContent = label;
+      }
+    }
+
+    function close() {
+      modal.hidden = true;
+      if (countdownTimer !== null) clearInterval(countdownTimer);
+      countdownTimer = null;
+      if (returnFocus?.isConnected) returnFocus.focus();
+    }
+    function changeHidden(change, message, focusIndex = 0) {
+      try { change(); }
+      catch { notify('隐藏设置保存失败，请重试。', false); return; }
+      status.textContent = message;
+      draw(true);
+      onChange();
+      const actions = body.querySelectorAll('.expiry-row-action');
+      (actions[Math.min(focusIndex, actions.length - 1)] || hiddenButton).focus();
+    }
+    function draw(force = false) {
+      const signature = JSON.stringify([rows, showHidden, folded, rows.map(row => hidden.has(row.key))]);
+      if (!force && signature === lastSignature) return;
+      lastSignature = signature;
+      countdownNodes = [];
+      const now = Date.now();
+      const scrollTop = body.scrollTop;
+      const focusedKey = document.activeElement?.dataset?.expiryKey;
+      const visible = rows.filter(row => !hidden.has(row.key));
+      const concealed = rows.filter(row => hidden.has(row.key));
+      const shown = showHidden ? concealed : visible.filter(row =>
+        !foldControls.some(({ key, matches }) => folded[key] && matches(row)));
+      heading.textContent = showHidden ? `⏳ ${concealed.length} 笔积分已隐藏` : `⏳ ${shown.length} 笔积分临期`;
+      for (const { key, label, matches, toggle } of foldControls) {
+        toggle.hidden = showHidden;
+        const action = `${folded[key] ? '展开' : '折叠'}${label}`;
+        toggle.textContent = folded[key] ? `${action}（${visible.filter(matches).length}）` : action;
+        toggle.title = key === 'spent' ? `${action}（仍在有效期内）` : action;
+        toggle.setAttribute('aria-expanded', String(!folded[key]));
+      }
+      hiddenButton.textContent = showHidden ? '返回临期提醒' : `查看已隐藏 ${concealed.length} 笔`;
+      hiddenButton.setAttribute('aria-pressed', String(showHidden));
+      recovery.hidden = !showHidden && concealed.length === 0;
+      restoreAll.hidden = !showHidden || hidden.size === 0;
+      if (!shown.length) {
+        const allFolded = !showHidden && visible.length > 0;
+        body.replaceChildren(el('div', { class: 'expiry-empty' },
+          el('strong', {}, showHidden ? '没有已隐藏的提醒' : allFolded ? '积分均已过期或用完' : '当前没有需要显示的到期提醒'),
+          el('p', {}, showHidden ? '在明细右侧点击「隐藏」，可以把不想关注的积分移到这里。'
+            : allFolded ? '可用上方的展开按钮查看。' : concealed.length ? '你已隐藏全部提醒，可在「已隐藏」中恢复。' : '有昨天以来的过期记录或临期积分时，会显示在这里。')));
+        return;
+      }
+      const list = el('div', { class: 'expiry-list', role: 'list' });
+      shown.forEach((row, index) => {
+        const action = button(showHidden ? '恢复' : '隐藏', 'expiry-row-action', () => {
+          changeHidden(() => showHidden ? hidden.restore(row.key) : hidden.hide(row.key),
+            showHidden ? '已恢复这笔提醒' : '已隐藏，可在底部恢复', index);
+        }, showHidden ? '恢复这笔到期提醒' : '只隐藏这笔积分，不影响后续新批次');
+        action.dataset.expiryKey = row.key;
+        action.setAttribute('aria-label', `${showHidden ? '恢复' : '隐藏'} ${row.app} ${row.account} ${row.expires} 的积分提醒`);
+        const quantityNote = row.snapshot != null
+          ? `${row.expired ? '过期前' : '上次'}记录剩余 ${format(row.snapshot)} ${row.unit}`
+          : row.amountKind === 'snapshot' ? `过期前记录剩余 ${format(row.amount)} ${row.unit}`
+          : row.amountKind === 'estimated' ? '剩余按总量减已用推算'
+          : row.amount == null ? (row.expired ? '作废数量未提供' : '剩余数量未提供') : '';
+        const dateNote = row.manual ? '手动日期' : row.estimated ? '推算日期' : '';
+        const extra = [row.summary ? '汇总记录' : '', dateNote, row.usageEstimated ? '已用为推算值' : '', !row.fresh ? '数据待刷新' : '',
+          row.gone ? '厂商已不再返回这一笔 · 数字是过期前最后一次读到的' : '',
+          quantityNote, row.used == null ? '已用未提供' : ''].filter(Boolean).join(' · ');
+        const countdownLabel = countdownText(row.expiresTime, now);
+        const countdown = el('span', { class: countdownLabel ? 'expiry-state expiry-countdown' : 'expiry-state', aria: { live: 'off' } },
+          countdownLabel ?? row.status);
+        countdownNodes.push({ row, node: countdown });
+        list.appendChild(el('div', { class: `expiry-row expiry-${row.group}`, role: 'listitem', data: { key: row.key } },
+          el('div', { class: 'expiry-row-top' },
+            el('span', { class: 'expiry-who', title: `${row.app} / ${row.account}` },
+              el('span', { class: 'expiry-app' }, row.app), el('span', { class: 'expiry-account' }, ` / ${row.account}`)), action),
+          usageLine(row, el),
+          el('div', { class: 'expiry-row-detail' },
+            el('span', { class: 'expiry-type', title: row.label || row.type }, row.type), countdown),
+          extra ? el('div', { class: 'expiry-extra' }, extra) : null));
+      });
+      body.replaceChildren(list);
+      body.scrollTop = scrollTop;
+      if (focusedKey) [...body.querySelectorAll('.expiry-row-action')]
+        .find(action => action.dataset.expiryKey === focusedKey)?.focus({ preventScroll: true });
+    }
+    return {
+      visible() { return rows.filter(row => !hidden.has(row.key)); },
+      update(data) {
+        currentData = data;
+        rows = collect(data);
+        renderedDay = localDay(new Date());
+        if (!modal.hidden) draw();
+        return { visible: rows.filter(row => !hidden.has(row.key)), hiddenCount: rows.filter(row => hidden.has(row.key)).length };
+      },
+      open() {
+        returnFocus = document.activeElement;
+        showHidden = false;
+        modal.hidden = false;
+        status.textContent = hidden.error ? '隐藏设置读取失败，可重新设置。' : '';
+        rows = collect(currentData);
+        renderedDay = localDay(new Date());
+        draw(true);
+        if (countdownTimer === null) countdownTimer = setInterval(tickCountdown, 1000);
+        heading.focus();
+      },
+      close,
+    };
+  }
+
+  function shouldNotify(row) {
+    return !row.expired && row.fresh && row.dayOffset <= 7 && row.amount !== 0;
+  }
+
+  globalThis.ExpiryAlerts = { expiry, shouldNotify, collect, countdownText, usageLine, createHiddenStore, create, localDay };
+})();

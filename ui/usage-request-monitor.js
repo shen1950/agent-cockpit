@@ -5,12 +5,25 @@
   const labels = { in_progress: '来源记录中', completed: '完成', failed: '失败', cancelled: '已取消', interrupted: '已中断', recorded: '状态未记录', unfinished: '结束未记录', unverified: '响应结束·未核验' };
   const number = n => known(n) ? n.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '未记录';
   const seconds = ms => known(ms) ? `${(ms / 1000).toFixed(2)} 秒` : '未记录';
+  const dollars = value => known(value) ? `$${value.toFixed(value < .01 ? 6 : value < 1 ? 4 : 2)}` : '未计';
+  function cacheRate(row) {
+    const read = row.cache_read_tokens, input = row.uncached_input_tokens;
+    return known(read) && known(input) && read + input > 0 ? read / (read + input) : null;
+  }
+  const gatewaySnapshot = snapshot => snapshot?.gateway ?? (snapshot?.scope === 'machine' ? null : snapshot);
+  function gatewayCoverage(snapshot) {
+    const data = gatewaySnapshot(snapshot);
+    if (!data?.available) return '';
+    const limit = known(data.retention_limit) ? `本次启动最多保留最近 ${number(data.retention_limit)} 条已结束调用。` : '';
+    const omitted = data.omitted > 0 ? `本次启动有 ${number(data.omitted)} 次调用因同时监测的请求达到上限而未记录。速度均值仅覆盖已记录样本。` : '';
+    return limit + omitted;
+  }
   function matchesApp(filter, app) {
     return !filter || (Array.isArray(filter) ? !filter.length || filter.includes(app) : filter === app);
   }
   function selectRows(snapshot, options = {}) {
     const mode = options.mode || 'machine';
-    const data = mode === 'gateway' ? snapshot?.gateway || (snapshot?.scope !== 'machine' ? snapshot : null) : snapshot;
+    const data = mode === 'gateway' ? gatewaySnapshot(snapshot) : snapshot;
     if (!data?.available) return { active: [], recent: [], gatewayActive: [] };
     let rows, app = options.app || '';
     if (options.sourceId && mode !== 'gateway') {
@@ -43,7 +56,7 @@
     const generating = timed.filter(row => row.phase_timing_compatible !== false && known(row.first_content_ms) && row.duration_ms > row.first_content_ms);
     const sum = (items, fn) => items.reduce((n, row) => n + fn(row), 0);
     const count = status => rows.filter(row => row.outcome === status).length;
-    return { total: rows.length, completed: count('completed'), failed: count('failed'), cancelled: count('cancelled'), interrupted: count('interrupted'), recorded: count('recorded'),
+    return { total: rows.length, completed: count('completed'), failed: count('failed'), cancelled: count('cancelled'), interrupted: count('interrupted'), recorded: count('recorded'), unverified: count('unverified'),
       firstSamples: first.length, timedSamples: timed.length, generationSamples: generating.length,
       firstMs: first.length ? sum(first, row => row.first_content_ms) / first.length : null,
       totalMs: wall.length ? sum(wall, row => row.duration_ms) / wall.length : null,
@@ -51,7 +64,7 @@
       generationTps: generating.length ? sum(generating, row => row.output_tokens) * 1000 / sum(generating, row => row.duration_ms - row.first_content_ms) : null,
       endToEndTps: timed.length ? sum(timed, row => row.output_tokens) * 1000 / sum(timed, row => row.duration_ms) : null };
   }
-  const api = { selectRows, summarize, seconds };
+  const api = { selectRows, summarize, seconds, dollars, cacheRate, gatewayCoverage };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.UsageRequestMonitor = api;
   if (typeof document === 'undefined') return;
@@ -98,7 +111,7 @@
       modelControl.replaceChildren(option('', '跟随上方模型'), ...choices.map(model => option(model, model))); modelControl.value = state.monitorModel; modelControl.dataset.choices = fingerprint;
     }
     const gateway = state.mode === 'gateway';
-    const available = gateway ? state.data?.gateway?.available ?? state.data?.available : state.data?.available;
+    const available = gateway ? gatewaySnapshot(state.data)?.available : state.data?.available;
     const coverage = state.data?.coverage || [], readable = coverage.filter(source => source.readable).length;
     nodes.push(el('p', 'ud-note', gateway
       ? '网关实时诊断只是一种补充来源，不代表整机。它不与客户端日志直接相加，避免同一调用被统计两遍。'
@@ -106,8 +119,8 @@
     if (state.error) nodes.push(el('p', 'ud-error', `${state.error}。${state.data ? '当前保留上次快照。' : ''}`));
     if (!gateway) nodes.push(el('p', 'urm-status', `来源覆盖：${readable} / ${coverage.length} 个来源读到逐次记录；${coverage.length - readable} 个来源的缺口见下表。`));
     const status = el('p', 'urm-status'); status.setAttribute('role', 'status');
-    status.textContent = !available ? state.data?.reason || '正在采集整机各来源记录…'
-      : `${state.options.paused ? '页面刷新已暂停 · ' : state.error ? '上次快照 · ' : ''}${rows.active.length} 条${gateway ? '网关调用中' : '来源未结束记录'} · 窗口内已读取 ${stats.total} 条 · 完成 ${stats.completed} · 失败 ${stats.failed} · 取消 ${stats.cancelled} · 中断 ${stats.interrupted} · 状态未记录 ${stats.recorded}${!gateway ? ` · 网关另有 ${rows.gatewayActive.length} 个实时调用` : ''}`;
+    status.textContent = !available ? (gateway ? gatewaySnapshot(state.data)?.reason || '网关监测数据暂不可用。' : state.data?.reason || '正在采集整机各来源记录…')
+      : `${state.options.paused ? '页面刷新已暂停 · ' : state.error ? '上次快照 · ' : ''}${rows.active.length} 条${gateway ? '网关调用中' : '来源未结束记录'} · 窗口内已读取 ${stats.total} 条 · 完成 ${stats.completed} · 失败 ${stats.failed} · 取消 ${stats.cancelled} · 中断 ${stats.interrupted} · 未核验 ${stats.unverified} · 状态未记录 ${stats.recorded}${!gateway ? ` · 网关另有 ${rows.gatewayActive.length} 个实时调用` : ''}`;
     nodes.push(status);
     const grid = el('div', 'ud-monitor-grid'); grid.append(
       metric('平均首内容等待', seconds(stats.firstMs), `${stats.firstSamples} 条记录保存了首内容时间`),
@@ -118,7 +131,7 @@
     for (const row of active.slice(0, 8)) nodes.push(el('p', 'urm-active', `${row.liveLabel} · ${row.app_name || row.app_id || row.provider} / ${row.model} · 已记录等待 ${seconds(row.duration_ms)}`));
     if (active.length > 8) nodes.push(el('p', 'ud-note', `另有 ${active.length - 8} 条活动观察。`));
     const scroller = el('div', 'ud-table-scroll urm-table-scroll'), table = el('table', 'ud-table urm-table'), head = el('thead'), titles = el('tr');
-    for (const title of ['记录时间', 'Agent / 来源', '提供商 / 模型', '来源状态', '首内容等待', '记录耗时', '输出 Token', '输出阶段速度', '含等待吞吐']) titles.append(el('th', '', title)); head.append(titles); table.append(head);
+    for (const title of ['记录时间', 'Agent / 来源', '提供商 / 模型', '来源状态', '费用', '新增输入', '输出 Token', '缓存命中', '首内容等待', '记录耗时', '输出阶段速度', '含等待吞吐']) titles.append(el('th', '', title)); head.append(titles); table.append(head);
     const body = el('tbody');
     for (const row of rows.recent.slice(0, state.limit)) {
       const tr = el('tr'), source = el('td'); source.append(el('strong', '', row.app_name || row.app_id || '网关'), el('small', '', row.source_name || (gateway ? '实时转发' : '本机日志')));
@@ -126,14 +139,24 @@
       const stateCell = el('td', `urm-outcome urm-${Object.hasOwn(labels, row.outcome) ? row.outcome : 'recorded'}`, labels[row.outcome] || '状态未记录');
       stateCell.append(el('small', '', known(row.status_code) ? `HTTP ${row.status_code}` : 'HTTP 状态未记录'));
       const stamp = known(row.started_at) ? new Date(row.started_at * 1000).toLocaleString('zh-CN') : row.date ? `${row.date}（仅日期）` : '时间未记录';
-      tr.append(el('td', 'ud-number', stamp), source, model, stateCell, el('td', 'ud-number', seconds(row.first_content_ms)), el('td', 'ud-number', seconds(row.duration_ms)),
-        el('td', 'ud-number', number(row.output_tokens)), el('td', 'ud-number', known(row.output_tokens_per_second) ? `${number(row.output_tokens_per_second)} tok/s` : '未记录'),
+      const rate = cacheRate(row), cost = el('td', 'ud-number');
+      cost.append(el('span', '', dollars(row.cost_usd)), el('small', '', row.cost_status === 'missing_price' ? '缺单价'
+        : row.cost_status === 'missing_usage' ? '缺 usage' : row.cost_status === 'unverified' ? '未核验' : known(row.cost_usd) ? '按当前价目估算' : '非反代记录'));
+      tr.append(el('td', 'ud-number', stamp), source, model, stateCell, cost,
+        el('td', 'ud-number', number(row.uncached_input_tokens)),
+        el('td', 'ud-number', number(row.output_tokens)), el('td', 'ud-number', known(rate) ? `${(rate * 100).toFixed(1)}%` : '未记录'),
+        el('td', 'ud-number', seconds(row.first_content_ms)), el('td', 'ud-number', seconds(row.duration_ms)),
+        el('td', 'ud-number', known(row.output_tokens_per_second) ? `${number(row.output_tokens_per_second)} tok/s` : '未记录'),
         el('td', 'ud-number', known(row.end_to_end_tokens_per_second) ? `${number(row.end_to_end_tokens_per_second)} tok/s` : '未记录')); body.append(tr);
     }
     table.append(body); scroller.append(table); nodes.push(scroller);
-    if (available && !rows.recent.length) nodes.push(el('p', 'ud-note', '当前筛选没有读到可定位的记录，不代表整机没有调用。可切换“全部已读取”查看缺少秒级时间的数据，并检查来源覆盖。'));
+    if (available && !rows.recent.length) nodes.push(el('p', 'ud-note', gateway
+      ? '当前筛选范围内没有已记录的网关调用。'
+      : '当前筛选没有读到可定位的记录，不代表整机没有调用。可切换“全部已读取”查看缺少秒级时间的数据，并检查来源覆盖。'));
     const sampled = state.data?.sampled_at;
-    nodes.push(el('p', 'ud-note', `显示 ${Math.min(rows.recent.length, state.limit)} / ${rows.recent.length} 条已读取记录。${known(sampled) ? `本地数据采集于 ${new Date(sampled * 1000).toLocaleString('zh-CN')}；` : ''}后台约15秒检查，日志落盘可能滞后。逐次显示索引最多 ${state.data?.retention_limit || 3000} 条、每源 ${state.data?.per_source_limit || 400} 条，历史总量仍按完整日志汇总。缺少时间、状态、output 或计时不会补零；失败和未核验记录不参加速度均值。`));
+    const coverageNote = gateway ? gatewayCoverage(state.data)
+      : `${known(sampled) ? `本地数据采集于 ${new Date(sampled * 1000).toLocaleString('zh-CN')}。` : ''}后台定期检查${known(state.data?.local_poll_seconds) ? "（约 " + state.data.local_poll_seconds + " 秒）" : ""}，日志落盘可能滞后。逐次显示索引最多 ${state.data?.retention_limit || 3000} 条、每源 ${state.data?.per_source_limit || 400} 条，历史总量仍按完整日志汇总。`;
+    nodes.push(el('p', 'ud-note', `显示 ${Math.min(rows.recent.length, state.limit)} / ${rows.recent.length} 条已读取记录。${coverageNote}缺少时间、状态、output、单价或计时不会补零。费用只对驾驶舱反代、上游回报 usage 且价格匹配的请求显示；失败和未核验记录不参加速度均值。`));
     if (!gateway) nodes.push(sourceCoverage());
     target.replaceChildren(...nodes); scroller.scrollLeft = scroll.x; scroller.scrollTop = scroll.y;
   }
