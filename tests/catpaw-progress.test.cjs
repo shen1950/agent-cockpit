@@ -136,5 +136,19 @@ console.log('PASS: srcTxt 把 partial 标成「服务端实时（明细不全）
   assert.doesNotMatch(list.textContent, /已用 0/);
   // 悬停说明要说清"用量官方没给"，不能让人以为这条是 0
   assert.match(bars[0].attrs.title, /用量官方没给/);
+
+  const group = astudio.quota.groups[0];
+  group.official_pool = true;
+  Object.assign(group.items[0], { left: 100, used: 0 });
+  vm.runInContext('renderQuotaDetail()', ctx);
+  assert.match(ids.get('qm-sum').textContent, /官方余额 848 积分（2 笔剩余待核）/);
+  assert.doesNotMatch(ids.get('qm-sum').textContent, /合计剩 100 积分/);
+  group.items = [group.items[0]];
+  vm.runInContext('renderQuotaDetail()', ctx);
+  assert.match(ids.get('qm-sum').textContent, /官方余额 848 积分/);
+  group.items = [];
+  vm.runInContext('renderQuotaDetail()', ctx);
+  assert.match(ids.get('qm-sum').textContent, /官方余额 848 积分，未读到有效期内的逐笔明细/);
+
 }
 console.log('PASS: 逐笔用量未知时留空槽（不消失、也不宣称已用 0）。');

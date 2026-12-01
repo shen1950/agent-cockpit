@@ -625,16 +625,18 @@ pub fn home_state(proxy: &Proxy) -> Value {
                     "name": g["name"].as_str().unwrap_or("其他").to_string(),
                     "unit": g["unit"].as_str().unwrap_or("credits").to_string(),
                     "scope": g["scope"].as_str().unwrap_or("").to_string(),
-                    "left": if dead_n > 0 && items.iter().filter(|it| it["expired"] != true).all(|it| it["left"].is_number()) {
+                let official_pool = g["official_pool"] == true;
+                    "official_pool": official_pool,
+                    "left": if !official_pool && dead_n > 0 && items.iter().filter(|it| it["expired"] != true).all(|it| it["left"].is_number()) {
                         Some(live_left)
                     } else { g["left"].as_f64() },
-                    "all_expired": dead_n > 0 && live_n == 0,
+                    "all_expired": dead_n > 0 && live_n == 0 && (!official_pool || g["left"].as_f64() == Some(0.0)),
                     "total": g["total"].as_f64(),
                     "used": g["used"].as_f64(),
                     "live_count": live_n,
                     "expired_count": dead_n,
                     "usable_count": usable_n,
-                    "live_left": live_left,
+                    "live_left": if official_pool { g["left"].as_f64() } else { Some(live_left) },
                     "expires": nearest.clone(),
                     "manual_expires_on": group_manual_date,
                     "expires_left": nearest_left,

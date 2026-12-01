@@ -6017,52 +6017,33 @@ def _iso_ms(s):
 
 
 def _astudio_allocate(grants, debits, now_ms):
-    """把消耗流水摊派到每个积分包上，算出逐包剩余（厂商自己不给这个数）。
-
-    厂商的「获得明细」只给每个包发了多少、各自什么时候到期；消耗明细里
-    deductions[] 只带 {amount, asset_code}，**不带 grantId**——所以「哪一笔消耗
-    扣的是哪个包」官方没讲。本函数按**先到期先扣（FEFO）**摊派，并当场用官方
-    余额自证：对不上就返回 None，界面继续显示「官方只给了获得数」，绝不显示假数。
-
-    FEFO 不是猜的，有一条可证伪的判据（实测 2026-11-01）：
-      官方 balance 给了 activityNextExpireTime = 「下一个还有余额的包」的到期时间。
-      按 FEFO 摊派后推出来的值是 2026-11-09T00:16:04，与官方**精确到秒一致**；
-      按 FIFO（先到账先扣）推出来的是 2026-11-03T00:01:08，差 6 天。
-      也就是说厂商确实是先扣快到期的那个包。
-
-    扣款按「消耗发生那一刻」判断包的生死，而不是按「现在」：
-      - 消耗时包还活着（到期时间晚于消耗时间）：照扣，哪怕它随后才到期作废。
-        实测 2026-10-31 那批 757 分扣的是 10-02 到账、11-02 到期的包——
-        消耗发生时它们都还没过期，随后才作废，这样摊才对得上官方 8343。
-      - 消耗时包已过期（到期时间不晚于消耗时间）：跳过。过期那一刻没用完的
-        余额已被官方作废、且不记进消耗流水，这笔钱再也扣不到；若仍把它当成
-        「还能扣的钱」，会把本该扣在活包上的消耗错扣到死包上，活包剩余虚高。
-        真机 2026-11-13 通用档差 +18 正是这个：11 个过期包共作废 18 分。
-
-    过期作废：官方余额只算**没过期**的包（实测星火档流水净额 61162，
-    官方余额 35000，差额 26162 正是已过期那几包被作废掉的）。
-    流水里没有任何 EXPIRE 记录，所以作废这件事只能靠 expireTime 判定。
-
-    grants:  逐笔获得（键名与生产侧一致：asset/total/_exp_ms/_grant_ms）
-    debits: 逐笔消耗（沿用原厂字段：assetCode/amount/_use_ms）
-    返回: {包下标: {"left": 剩余, "used": 已用}}，对不上账返回 None。
-    """
-    # 按到期时间排（同到期再按到账时间），这就是 FEFO 的扣减顺序
+    """按扣款时刻重放 FEFO，同时用流水余额检查是否漏记了影响分配的事件。"""
     order = sorted(
         range(len(grants)),
         key=lambda i: (grants[i].get("_exp_ms") or 0, grants[i].get("_grant_ms") or 0))
     left = {i: _f(grants[i].get("total")) for i in range(len(grants))}
     used = {i: 0.0 for i in range(len(grants))}
 
-    spends = []
+    issues = {}
+    events = {}
+    for i, g in enumerate(grants):
+        asset = g["asset"]
+        stamp = g.get("_grant_ms") or 0
+        if not stamp or stamp > now_ms or not g.get("_exp_ms") or left[i] <= 0:
+            issues.setdefault(asset, "发放记录的金额或有效期不完整")
+        events.setdefault((stamp, asset), []).append((0, g.get("_after")))
     for d in debits:
+        stamp, asset = d.get("_use_ms") or 0, d.get("assetCode") or ""
         amt = _f(d.get("amount"))
-        if amt <= 0:
+        if not stamp or stamp > now_ms or amt <= 0 or d.get("operation", "CONSUME") != "CONSUME":
+            issues.setdefault(asset, "消费记录的金额、类型或时间异常")
             continue
-        spends.append((d.get("_use_ms") or 0, d.get("assetCode") or "", amt))
-    spends.sort()
+        events.setdefault((stamp, asset), []).append((amt, d.get("balanceAfter")))
 
-    for t_ms, asset, amt in spends:
+    for (t_ms, asset), entries in sorted(events.items()):
+        if any(value == 0 for value, _ in entries) and any(value > 0 for value, _ in entries):
+            issues.setdefault(asset, f"{dt_text_full(t_ms)} 同时到账与扣款，缺少事件顺序")
+        amt = sum(value for value, _ in entries)
         need = amt
         for i in order:
             if need <= 0:
@@ -6079,51 +6060,53 @@ def _astudio_allocate(grants, debits, now_ms):
             left[i] -= take
             used[i] += take
             need -= take
-        # need > 0 意味着扣不完（余额与流水对不上），交由调用方的对账去发现
-
-    return {"left": left, "used": used}
+        if need > 0.000001:
+            issues.setdefault(asset, f"{dt_text_full(t_ms)} 消费超出当时可用积分 {need:g}")
+        # 同秒多笔缺少可靠顺序，不能把中间余额与整秒的期末余额相比较。
+        if len(entries) == 1 and entries[0][1] is not None:
+            balance = sum(left[i] for i in order
+                          if grants[i]["asset"] == asset
+                          and (grants[i].get("_grant_ms") or 0) <= t_ms < (grants[i].get("_exp_ms") or 0))
+            official = _f(entries[0][1])
+            if abs(balance - official) > 0.000001:
+                issues.setdefault(asset, f"{dt_text_full(t_ms)} 流水重放 {balance:g}，官方 {official:g}")
+    return {"left": left, "used": used, "issues": issues}
 
 
 def _astudio_verify_alloc(grants, alloc, asset, official_balance, now_ms):
-    """拿推算结果和官方余额对账。对得上才算数，对不上返回 False。
-
-    官方余额只算没过期的包（过期的已作废），所以这里也只加没过期那部分。
-    """
-    if not alloc:
+    if not alloc or asset in alloc["issues"] or official_balance is None:
         return False
-    total = 0.0
-    for i, g in enumerate(grants):
-        if (g.get("asset") or "") != asset:
-            continue
-        exp = g.get("_exp_ms") or 0
-        if exp and exp <= now_ms:
-            continue          # 已过期，官方余额里没有它
-        total += alloc["left"].get(i, 0.0)
-    return abs(total - _f(official_balance)) < 0.01
+    balance = sum(alloc["left"][i] for i, g in enumerate(grants)
+                  if g["asset"] == asset and g["_grant_ms"] <= now_ms < g["_exp_ms"])
+    return abs(balance - _f(official_balance)) < 0.000001
 
 
-def _astudio_batch_reconciles(grants, asset, official_balance, now_ms):
-    """当前这批（未过期）自己算不算得平。
-
-    判据：这批的发放额 ≥ 官方余额，且差额是正数（说明确实用掉了一部分）。
-    能成立就说明「这批发放额 − 余额 = 已用」这个关系没问题，逐包减法可以照做。
-
-    为什么单独加这一条：厂商的 activityTotal/activityBalance 只描述当前这批，
-    而历史消耗可能早已把**另一批（已过期）**包扣光。这时拿全量流水做 FEFO，
-    会推成「未过期还剩 4,100」而官方余额 848——两批钱不在同一个池子里，
-    不是扣错了，是判据用错了对象（2026-11-26 真机）。
-    """
-    total = 0.0
-    for g in grants:
-        if (g.get("asset") or "") != asset:
-            continue
-        exp = g.get("_exp_ms") or 0
-        if exp and exp <= now_ms:
-            continue
-        total += _f(g.get("total"))
-    bal = _f(official_balance)
-    # 发放额得够得上余额；且「已用」不该超过发放额本身
-    return total > 0 and 0 <= bal <= total + 0.01
+def _astudio_flow(get, direction):
+    rows, expected, seen_pages = [], None, set()
+    for page in range(1, 21):
+        data, err = get(ASTUDIO_DETAILS_URL, {"direction": direction, "pageNum": page, "pageSize": 100})
+        if err or not isinstance(data, dict):
+            return rows, err or "流水返回格式异常"
+        batch = data.get("items")
+        if not isinstance(batch, list) or any(not isinstance(r, dict) for r in batch):
+            return rows, "流水列表格式异常"
+        try:
+            total = int(data["total"])
+        except (KeyError, ValueError, TypeError):
+            return rows, "缺少流水总数"
+        if expected is not None and total != expected:
+            return rows, "读取期间流水总数发生变化"
+        expected = total
+        signature = json.dumps(batch, sort_keys=True) if page > 1 or total > len(batch) else ""
+        if batch and signature in seen_pages:
+            return rows, "流水分页重复"
+        seen_pages.add(signature)
+        rows.extend(batch)
+        if len(rows) == total:
+            return rows, None
+        if not batch or len(rows) > total:
+            break
+    return rows, f"流水不完整（已读 {len(rows)} / {expected}）"
 
 
 def _astudio_candidates(profile=None):
@@ -6220,86 +6203,29 @@ def astudio_credit(profile=None, live=True):
     # 逐笔获得明细：厂商的「获得明细」表就是这张，一笔一行、各自一个到期时间。
     # 它**不给逐笔剩余**（DEBIT 的 deductions 只带金额与资产码、不带 grantId），
     # 所以 left 一律留 None——按"用完 0"画会凭空造出一堆红色已过期。
-    grants, gnote, page = [], None, 1
-    while page <= 20:
-        det, derr = get(ASTUDIO_DETAILS_URL,
-                        {"direction": "CREDIT", "pageNum": page, "pageSize": 100})
-        if det is None:
-            gnote = derr
-            break
-        for it in det.get("items") or []:
-            if not isinstance(it, dict):
-                continue
-            asset = it.get("assetCode") or "GENERAL_POINTS"
-            entry = (ASTUDIO_ENTRY.get(asset) or {}).get(it.get("sourceType") or "") or ""
-            grants.append({
-                "asset": asset,
-                "label": it.get("reason") or (it.get("sourceType") or "积分入账"),
-                "total": it.get("amount"), "used": None, "left": None,
-                "expires_on": dt_text(_iso_ms(it.get("expireTime"))),
-                "ms": _iso_ms(it.get("expireTime")),
-                "unit": "积分", "detail": entry,
-                # 摊派用的内部字段（下面对外输出时会剔掉）
-                "_exp_ms": _iso_ms(it.get("expireTime")),
-                "_grant_ms": _iso_ms(it.get("createTime")),
-            })
-        if len(det.get("items") or []) < int(det.get("total") or 0):
-            page += 1
-        else:
-            break
+    credits, gnote = _astudio_flow(get, "CREDIT")
+    grants = []
+    for it in credits:
+        asset = it.get("assetCode") or "GENERAL_POINTS"
+        entry = (ASTUDIO_ENTRY.get(asset) or {}).get(it.get("sourceType") or "") or ""
+        grants.append({
+            "asset": asset, "_after": it.get("balanceAfter"), "_source": it.get("sourceType"),
+            "label": it.get("reason") or (it.get("sourceType") or "积分入账"),
+            "total": it.get("amount"), "used": None, "left": None,
+            "expires_on": dt_text_full(_iso_ms(it.get("expireTime"))) if it.get("expireTime") else EXPIRY_UNKNOWN,
+            "ms": _iso_ms(it.get("expireTime")),
+            "unit": "积分", "detail": entry,
+            # 摊派用的内部字段（下面对外输出时会剔掉）
+            "_exp_ms": _iso_ms(it.get("expireTime")),
+            "_grant_ms": _iso_ms(it.get("createTime")),
+        })
 
+    debits, dnote = _astudio_flow(get, "DEBIT")
+    for it in debits:
+        it["_use_ms"] = _iso_ms(it.get("createTime"))
     now_ms = int(time.time() * 1000)
-
-    # 逐笔剩余：官方只给「每个包发了多少」，不给「这个包还剩多少」。
-    # 消耗明细是另一条接口（direction=DEBIT），它给每笔消耗的时间与金额，
-    # 但 deductions[] 不带 grantId，扣的是哪个包官方没说。这里按先到期先扣摊派，
-    # 并用官方余额对账：对不上就整批退回「只给获得数」，不显示推算出来的数。
-    debits, dnote = [], None
-    dpage = 1
-    while dpage <= 20:
-        det, derr = get(ASTUDIO_DETAILS_URL,
-                        {"direction": "DEBIT", "pageNum": dpage, "pageSize": 100})
-        if det is None:
-            dnote = derr
-            break
-        for it in det.get("items") or []:
-            if not isinstance(it, dict):
-                continue
-            it = dict(it)
-            it["_use_ms"] = _iso_ms(it.get("createTime"))
-            debits.append(it)
-        if len(det.get("items") or []) < int(det.get("total") or 0):
-            dpage += 1
-        else:
-            break
-
-    alloc = _astudio_allocate(grants, debits, now_ms) if debits else None
-    # 逐档对账：官方余额只算没过期的包，推算也得对得上才敢显示
-    alloc_ok = {}
-    alloc_mode = {}
-    if alloc:
-        for asset in ASTUDIO_ASSET:
-            if asset == "GENERAL_POINTS":
-                obal = (data.get("memberBalance", 0) + data.get("activityBalance", 0)
-                        + data.get("buyBalance", 0))
-            else:
-                obal = data.get("sparkTotalBalance") or 0
-            # 两种口径分开判，别混成一个布尔：
-            #   ① exact  —— 全量流水 FEFO 摊派的未过期剩余，与官方余额精确一致。
-            #               成立就照旧用摊派结果（厂商历史消耗正好能解释这个数）。
-            #   ② batch  —— 全量摊派推不出官方余额，但「这批发放额 − 余额」能被
-            #               逐包减法扣平。2026-11-26 真机就是这种：历史消耗早把
-            #               **已过期**那批（含 1024 狂欢 5,000）扣光了，未过期这 32 笔
-            #               一分没动，摊派推成 4,100 而官方 848——两批钱不在同一池子。
-            #               这时改用「逐包减法」：从最早到期开始扣，扣到剩官方余额为止。
-            exact = _astudio_verify_alloc(grants, alloc, asset, obal, now_ms)
-            batch = (not exact) and _astudio_batch_reconciles(
-                grants, asset, obal, now_ms)
-            alloc_ok[asset] = exact or batch
-            alloc_mode[asset] = "exact" if exact else ("batch" if batch else "")
-            if not alloc_ok[asset]:
-                break
-
+    alloc = _astudio_allocate(grants, debits, now_ms)
+    issues = {}
     groups = []
     for asset, (gname, scope) in ASTUDIO_ASSET.items():
         if asset == "GENERAL_POINTS":
@@ -6312,81 +6238,50 @@ def astudio_credit(profile=None, live=True):
         gt, gr = _f(gt), _f(gr)
         items = [g for g in grants if g["asset"] == asset]
         live_usable = [g for g in items if g["ms"] > now_ms]
-        if gt <= 0 and not items:
+        if gt <= 0 and gr <= 0 and not items:
             continue        # 这一档这个账号压根没有，别摆一行 0 出来
-        # 逐包剩余：只有对过账的那一档才给数
-        if alloc and alloc_ok.get(asset) and alloc_mode.get(asset) == "exact":
-            for i, g in enumerate(grants):
-                if g["asset"] != asset:
-                    continue
-                left_v = alloc["left"].get(i, 0.0)
-                used_v = alloc["used"].get(i, 0.0)
-                # 过期那一刻还没花掉的部分被官方作废（流水里不记 EXPIRE，作废不记流水）。
-                # 以前把这部分并进 used，进度条就画成满格——等于宣称这一包全用完了，
-                # 而她明明记得"没用完就过期了"。现在分开记：used 只放真实消耗，
-                # 作废的剩余单独标 voided，明细里写「过期作废 N」。
-                voided_v = 0.0
-                if g["ms"] and g["ms"] <= now_ms:
-                    voided_v = left_v
-                g["left"] = round(left_v, 3)
-                g["used"] = round(used_v, 3)
-                if voided_v:
-                    g["voided"] = round(voided_v, 3)
-        elif gt > 0 and gr >= 0 and live_usable:
-            # 对账没过：把「未过期」与「已过期」当成两个池子各算各的。
-            #
-            # 为什么必须拆两个池子（2026-11-28 用户报的 bug）：
-            #   早先拿全量流水做一次 FEFO，把 7,155 全扣在已过期那批头上，
-            #   未过期这批一分没动（推成 4,100）；后来又改成「未过期这批按
-            #   发放额−余额 逐包减」，两套数各算一遍 → 同一笔消耗被记了两遍
-            #   （已用 7,155 + 3,052 = 10,207，而实际只花了 7,155）。
-            #   表现就是：11-27、11-28 到期的两笔显示「已用 0 / 作废 100」，
-            #   可她明明记得用完了——钱被重复记到别的包上了。
-            #
-            # 正确拆法（两侧都必须自洽，且加起来等于总消耗）：
-            #   未过期池：已用 = 本池发放额 − 官方余额，从**最早到期**开始扣
-            #             （厂商先扣快到期的，这是它的 FEFO）
-            #   已过期池：已用 = 总消耗 − 未过期池已用，从**最晚到期**开始扣
-            #             （FEFO 剩下的就是排在最后、还没来得及扣的那些；
-            #              反过来从最早到期扣，会让"刚过期的那笔"显示一分没用，
-            #              与用户"我早就用完了"的记忆直接冲突）
-            #   两池已用相加 = 总消耗，不重不漏；各池发放 − 已用 = 剩余/作废。
-            live_sorted = sorted(live_usable, key=lambda g: (g.get("ms") or 0, g.get("_grant_ms") or 0))
-            live_used_total = max(0.0, gt - gr)
-            need = live_used_total
-            for g in live_sorted:
-                amt = _f(g.get("total"))
-                take = min(need, amt)
-                g["left"] = round(amt - take, 3)
-                g["used"] = round(take, 3)
-                need -= take
-                # 这里**不标 used_est**：这个「已用」是从厂商的消耗流水逐笔扣出来的，
-                # 加总与官方余额精确相等，属于算出来的实数，不是拍脑袋估的。
-                # 标「推算」只会让人以为这数不可信（2026-11-26 用户反馈）。
-
-            # 已过期池：总消耗减去未过期池已用，剩下的就是这批花掉的
-            dead_items = [g for g in items if g.get("ms") and g["ms"] <= now_ms]
-            if dead_items:
-                consumed_all = sum(_f(d.get("amount")) for d in (debits or [])
-                                   if (d.get("assetCode") or "") == asset)
-                dead_used_total = max(0.0, consumed_all - live_used_total)
-                need = dead_used_total
-                for g in sorted(dead_items, key=lambda x: (x.get("ms") or 0,
-                                                          x.get("_grant_ms") or 0),
-                                reverse=True):
-                    amt = _f(g.get("total"))
-                    take = min(need, amt)
-                    g["used"] = round(take, 3)
-                    g["left"] = round(amt - take, 3)
-                    need -= take
-                    # 过期那一刻没花完的，被官方作废：单独标出来，别混进"已用"
-                    if g["left"] > 0:
-                        g["voided"] = g["left"]
+        expiry_fields = (("activity", "member", "buy") if asset == "GENERAL_POINTS"
+                         else ("sparkActivity", "sparkMember"))
+        official_expiries = [_iso_ms(data.get(field + "NextExpireTime")) for field in expiry_fields
+                             if _f(data.get(field + "Balance")) > 0]
+        next_expiry = min(official_expiries) if official_expiries and all(official_expiries) else 0
+        exact = not (gnote or dnote) and _astudio_verify_alloc(grants, alloc, asset, gr, now_ms)
+        activity_cutoff = _iso_ms(data.get("activityNextExpireTime")) if asset == "GENERAL_POINTS" else 0
+        if exact and activity_cutoff > now_ms and _f(data.get("activityBalance")) > 0:
+            replay_expiry = min((g["ms"] for i, g in enumerate(grants)
+                                 if g["asset"] == asset and g["_source"] == "ACTIVITY"
+                                 and g["ms"] > now_ms and alloc["left"][i] > 0), default=0)
+            if replay_expiry != activity_cutoff:
+                exact = False
+                alloc["issues"][asset] = "重放的活动包最近到期时间与官方不一致"
+        if not exact:
+            issues[asset] = alloc["issues"].get(asset, "流水合计与当前官方余额未对上")
+        anchors = [g for g in live_usable if g["_source"] == "ACTIVITY" and g["ms"] == activity_cutoff]
+        anchor_grant = anchors[0]["_grant_ms"] if len(anchors) == 1 and not gnote else 0
+        for i, g in enumerate(grants):
+            if g["asset"] != asset:
+                continue
+            g["expired"] = bool(g["ms"] and g["ms"] <= now_ms)
+            if exact:
+                g["used"] = round(alloc["used"][i], 3)
+                g["left"] = round(alloc["left"][i], 3)
+                if g["ms"] and g["ms"] <= now_ms and g["left"] > 0:
+                    g["voided"] = g["left"]
+            elif (g["_source"] == "ACTIVITY" and asset == "GENERAL_POINTS"
+                  and g["_grant_ms"] and g["_grant_ms"] <= now_ms < g["ms"]
+                  and activity_cutoff > now_ms
+                  and _f(data.get("activityBalance")) > 0):
+                # 官网明确给出仍有余额的最早活动包；比它先到期且仍有效的活动包已用完。
+                if g["ms"] < activity_cutoff:
+                    g["used"], g["left"] = g["total"], 0.0
+                elif anchor_grant and g["_grant_ms"] > anchor_grant and g["ms"] > activity_cutoff:
+                    # 它到账时更早到期的活动包已经存在，该包至今仍有余额。
+                    g["used"], g["left"] = 0.0, g["total"]
         groups.append({"name": gname, "scope": scope, "unit": "积分",
-                       "total": gt, "used": max(gt - gr, 0.0), "remaining": gr,
-                       "expiresAt": min((g["ms"] for g in live_usable), default=0),
+                       "official_pool": True, "total": gt, "used": max(gt - gr, 0.0), "remaining": gr,
+                       "expiresAt": next_expiry or min((g["ms"] for g in live_usable if g.get("left") != 0), default=0),
                        "items": [{**{k: v for k, v in g.items()
-                                     if k not in ("asset", "ms", "_exp_ms", "_grant_ms")},
+                                     if k not in ("asset", "ms", "_exp_ms", "_grant_ms", "_after", "_source")},
                                   # 每一笔什么时候到账（流水 createTime）：界面上那枚小标签。
                                   # 给**完整时刻**（厂商给到秒就保留到秒），不要截成 [:10] ——
                                   # 同一天签到的几笔光看日期分不出先后。
@@ -6425,12 +6320,8 @@ def astudio_credit(profile=None, live=True):
     elif dnote:
         out["live_error"] = f"逐笔消耗明细没读到（{dnote}），逐包剩余算不出来"
         out["source"] = "partial"
-    elif alloc and not all(alloc_ok.values()):
-        bad = [a for a, ok in alloc_ok.items() if not ok]
-        # 摊派对不上账时**余额本身是对的**（就是上面 balance 接口那个数），
-        # 错的只是"这笔钱分到哪个包"。这不是读取失败，不该触发旧缓存警告。
-        out["live_error"] = ("逐包剩余是按「先到期先扣」推算的，与官方余额没对上"
-                             f"（{'、'.join(bad)}），所以没显示逐包剩余")
+    elif issues:
+        out["live_error"] = "；".join(f"{ASTUDIO_ASSET[a][0]}：{msg}" for a, msg in issues.items())
         out["source"] = "partial"
     return out
 
@@ -9746,6 +9637,8 @@ def credit_groups(buckets, now=None):
         if used_known is False:
             u = 0.0
             g["used_known"] = False
+        if q.get("official_pool"):
+            b["official_pool"] = True
         else:
             u = _f(b.get("used")) or max(0.0, t - r)
         # 厂商给的「历次发放累加」：与「当前余额」分开存，界面能区分口径
@@ -9756,11 +9649,11 @@ def credit_groups(buckets, now=None):
         g["left"] += r
         g["used"] += u
         items = b.get("items")
-        if not items:
+        if not items and not g.get("official_pool"):
             items = [{"label": b.get("pool") or name, "total": t, "used": u, "left": r,
                       "expires_on": b.get("expires") or EXPIRY_UNKNOWN,
                       "unit": b.get("unit") or "credits", "detail": ""}]
-        for it in items:
+        for it in items or []:
             it = dict(it)
             it["pool"] = b.get("pool") or name
             g["items"].append(it)
@@ -9791,12 +9684,12 @@ def credit_groups(buckets, now=None):
         full = bool(live) and all(i.get("total") is not None and i.get("left") is not None
                                   for i in live)
         g_total, g_left, g_used = g["total"], g["left"], g["used"]
-        if not live:
+        if not live and not g.get("official_pool"):
             # 整档全部过期：可用余额必须是 0。厂商档级汇总里的 remaining 是
             # 过期那一刻的剩余（已经作废），继续摆着就是"剩 80 却一分用不了"
             # （2026-11-17 隔离复现的第三项）。总额/已用保留历史口径不变。
             g_left = 0.0
-        if full:
+        if full and not g.get("official_pool"):
             g_total = round(sum(_f(i.get("total")) for i in live), 4)
             g_left = round(sum(_f(i.get("left")) for i in live), 4)
             vals = [i.get("used") for i in live if i.get("used") is not None]
@@ -9811,7 +9704,7 @@ def credit_groups(buckets, now=None):
                 # used_known 是"厂商有没有直接给已用"的标记；full 分支下已用是
                 # 用真发放额与真剩余算出来的，可以上界面，别再整行藏起来
                 g["used_known"] = True
-        elif live and any(i.get("total") is None for i in live):
+        elif not g.get("official_pool") and live and any(i.get("total") is None for i in live):
             # 逐笔**发放额**缺失（妙手的「套餐包」只给规格、不给本期发放）：
             # 这时候分母不可信，宁可报"没给总额"，也别画出倒挂的比例。
             #
@@ -9828,8 +9721,10 @@ def credit_groups(buckets, now=None):
         g.update({
             "live_count": len(live),
             "expired_count": len(dead),
+        if b.get("official_pool"):
+            g["official_pool"] = True
             "usable_count": len(usable),
-            "live_left": r4(sum(known_left) if known_left else g_left),
+            "live_left": r4(g_left if g.get("official_pool") or not known_left else sum(known_left)),
             "expires": exp_dates[0] if exp_dates else EXPIRY_UNKNOWN,
             "left": r4(g_left), "total": r4(g_total),
             "used": r4(g_used),
@@ -9840,8 +9735,8 @@ def credit_groups(buckets, now=None):
             dl_ = [i.get("left") for i in dead if i.get("left") is not None]
             du_ = [i.get("used") for i in dead if i.get("used") is not None]
             g["expired_total"] = round(sum(_f(v) for v in dt_), 4) if dt_ else None
-            g["expired_left"] = round(sum(_f(v) for v in dl_), 4) if dl_ else None
-            g["expired_used"] = round(sum(_f(v) for v in du_), 4) if du_ else None
+            g["expired_left"] = round(sum(_f(v) for v in dl_), 4) if dl_ and (not g.get("official_pool") or len(dl_) == len(dead)) else None
+            g["expired_used"] = round(sum(_f(v) for v in du_), 4) if du_ and (not g.get("official_pool") or len(du_) == len(dead)) else None
         return g
 
     groups = [finalize(merged.pop(n)) for n in GROUP_ORDER if merged.get(n)]
@@ -10258,7 +10153,7 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
             it["expired"] = it.get("expired") is True or _exp_is_past(it.get("expires_on"), now)
         live = [i for i in items if not i.get("expired")]
         g["items"] = items
-        if items and not live:
+        if items and not live and not g.get("official_pool"):
             g.update(left=0, live_left=0, total=0, used=0, usable_count=0, all_expired=True)
         g["live_count"] = len(live)
         g["expired_count"] = len(items) - len(live)
@@ -10299,6 +10194,20 @@ def _ledger_item(rec, gname, unit=None):
         "total": rec.get("total"), "used": rec.get("used"),
         "left": rec.get("left"), "unit": rec.get("unit") or unit,
         "expires_on": str(rec.get("expires_on") or ""),
+            elif product == "astudio":
+                rec.pop("voided", None)
+            if product == "astudio":
+                # 只延续本版核实过的终态；旧算法的作废/已用绝不能跨版本回填。
+                settled = rec.get("astudio_settled")
+                if it.get("used") is not None and it.get("left") is not None:
+                    if it.get("expired") or (it["left"] == 0 and it["used"] == it.get("total")):
+                        rec["astudio_settled"] = {k: it.get(k) for k in ("used", "left", "voided")}
+                    else:
+                        rec.pop("astudio_settled", None)
+                elif settled and it.get("total") == settled["left"] + settled["used"]:
+                    for k, v in settled.items():
+                        if v is not None:
+                            it[k] = rec[k] = v
         # 这一笔哪天被扣光；自然到期 / 厂商没给就是空串（界面写 ——）
         "ended_on": str(rec.get("ended_on") or ""),
         "detail": "台账记录 · 厂商已不再返回这一笔",
@@ -10385,6 +10294,8 @@ def _ci_req(url, headers, body=None, timeout=15, tag="", tries=2):
                 full = e.read().decode("utf-8", "replace")
             except Exception:       # noqa: BLE001
                 full = ""
+    if rec.get("product") == "astudio" and not rec.get("astudio_settled"):
+        rec = {k: v for k, v in rec.items() if k not in ("used", "left", "voided")}
             txt = full[:150]
             CI_RAW.append({"tag": tag, "url": url, "err": f"HTTP {e.code} {txt}".strip()})
             # 这类网关会把业务结论放在 4xx 的正文里（WorkBuddy 用 HTTP 400 回

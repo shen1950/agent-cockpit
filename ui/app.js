@@ -3485,17 +3485,19 @@ function renderQuotaDetail() {
     // 已过期那一堆：剩余已经没有意义（官方作废了），要说的是"用掉多少、剩多少作废"
     sum.append([
       `${shown.length} 笔`,
-      sumTotal != null ? `共获得 ${nfmt(sumTotal)} ${gu}` : '',
-      sumUsed != null ? `${deadTab && snapshots.length ? '已记录用量' : '用掉'} ${nfmt(sumUsed)} ${gu}` : '',
+      official && g.total != null ? `共获得 ${nfmt(g.total)} ${gu}` : sumTotal != null ? `共获得 ${nfmt(sumTotal)} ${gu}` : '',
+      official && g.used != null ? `用掉 ${nfmt(g.used)} ${gu}`
+        : sumUsed != null ? `${partialUsed || (deadTab && snapshots.length) ? '已记录用量' : '用掉'} ${nfmt(sumUsed)} ${gu}` : '',
       sumVoided != null && deadTab ? `${settlements.length < summable.length ? '已知作废' : '过期作废'} ${nfmt(sumVoided)} ${gu}` : '',
       deadTab && snapshots.length ? `${snapshots.length} 笔仅有过期前记录` : '',
-      sumLeft != null && !deadTab ? `合计剩 ${nfmt(sumLeft)} ${gu}` : '',
+      official && g.left != null ? `官方余额 ${nfmt(g.left)} ${gu}${partialLeft ? `（${summable.length - lefts.length} 笔剩余待核）` : ''}`
+        : sumLeft != null && !deadTab ? `${partialLeft ? '已知剩余' : '合计剩'} ${nfmt(sumLeft)} ${gu}` : '',
       // 逐笔全都没有剩余时说什么，要分两种：
       //   · 这一档**有**官方余额（AStudio 这种，厂商只给发放额、剩余要摊派，
       //     摊派对不上账时逐笔一律不给）→ 说清"逐笔不给、看上面那个官方数"，
       //     别写成"没有一笔给出剩余"——卡片上明明写着「剩 849」，两句话打架。
       //   · 这一档也没有官方余额 → 才是真的没数。
-      sumLeft == null && !deadTab
+      sumLeft == null && !deadTab && !(official && g.left != null)
         ? (g.left != null
           ? `逐笔剩余未给出（厂商只给发放额，这一档按官方余额 ${nfmt(g.left)} ${gu} 显示）`
           : '这一堆没有一笔给出剩余')
@@ -3507,7 +3509,7 @@ function renderQuotaDetail() {
     ].filter(Boolean).join(' · '));
   } else {
     sum.textContent = qdetail.tab === 'live'
-      ? '这一档已经没有在效期内的积分了'
+      ? (g.official_pool && g.left > 0 ? `官方余额 ${nfmt(g.left)} ${gu}，未读到有效期内的逐笔明细` : '这一档已经没有在效期内的积分了')
       // 空态要把"以后会留"说清楚：Qoder 的包过期即从官网消失，用户看到
       // "还没有过期的笔"会以为驾驶舱也不留，其实台账从装上起每笔都记着。
       : '还没有过期的笔。台账已经在记这一档的每一笔，到期后不会随厂商删除而消失';
@@ -3537,6 +3539,9 @@ function renderQuotaDetail() {
     const gdate = gtag ? gtag.slice(0, 19) : '';
     // 到账时间分三种来源，说法不能混：厂商给的才是「到账」；规则推算的标「约」；
     // 台账首次见到的时刻只是「首次记录」——把早已有的包写成刚到账就是撒谎。
+    const official = g.official_pool && !deadTab;
+    const partialLeft = lefts.length < summable.length;
+    const partialUsed = useds.length < summable.length;
     const gsrc = it.granted_src || '';
     const gtxt = gsrc === 'first_seen' ? `${gdate} 首次记录`
       : gsrc === 'effective' ? `${gdate} 生效`
