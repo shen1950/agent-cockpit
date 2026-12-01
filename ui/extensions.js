@@ -249,7 +249,14 @@ function renderAgentExtensions(app, force) {
   const kind = app ? extHostKind(app.id) : '';
   const mine = kind ? EXT.items.filter((i) => i.hostKind === kind) : [];
 
-  if (!kind) { host.hidden = true; return; }
+  if (!kind) {
+    // 切到没有扩展宿主的 Agent 时面板隐藏；同时把签名作废——否则切回上一个
+    // 有扩展的 Agent 时签名和离开时完全相同，会被下面的守卫当成「不用重画」，
+    // 面板就一直 hidden（实测：WorkBuddy → Qoder CN → WorkBuddy 扩展区消失）。
+    extPanelSig = '';
+    host.hidden = true;
+    return;
+  }
   if (app?.id !== EXT.agentApp) { EXT.agentApp = app?.id || ''; EXT.agentTab = ''; }
 
   const counts = EXT_KIND_ORDER
