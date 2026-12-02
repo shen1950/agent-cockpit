@@ -122,7 +122,22 @@
 
 ## 小爱额度缓存迟钝 · 2026-12-01
 
-- 实测三个症状一起修：① 手工「刷新额度」走 60 秒进程内缓存，连点不动 → 拆出 `fresh_quota` 绕过缓存；② 只读缓存产品被 state.rs 的 6 小时 STALE_ALERT_SEC 整块打成「⚠ 读不到服务端」（服务端这条路它根本没有）→ identity_only 排除出 stale，改走 `sync_hint`/`cached_age` 单独表达「这数有点旧，打开客户端才会变新」；③ 缓存旧了没有自救入口 → 新增 `launch_and_sync`（起客户端 + 最多 90 秒轮询 miclaw.sqlite 的 observedAt，变了即写回），前端卡片在缓存旧时按钮变「↻ 打开客户端同步」，刷新读到旧快照也当场弹确认。
+- 实测三个症状一起修：① 手工「刷新额度」走 60 秒进程内缓存，连点不动 → 给 `cached_quota` 加 `force` 参数绕过缓存（早期设想的 `fresh_quota` 已不存在，统一走 force）；② 只读缓存产品被 state.rs 的 6 小时 STALE_ALERT_SEC 整块打成「⚠ 读不到服务端」（服务端这条路它根本没有）→ identity_only 排除出 stale，改走 `sync_hint`/`cached_age` 单独表达「这数有点旧，打开客户端才会变新」；③ 缓存旧了没有自救入口 → 新增 `launch_and_sync`（起客户端 + 最多 90 秒轮询 miclaw.sqlite 的 observedAt，变了即写回），前端卡片在缓存旧时按钮变「↻ 打开客户端同步」，刷新读到旧快照也当场弹确认。
 - `launch_and_sync` 加入 commands.rs 不持 CMD_LOCK 白名单（等 90 秒不能挡界面）。
 - 推广模式：只读缓存类 Agent 的「缓存过期 → 自动起客户端/浏览器让用户登录同步」路径已打通，后续其它产品可复用。
 - 验证：agsync build + 全量测试通过，deploy 后 pid 57292。xiaoai 模块 16 项测试全过。
+
+## 小爱同步评审遗留修复 · 2026-12-02
+
+- 只读评审（HEAD d83dac4）发现上一轮修复的遗留，本轮补齐：
+  - C1 等待基线取错：`launch_and_sync` 原以 sqlite 当前值作基线，客户端已同步过时仍空等满 90 秒。改以卡片 `quota_fetched_at` 作基线，读到更新的数立即返回（`already_newer`/`sync_target`/`quota_renewed`）。
+  - I1 无重复触发护栏：按 app_id 加单飞（`acquire_sync_slot` + RAII Drop），连点/双按钮并发第二次立即挡回。
+  - I2 旧缓存仍催临期：state.rs 增 `readonly_cache_too_old`，identity_only 缓存过旧时跳过三处临期 gate，sync_hint 照常。
+  - I3 客户端自行同步后卡片不跟上：`read()` 读到更新缓存时 `adopt_newer_cache` 自动落账（uid 匹配且新于卡上记录才写），聚焦/4s 轮询自然带出新数，未改 ui/app.js。
+  - I4 超时后强制读失败丢旧值：轮询保留 last_good，超时回退它。
+  - m1 只读 Python 加 10 秒超时并到期 kill（`run_bounded_python`）；小爱读数条件化走无锁路由（`lock_free_action`/`xiaoai_read_action`，仅对小爱生效，不误伤其他产品 quota_refresh），落账段自持 cmd_guard 并重读卡片。
+  - m2 `cached_quota` 锁内只查/插缓存，起子进程在锁外。
+  - m3 去掉恒真 force 计算、`client_running` 改私有、state.rs sync_hint 每卡只算一次。
+  - m4 超时文案按 `client_was_running` 区分「已在运行」/「已打开」。
+- 验证：L0 git diff --check 干净；L1 agsync build 编译通过，新增 8 个行为级 Rust 用例全过（基线秒回/单飞/过旧不催临期/超时回退/Python 超时 kill/无锁路由），小爱 cjs 8/8 过。批次内唯一失败为 qcn-plansfix 的 plans.rs 用例（非本任务），待其修复后整批 built/deploy。
+- 未做/风险：L3 真机冒烟与 deploy 待整批编译通过后执行；ui/app.js 有他人未提交改动，前端防重复点击靠后端单飞兜底，未改前端。

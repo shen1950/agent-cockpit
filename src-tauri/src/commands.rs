@@ -497,31 +497,7 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
     // 所以界面看着是活的。锁只在真正落账的那一段拿。
     // Qoder 的探测/一键也走这条"锁外探测"的路：它们要等上游响应（国内版那条探测最坏 25 秒），
     // 持锁跑就是"点了没反应、别的动作全被挡"——2026-10-20 实测复现过。
-    if matches!(act.as_str(), "profile_open" | "profile_create" | "profile_start_account") || crate::antigravity::onboarding_action(payload) || act.starts_with("chatgpt_") || act.starts_with("zcproxy_") || app_id == "zcode" || matches!(
-        act.as_str(),
-        "key_test" | "key_probe_models" | "key_models" | "key_chat"
-            | "qproxy_probe" | "qproxy_oneclick"
-            | "qproxy_cn_login" | "qproxy_cn_bridge"
-            | "wproxy_probe" | "wproxy_oneclick"
-            | "astudio_probe" | "astudio_oneclick" | "astudio_test" | "astudio_refresh"
-            // MiniMax 的 test 要等上游模型回话、oneclick 要起反代，同样不压全局锁
-            | "minimax_probe" | "minimax_oneclick" | "minimax_test" | "minimax_refresh"
-            // 起桥要等端口、测试要等模型回话，都不能压着全局锁
-            | "qwbridge_start" | "qwbridge_stop" | "qwbridge_test" | "qwbridge_oneclick"
-            // 妙手的 test 要等整个云端回合跑完（最坏几十秒）、oneclick 要起反代
-            | "pawbridge_test" | "pawbridge_probe" | "pawbridge_oneclick"
-            // 豆包的 test 一样要等一整轮云端 SSE 收完（首次还可能先跑一次 agenthub 刷凭据）
-            | "doubao_test" | "doubao_model_ids"
-            // 签到这三条要等上游回话（本机网络被 TLS 停等拖的时候一次十几秒）：
-            // 只改 checkin.json，自己已经用 LEDGER_WRITE / CLAIM_WRITE 串行，
-            // 不该再把整台驾驶舱压在 CMD_LOCK 后面
-            | "checkin_claim" | "checkin_refresh_one"
-    // 导出只写一个 CSV 文件（自带路径，不碰共享状态）；开文件夹就起个 explorer。
-    // 都不压锁，界面上点了立刻要有反应
-    | "checkin_export" | "reveal_dir" | "plan_fetch"
-    // 「打开客户端并等它同步额度」最坏要等 90 秒：持着全局锁就是整个驾驶舱点不动
-    | "launch_and_sync"
-    ) {
+    if lock_free_action(&act, &app_id, payload) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_action(&act, &app_id, &name, &payload, &state_ref)
         }));
@@ -538,6 +514,48 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
         Ok(v) => v,
         Err(_) => err("内部错误：动作执行失败，详情见控制台"),
     })
+}
+
+/// 小爱读数动作本身（是否真无锁还要按 app_id 是不是小爱来定，见 lock_free_action）。
+pub(crate) fn xiaoai_read_action(act: &str) -> bool {
+    matches!(act, "pull_local" | "quota_refresh" | "fetch_quota")
+}
+
+/// 哪些动作不压全局 CMD_LOCK：长等待/网络/起子进程的动作持锁跑就是把整台驾驶舱点不动。
+/// 抽成函数便于单测钉住路由，别再把 launch_and_sync 这类漏回持锁分支。
+pub(crate) fn lock_free_action(act: &str, app_id: &str, payload: &Value) -> bool {
+    // 小爱读数要起只读 Python（最坏 10 秒超时），不能压全局锁；但只对小爱生效，
+    // 其他产品的 quota_refresh 仍依赖外层锁做读-改-写，别误伤（m1）。
+    let xiaoai_read = crate::machine::xiaoai::supports(app_id) && xiaoai_read_action(act);
+    xiaoai_read
+        || matches!(act, "profile_open" | "profile_create" | "profile_start_account")
+        || crate::antigravity::onboarding_action(payload)
+        || act.starts_with("chatgpt_") || act.starts_with("zcproxy_")
+        || app_id == "zcode"
+        || matches!(
+            act,
+            "key_test" | "key_probe_models" | "key_models" | "key_chat"
+                | "qproxy_probe" | "qproxy_oneclick"
+                | "qproxy_cn_login" | "qproxy_cn_bridge"
+                | "wproxy_probe" | "wproxy_oneclick"
+                | "astudio_probe" | "astudio_oneclick" | "astudio_test" | "astudio_refresh"
+                // MiniMax 的 test 要等上游模型回话、oneclick 要起反代，同样不压全局锁
+                | "minimax_probe" | "minimax_oneclick" | "minimax_test" | "minimax_refresh"
+                // 起桥要等端口、测试要等模型回话，都不能压着全局锁
+                | "qwbridge_start" | "qwbridge_stop" | "qwbridge_test" | "qwbridge_oneclick"
+                // 妙手的 test 要等整个云端回合跑完（最坏几十秒）、oneclick 要起反代
+                | "pawbridge_test" | "pawbridge_probe" | "pawbridge_oneclick"
+                // 豆包的 test 一样要等一整轮云端 SSE 收完（首次还可能先跑一次 agenthub 刷凭据）
+                | "doubao_test" | "doubao_model_ids"
+                // 签到这三条要等上游回话（本机网络被 TLS 停等拖的时候一次十几秒）：
+                // 只改 checkin.json，自己已经用 LEDGER_WRITE / CLAIM_WRITE 串行，
+                // 不该再把整台驾驶舱压在 CMD_LOCK 后面
+                | "checkin_claim" | "checkin_refresh_one"
+                // 导出只写一个 CSV 文件（自带路径，不碰共享状态）；开文件夹就起个 explorer。
+                | "checkin_export" | "reveal_dir" | "plan_fetch"
+                // 「打开客户端并等它同步额度」最坏要等 90 秒：持着全局锁就是整个驾驶舱点不动
+                | "launch_and_sync"
+        )
 }
 
 fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppState) -> Value {
@@ -3866,6 +3884,26 @@ fn adopt_needs_confirm(origin: &str, src: Option<&PathBuf>, confirmed: Option<bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // m1：长等待/网络动作必须走无锁路由；普通落账动作仍持全局锁，别误伤。
+    #[test]
+    fn lock_free_routing_keeps_long_actions_off_global_lock() {
+        assert!(lock_free_action("launch_and_sync", "", &json!({})));
+        assert!(lock_free_action("plan_fetch", "", &json!({})));
+        assert!(lock_free_action("key_test", "", &json!({})));
+        assert!(!lock_free_action("save_meta", "", &json!({})));
+        assert!(!lock_free_action("new_instance", "", &json!({})));
+    }
+
+    // m1：小爱读数动作本身可无锁，但是否真无锁还要按 app_id 是不是小爱来定（见 service_action）。
+    #[test]
+    fn xiaoai_read_actions_recognized() {
+        assert!(xiaoai_read_action("quota_refresh"));
+        assert!(xiaoai_read_action("pull_local"));
+        assert!(xiaoai_read_action("fetch_quota"));
+        assert!(!xiaoai_read_action("launch"));
+        assert!(!xiaoai_read_action("save_meta"));
+    }
 
     #[test]
     fn claude_desktop_rejects_instance_creation_before_any_profile_operation() {

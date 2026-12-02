@@ -1,7 +1,9 @@
 //! 超级小爱的本机缓存身份适配。共享 HyperConnect 宿主只读，不保存凭据、不接管档案。
 use crate::registry::{self as reg, AppDef};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub const NOTE: &str = "只读取本机加密账号快照与客户端积分缓存，未联网验证会话。账号在超级小爱客户端内切换；不接管小米互联档案，不支持自动换号/隔离多开。";
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -149,23 +151,53 @@ fn parse_quota_rows(rows: &[Value], expected_uid: &str) -> Result<CachedQuota, S
     })
 }
 
-fn read_quota_at(root: &Path, expected_uid: &str) -> Result<CachedQuota, String> {
-    let db = root.join("miclaw.sqlite");
-    let meta = std::fs::metadata(&db).map_err(|_| "小爱客户端数据库还不存在，请先打开一次客户端")?;
-    if !meta.is_file() || meta.len() > 1024 * 1024 * 1024 { return Err("小爱客户端数据库大小不支持".into()); }
+/// 只读解析子进程的硬超时：数据库被客户端独占占用时 Python 可能挂住，
+/// 不能让它无限等（手工刷新那一次还压着全局锁，挂死就是把整台驾驶舱点不动）。
+const QUOTA_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 起内置 Python 跑一段只读脚本，到期未退出就 kill 并报错。输出很小（kv 行 JSON），
+/// 不会撑爆管道缓冲，故先等退出再收 stdout。
+fn run_bounded_python(args: &[&str], timeout: std::time::Duration) -> Result<Vec<u8>, String> {
     let (python, _) = crate::usage::bundled_agenthub()?;
     let mut command = std::process::Command::new(python);
-    command.args(["-I", "-B", "-X", "utf8", "-c", QUOTA_SCRIPT]).arg(&db);
+    command.args(args);
+    command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let out = command.output().map_err(|e| format!("无法启动内置只读解析器：{e}"))?;
-    if !out.status.success() {
-        return Err("小爱积分缓存读取失败（数据库可能正被客户端占用），稍后再试".into());
+    let mut child = command.spawn().map_err(|e| format!("无法启动内置只读解析器：{e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = child.wait_with_output().map_err(|e| format!("读取解析器输出失败：{e}"))?;
+                if !status.success() {
+                    return Err("小爱积分缓存读取失败（数据库可能正被客户端占用），稍后再试".into());
+                }
+                return Ok(out.stdout);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("小爱积分缓存读取超时，已中止解析器，稍后再试".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("解析器进程异常：{e}")),
+        }
     }
-    let rows: Vec<Value> = serde_json::from_slice(&out.stdout)
+}
+
+fn read_quota_at(root: &Path, expected_uid: &str) -> Result<CachedQuota, String> {
+    let db = root.join("miclaw.sqlite");
+    let meta = std::fs::metadata(&db).map_err(|_| "小爱客户端数据库还不存在，请先打开一次客户端")?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 * 1024 { return Err("小爱客户端数据库大小不支持".into()); }
+    let db_arg = db.to_string_lossy().into_owned();
+    let stdout = run_bounded_python(&["-I", "-B", "-X", "utf8", "-c", QUOTA_SCRIPT, &db_arg], QUOTA_READ_TIMEOUT)?;
+    let rows: Vec<Value> = serde_json::from_slice(&stdout)
         .map_err(|_| "小爱积分缓存格式不支持".to_string())?;
     parse_quota_rows(&rows, expected_uid)
 }
@@ -178,29 +210,78 @@ pub const SYNC_HINT_SEC: f64 = 10.0 * 60.0;
 fn cached_quota(root: &Path, expected_uid: &str, force: bool) -> Result<CachedQuota, String> {
     // 界面每 4 秒刷一次状态：起 Python 太贵，按账号缓存 60 秒。
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Result<CachedQuota, String>)>>> = OnceLock::new();
     let key = format!("{}|{}", root.display(), expected_uid);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut held) = cache.lock() {
-        if let Some((at, value)) = held.get(&key) {
-            if !force && at.elapsed() < Duration::from_secs(60) { return value.clone(); }
+    // 锁内只查/插缓存；起子进程读库放在锁外，免得与后台 machine 刷新互相排队卡住。
+    if !force {
+        if let Ok(held) = cache.lock() {
+            if let Some((at, value)) = held.get(&key) {
+                if at.elapsed() < Duration::from_secs(60) { return value.clone(); }
+            }
         }
-        let value = read_quota_at(root, expected_uid);
-        held.insert(key, (Instant::now(), value.clone()));
-        return value;
     }
-    read_quota_at(root, expected_uid)
+    let value = read_quota_at(root, expected_uid);
+    if let Ok(mut held) = cache.lock() {
+        held.insert(key, (Instant::now(), value.clone()));
+    }
+    value
 }
 
 /// 客户端有没有在跑：按 exe 名认进程（这台机器上是 hyperConnect.exe）。
 /// 只用于"要不要替她把客户端开起来"，读不到进程时不阻止启动。
-pub fn client_running(app_id: &str) -> bool {
+fn client_running(app_id: &str) -> bool {
     let Some(app) = crate::registry::app_def(app_id) else { return false };
     if app.kind != "electron" && app.kind != "plain" && app.kind != "pwa" { return false; }
     let name = crate::registry::exe_name(&app).to_lowercase();
     !crate::procs::program_pids(&name, &crate::procs::snapshot_fresh()).is_empty()
+}
+
+/// C1：卡片已展示的联网时刻是基线。sqlite 读到的数新于基线就该秒回，
+/// 不必再起客户端、更不必空等 90 秒（用户自己开过客户端/切回窗口就是这种）。
+pub(crate) fn already_newer(shown: f64, observed: f64) -> bool {
+    observed > 0.0 && observed > shown
+}
+
+/// 等待期间的续期目标：基线与「等待前读到的数」取大，只认更晚的一次联网。
+pub(crate) fn sync_target(shown: f64, before: Option<f64>) -> f64 {
+    shown.max(before.unwrap_or(0.0))
+}
+
+pub(crate) fn quota_renewed(observed: f64, target: f64) -> bool {
+    observed > 0.0 && observed > target
+}
+
+/// I3：后台读到更新的缓存时，只有新于卡上记录才自动落账。
+pub(crate) fn should_adopt(card_fetched: f64, observed: f64) -> bool {
+    observed > 0.0 && observed > card_fetched
+}
+
+/// I1：同一宿主（共享客户端）同时只允许一个「打开并同步」在跑。
+/// 连点/双按钮并发时第二次立即被挡回，而不是各等 90 秒、各起一串 Python。
+static SYNC_BUSY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+pub(crate) struct SyncBusyGuard {
+    key: String,
+}
+
+impl Drop for SyncBusyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut b) = SYNC_BUSY.get_or_init(|| Mutex::new(HashSet::new())).lock() {
+            b.remove(&self.key);
+        }
+    }
+}
+
+pub(crate) fn acquire_sync_slot(app_id: &str) -> Option<SyncBusyGuard> {
+    let busy = SYNC_BUSY.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut b = busy.lock().ok()?;
+    if b.insert(app_id.to_string()) {
+        Some(SyncBusyGuard { key: app_id.to_string() })
+    } else {
+        None
+    }
 }
 
 /// 打开客户端并不会立刻把新数写进 miclaw.sqlite：要等它自己联网同步一次。
@@ -216,7 +297,7 @@ const SYNC_POLL_SEC: u64 = 5;
 ///
 /// 返回 `(读到的新值, 客户端是否本来就在跑)`；超时不算失败——旧值仍然可用，
 /// 只是没变新，话术里必须说清"还在用上次联网的数"。
-fn launch_and_sync(app_id: &str, expected: &str) -> Result<(CachedQuota, bool), String> {
+fn launch_and_sync(app_id: &str, expected: &str, shown: f64) -> Result<(CachedQuota, bool), String> {
     let root = native_root()?;
     let identity = read_at(&root)?;
     if identity["ok"].as_bool() != Some(true) {
@@ -225,29 +306,32 @@ fn launch_and_sync(app_id: &str, expected: &str) -> Result<(CachedQuota, bool), 
     if identity["user_id"].as_str() != Some(expected) {
         return Err("小爱当前账号与此卡不同，请在官方客户端切回卡片对应的账号".into());
     }
-    let before = cached_quota(&root, expected, true).ok().map(|q| q.observed);
     let already = client_running(app_id);
+    let first = cached_quota(&root, expected, true).ok();
+    // 客户端已经同步过、且新于卡片展示的数：直接回，不必起客户端也不必等（C1）。
+    if let Some(q) = first.clone() {
+        if already_newer(shown, q.observed) { return Ok((q, already)); }
+    }
+    let target = sync_target(shown, first.as_ref().map(|q| q.observed));
     if !already {
         let app = crate::registry::app_def(app_id).ok_or("未登记超级小爱")?;
         let exe = crate::registry::resolve_exe(&app).ok_or("未找到超级小爱可执行文件")?;
         crate::procs::launch_default_app(&app, &exe).map_err(|e| format!("打不开超级小爱客户端：{e}"))?;
     }
+    // 轮询期间保留最后一次成功读到的数：超时回退它，而不是再强制读一次（可能正好被占用而失败，I4）。
+    let mut last_good = first;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(SYNC_WAIT_SEC);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_secs(SYNC_POLL_SEC));
         if let Ok(q) = cached_quota(&root, expected, true) {
-            // observedAt 变了就是客户端真的联网取过一次数；没变就继续等。
-            // before=None 表示这次没取到任何数（数据库被占用/还没同步过），那就以"读到了"为准。
-            let renewed = match before {
-                Some(b) => q.observed > b,
-                None => q.observed > 0.0,
-            };
-            if renewed { return Ok((q, already)); }
+            if quota_renewed(q.observed, target) { return Ok((q, already)); }
+            last_good = Some(q);
         }
     }
-    // 等不到新值也要给一份能用的数回去：客户端可能压根不需要联网（没变动）
-    let last = cached_quota(&root, expected, true)?;
-    Ok((last, already))
+    match last_good {
+        Some(q) => Ok((q, already)),
+        None => Err("小爱积分缓存暂时读不到（数据库可能正被客户端占用），请稍后再试".into()),
+    }
 }
 
 /// 给 state.rs 用：这份缓存是不是旧到该提示"打开客户端同步"了。
@@ -273,14 +357,19 @@ fn quota_for(identity: &Value, force: bool) -> Result<(crate::local_quota::Quota
     let account = identity["account"].as_str().unwrap_or("").to_string();
     let root = native_root()?;
     let q = cached_quota(&root, &uid, force)?;
+    Ok((quota_of(&account, &q), q.observed))
+}
+
+/// 由一份缓存积分构造落账用的 Quota（手工刷新、打开同步、后台自动落账三处共用同一口径）。
+fn quota_of(account: &str, q: &CachedQuota) -> crate::local_quota::Quota {
     let portion = json!({
         "label": q.plan, "left": q.remaining, "total": q.limit, "used": q.used, "used_known": true,
         "expires_on": q.reset_at, "category": "", "unit": "积分", "note": "免费额度按自然月重置",
         "scope": "",
     });
-    let quota = crate::local_quota::Quota {
+    crate::local_quota::Quota {
         user_id: q.user_id.clone(),
-        account,
+        account: account.to_string(),
         user_type: q.plan.clone(),
         left: Some(q.remaining),
         total: Some(q.limit),
@@ -299,8 +388,28 @@ fn quota_for(identity: &Value, force: bool) -> Result<(crate::local_quota::Quota
         auth_from: String::new(),
         granted_total: None,
         trend: Value::Null,
-    };
-    Ok((quota, q.observed))
+    }
+}
+
+/// I3：后台（machine 约 45s 一轮）读到客户端更新的缓存时，把对应 uid 的卡片自动落账，
+/// 这样切回窗口/4s 轮询自然带出新数，不必非点那颗 90 秒按钮。只在新于卡上记录时写，
+/// 且 uid 必须匹配；参照 machine.rs sync_workbuddy_name 的读路径写卡先例，不另拿全局锁。
+fn adopt_newer_cache(app_id: &str, uid: &str, account: &str, q: &CachedQuota) {
+    if uid.is_empty() || !should_adopt(0.0, q.observed) { return; }
+    for card in reg::load_instances(app_id) {
+        if card["quota_user_id"].as_str() != Some(uid) { continue; }
+        let fetched = card["quota_fetched_at"].as_f64().unwrap_or(0.0);
+        if !should_adopt(fetched, q.observed) { continue; }
+        let acct = card["quota_account"].as_str().unwrap_or(account).to_string();
+        let quota = quota_of(&acct, q);
+        let mut fresh = crate::local_quota::apply(&card, &quota);
+        fresh["quota_fetched_at"] = json!(q.observed);
+        fresh["quota_detail_at"] = json!(q.observed);
+        fresh["quota_local"] = json!(true);
+        fresh["quota_source"] = json!("local-cache");
+        fresh["quota_live_error"] = json!("");
+        let _ = reg::save_instance_checked(app_id, &fresh);
+    }
 }
 
 pub fn read(app_id: &str) -> Value {
@@ -330,6 +439,9 @@ pub fn read(app_id: &str) -> Value {
             value["quota_note"] = json!(format!(
                 "来源：小爱客户端本地缓存（客户端上次联网 {}）。打开客户端会自动更新，驾驶舱不联网取数。",
                 if q.observed > 0.0 { fmt_local(q.observed) } else { "时间未知".into() }));
+            // 后台读到更新的缓存就顺手把卡片落账（I3），聚焦/轮询自然带出新数。
+            adopt_newer_cache(app_id, value["user_id"].as_str().unwrap_or(""),
+                value["account"].as_str().unwrap_or(""), &q);
         }
         Err(e) => { value["quota_error"] = json!(e); }
     }
@@ -430,7 +542,7 @@ pub fn handle_action(action: &str, app_id: &str, name: &str, payload: &Value) ->
             }
         }
         "pull_local" | "quota_refresh" | "fetch_quota" => {
-            let Some(mut card)=reg::find_instance(app_id,name) else {return Some(fail("账号卡不存在"))};
+            let Some(card)=reg::find_instance(app_id,name) else {return Some(fail("账号卡不存在"))};
             let expected=card["quota_user_id"].as_str().unwrap_or("").trim().to_string();
             if expected.is_empty(){return Some(fail("这张卡尚未确认身份，刷新不会自动改绑；请重新读取身份后建卡"));}
             let identity=read(app_id);
@@ -441,13 +553,20 @@ pub fn handle_action(action: &str, app_id: &str, name: &str, payload: &Value) ->
             }
             // 手工点的那一次必须绕过 60 秒进程内缓存：否则连点两次要干等一分钟才动，
             // 看起来就是"点了没反应"（2026-12-01 实测）。读出来和上次一样也照实回报。
-            let force = matches!(action, "pull_local" | "quota_refresh" | "fetch_quota");
-            let (quota,observed)=match quota_for(&identity,force){
+            // 读库在锁外做（本分支已走无锁路由）；落账这一段自己拿全局锁并重读卡片，避免覆盖并发改动。
+            let read_result=quota_for(&identity,true);
+            let _guard=crate::commands::cmd_guard();
+            let Some(card)=reg::find_instance(app_id,name) else {return Some(fail("账号卡已删除"))};
+            if card["quota_user_id"].as_str()!=Some(expected.as_str()){
+                return Some(fail("账号卡已改绑，未写入刷新结果"));
+            }
+            let (quota,observed)=match read_result{
                 Ok(v)=>v,
                 Err(e)=>{
-                    card["quota_live_error"]=json!(e);
-                    card["quota_source"]=json!("local-cache");
-                    let _=reg::save_instance_checked(app_id,&card);
+                    let mut err_card=card.clone();
+                    err_card["quota_live_error"]=json!(e);
+                    err_card["quota_source"]=json!("local-cache");
+                    let _=reg::save_instance_checked(app_id,&err_card);
                     return Some(fail(&format!("身份读到了，但积分没读到：{e}")));
                 }
             };
@@ -489,7 +608,14 @@ pub fn handle_action(action: &str, app_id: &str, name: &str, payload: &Value) ->
             let Some(card)=reg::find_instance(app_id,name) else {return Some(fail("账号卡不存在"))};
             let expected=card["quota_user_id"].as_str().unwrap_or("").trim().to_string();
             if expected.is_empty(){return Some(fail("这张卡尚未确认身份，请先重新读取身份后建卡"));}
-            let (q,already)=match launch_and_sync(app_id,&expected){
+            // 卡片已展示的联网时刻作基线：客户端若已同步过就秒回，不空等（C1）。
+            let shown=card["quota_fetched_at"].as_f64().unwrap_or(0.0);
+            // 同一宿主同时只允许一个同步在跑；连点/双按钮并发时第二次立即挡回（I1）。
+            let _slot=match acquire_sync_slot(app_id){
+                Some(g)=>g,
+                None=>return Some(fail("上一次同步还在进行中，请等它结束再点")),
+            };
+            let (q,already)=match launch_and_sync(app_id,&expected,shown){
                 Ok(v)=>v,
                 Err(e)=>return Some(fail(&e)),
             };
@@ -500,18 +626,7 @@ pub fn handle_action(action: &str, app_id: &str, name: &str, payload: &Value) ->
                 return Some(fail("账号卡已改绑，未写入同步结果"));
             }
             let account=card["quota_account"].as_str().unwrap_or(name).to_string();
-            let quota=crate::local_quota::Quota{
-                user_id: q.user_id.clone(), account: account.clone(),
-                user_type: q.plan.clone(), left: Some(q.remaining), total: Some(q.limit),
-                expires_on: q.reset_at.clone(), exceeded: false,
-                portions: vec![json!({"label":q.plan,"left":q.remaining,"total":q.limit,
-                    "used":q.used,"used_known":true,"expires_on":q.reset_at,"category":"",
-                    "unit":"积分","note":"免费额度按自然月重置","scope":""})],
-                groups: Vec::new(), plan_name: q.plan.clone(), unit: "积分".into(),
-                kind: "full".into(), used: q.used, sessions: 0, last_active: String::new(),
-                source: "local-cache".into(), live_error: String::new(), auth_from: String::new(),
-                granted_total: None, trend: Value::Null,
-            };
+            let quota=quota_of(&account,&q);
             let mut fresh=crate::local_quota::apply(&card,&quota);
             fresh["quota_fetched_at"]=json!(q.observed);
             fresh["quota_detail_at"]=json!(q.observed);
@@ -519,16 +634,20 @@ pub fn handle_action(action: &str, app_id: &str, name: &str, payload: &Value) ->
             fresh["quota_source"]=json!("local-cache");
             fresh["quota_live_error"]=json!("");
             let renewed = now_secs() - q.observed <= SYNC_HINT_SEC && q.observed > 0.0;
+            let timeout_msg = if already {
+                format!("超级小爱客户端已在运行，但 {} 秒内没等到它联网取数；现在仍是上次联网（{}）的数。\n到客户端里打开一次「我的积分」再回来刷新。",
+                    SYNC_WAIT_SEC, fmt_local(q.observed))
+            } else {
+                format!("已打开超级小爱客户端，但 {} 秒内没等到它联网取数；现在仍是上次联网（{}）的数。\n到客户端里打开一次「我的积分」再回来刷新。",
+                    SYNC_WAIT_SEC, fmt_local(q.observed))
+            };
             match reg::save_instance_checked(app_id,&fresh){
                 Ok(())=>json!({"ok":true,"renewed":renewed,"client_was_running":already,
                     "cached_at":q.observed,"source":"local-cache",
                     "msg": if renewed {
                         format!("已从客户端同步到最新：剩余 {} / {} 积分（客户端联网 {}）。",
                             fmt_num(Some(q.remaining)), fmt_num(Some(q.limit)), fmt_local(q.observed))
-                    } else {
-                        format!("已打开超级小爱客户端，但 {} 秒内没等到它联网取数；现在仍是上次联网（{}）的数。\n到客户端里打开一次「我的积分」再回来刷新。",
-                            SYNC_WAIT_SEC, fmt_local(q.observed))
-                    }}),
+                    } else { timeout_msg }}),
                 Err(_)=>fail("积分读到了，但卡片保存失败（未覆盖原记录）"),
             }
         }
@@ -650,5 +769,58 @@ mod tests {
         assert!(r["user_id"].as_str().is_some_and(|s|!s.is_empty()));
         for key in ["passToken","serviceTokens","allInfo","profile_dir","auth_from"] {assert!(r.get(key).is_none());}
         println!("validated local cached identity, UID/hash match; credentials not emitted");
+    }
+
+    // C1：卡片已展示的数是基线。sqlite 已新于基线就该秒回，不必再等客户端。
+    #[test]
+    fn already_newer_than_shown_card_returns_immediately() {
+        assert!(already_newer(1000.0, 1001.0));
+        assert!(already_newer(0.0, 5.0));      // 卡上还没数，读到任何有效数都算新
+        assert!(!already_newer(1000.0, 1000.0)); // 一样旧，不算新
+        assert!(!already_newer(1000.0, 999.0));
+        assert!(!already_newer(1000.0, 0.0));   // 没读到有效 observed 不算新
+    }
+
+    // C1：等待期间的续期判据以「基线与等待前读数取大」为目标，只认更晚的联网。
+    #[test]
+    fn sync_target_takes_max_of_shown_and_before() {
+        assert_eq!(sync_target(1000.0, Some(900.0)), 1000.0);
+        assert_eq!(sync_target(900.0, Some(1000.0)), 1000.0);
+        assert_eq!(sync_target(1000.0, None), 1000.0);
+        assert!(quota_renewed(1001.0, 1000.0));
+        assert!(!quota_renewed(1000.0, 1000.0));
+        assert!(!quota_renewed(0.0, 0.0));
+    }
+
+    // I1：同一宿主同时只允许一个同步在跑；释放后才能再进。
+    #[test]
+    fn sync_slot_is_single_flight_per_app() {
+        let app = "xiaoai-single-flight-test";
+        let first = acquire_sync_slot(app).expect("第一次应拿到槽位");
+        assert!(acquire_sync_slot(app).is_none(), "并发第二次必须被挡回");
+        drop(first);
+        assert!(acquire_sync_slot(app).is_some(), "释放后应能再进");
+    }
+
+    // I3：只有客户端联网时刻新于卡上记录、且读到有效数，才自动落账。
+    #[test]
+    fn adopt_only_when_cache_newer_than_card() {
+        assert!(should_adopt(1000.0, 1001.0));
+        assert!(should_adopt(0.0, 1.0));
+        assert!(!should_adopt(1000.0, 1000.0));
+        assert!(!should_adopt(1000.0, 0.0));
+    }
+
+    // m1：只读解析子进程必须有超时，挂死要被 kill 并报错，而不是无限等。
+    #[test]
+    fn bounded_python_kills_hung_reader() {
+        let start = std::time::Instant::now();
+        let r = run_bounded_python(&["-c", "import time; time.sleep(30)"], std::time::Duration::from_secs(1));
+        assert!(r.is_err(), "挂死的子进程必须超时失败");
+        assert!(r.unwrap_err().contains("超时"), "错误要说清是超时");
+        // 上限放宽到 25s：并行编译/杀毒扫描会拖慢 spawn+kill，但只要没干等满 30s sleep 即证明超时生效。
+        assert!(start.elapsed() < std::time::Duration::from_secs(25), "超时应中止挂死子进程，不能干等满 30s");
+        let ok = run_bounded_python(&["-c", "print(2)"], std::time::Duration::from_secs(30)).expect("正常子进程应成功");
+        assert_eq!(String::from_utf8_lossy(&ok).trim(), "2");
     }
 }
