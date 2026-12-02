@@ -847,6 +847,7 @@ fn collect_buckets(v: &Value, out: &mut Vec<Value>) {
             if let Some(id) = o.get("bucketId").and_then(Value::as_str) {
                 out.push(json!({
                     "bucketId": id,
+                    "window": o.get("window"),
                     "remainingFraction": o.get("remainingFraction").cloned().unwrap_or(Value::Null),
                     "resetTime": o.get("resetTime").cloned().unwrap_or(Value::Null),
                 }));
@@ -1558,9 +1559,11 @@ mod tests {
             json!({"bucketId":"claude-sonnet-4-6","window":"5h","remainingFraction":1.0,"resetTime":"2026-12-01T17:30:11Z"}),
             json!({"bucketId":"claude-opus-4-6-thinking","window":"weekly","remainingFraction":0.55,"resetTime":"2026-12-02T06:58:13Z"}),
         ];
+        let mut parsed = Vec::new();
+        collect_buckets(&json!({"groups": [{"buckets": daily}]}), &mut parsed);
         let candidates = vec![
             ("prod-tier".to_string(), prod),
-            ("daily-tier".to_string(), daily),
+            ("daily-tier".to_string(), parsed),
         ];
         let (tier, portions) = pick_aggregated(&candidates).expect("daily 应能聚出四档");
         assert_eq!(tier, "daily-tier", "应取聚成功那个 host 的 tier");
