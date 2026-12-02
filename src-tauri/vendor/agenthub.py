@@ -10531,6 +10531,7 @@ def _wb_local_activity(uid, intl=True, day=None):
         return {"ok": False, "count": 0, "why": "登录包里没有 user_id，认不出这个号自己的会话"}
     day = day or dt.date.today()
     start = int(dt.datetime.combine(day, dt.time.min).timestamp() * 1000)
+    end = int(dt.datetime.combine(day + dt.timedelta(days=1), dt.time.min).timestamp() * 1000)
     cands = [Path(rel).expanduser() / name for rel, name in WB_INTL_SESSION_DBS]
     cands = [p for p in cands if p.is_file()]
     if not cands:
@@ -10541,8 +10542,8 @@ def _wb_local_activity(uid, intl=True, day=None):
             # as_uri 拼 file: —— 路径里带空格/中文/# 时手写 "file:<path>" 会指到别处
             con = sqlite3.connect(p.absolute().as_uri() + "?mode=ro", uri=True)
             try:
-                where = "coalesce(last_activity_at, updated_at) >= ?"
-                args = [start]
+                where = "coalesce(last_activity_at, updated_at) >= ? and coalesce(last_activity_at, updated_at) < ?"
+                args = [start, end]
                 if uid:
                     where += " and user_id = ?"
                     args.append(str(uid))
@@ -10553,7 +10554,7 @@ def _wb_local_activity(uid, intl=True, day=None):
                 if uid:
                     other = con.execute(
                         "select count(*) from sessions where coalesce(last_activity_at,"
-                        " updated_at) >= ? and user_id != ?", [start, str(uid)]).fetchone()[0]
+                        " updated_at) >= ? and coalesce(last_activity_at, updated_at) < ? and user_id != ?", [start, end, str(uid)]).fetchone()[0]
             finally:
                 con.close()
         except sqlite3.Error as e:
@@ -11016,6 +11017,8 @@ def ci_workbuddy(intl=False, claim=False, auth_file=None):
                 return {"error": berr, "account": login.get("nickname") or ""}
             today = dt.date.today().isoformat()
             act = _wb_local_activity(login.get("uid"), intl=True)
+            yesterday = dt.date.fromisoformat(today) - dt.timedelta(days=1)
+            previous = _wb_local_activity(login.get("uid"), day=yesterday)
             latest = entries[0] if entries else {}
             inferred_today = next((x for x in entries if x["inferred_activity_date"] == today), None)
             detail = (f"最近到账 {latest['arrived_at']}，按次日结算惯例推测属于 "
@@ -11033,6 +11036,8 @@ def ci_workbuddy(intl=False, claim=False, auth_file=None):
                 "activity_on": True,
                 "signed_today": done_today, "claimable": not done_today,
                 "reward": 30, "bonus_packs": n, "unit": "积分",
+                "previous_activity_at": previous.get("last") or "",
+                "previous_activity_day": yesterday.isoformat() if previous.get("count") else "",
                 "bonus_entries": entries, "inferred_today_arrival": bool(inferred_today),
                 "activity_at": act.get("last") or "",
                 "activity_count": int(act.get("count") or 0),

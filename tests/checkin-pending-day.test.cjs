@@ -48,6 +48,17 @@ const cnDate = (s) => `${Number(s.slice(5, 7))}月${Number(s.slice(8, 10))}日`;
       renderCheckin();
     }, { y, t });
 
+    await page.evaluate(({y, t, d4}) => {
+      S.checkin.state.log = [y, t, d4].map(at => ({ at, store: 'workbuddy-intl', source: 'external' }));
+      renderCheckin();
+    }, {y, t, d4});
+    const filters = page.locator('.ciloghead .ci-chip');
+    assert.deepEqual(await filters.allTextContents(), ['今天', '昨天', '近 7 天', '近 30 天', '全部']);
+    await filters.filter({hasText: '昨天'}).click();
+    assert.deepEqual(await page.locator('.cilogrow .cl-t').allTextContents(), [y]);
+    await filters.filter({hasText: '近 7 天'}).click();
+    assert.equal(await page.locator('.cilogrow').count(), 3);
+
     const texts = await page.locator('.cipend .cihit').allTextContents();
     assert.equal(texts.length, 3, `三笔都该画出来：${JSON.stringify(texts)}`);
     assert.notEqual(texts[0], texts[1], '同账号跨天的两行不许长一样');

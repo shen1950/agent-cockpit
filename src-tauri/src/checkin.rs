@@ -364,8 +364,19 @@ pub fn rename_account(app: &str, from: &str, to: &str) {
 
 /// 交给界面那份：`last` 是"上次查到的整份结果"，只给后端自己用来先把表格画出来，
 /// 没必要跟着每 4 秒一轮的状态报文来回传。
+fn hidden_intl_watch(st: &Value, key: &str) -> bool {
+    key.strip_prefix("workbuddy-intl@").and_then(|s| s.rsplit_once('|'))
+        .is_some_and(|(account, _)| account_hidden(st, "workbuddy-intl", account))
+}
+
 fn public_state(st: &Value) -> Value {
     let mut s = st.clone();
+    if let Some(rows) = s["pending"].as_object_mut() {
+        rows.retain(|key, _| !hidden_intl_watch(st, key));
+    }
+    if let Some(rows) = s["expired"].as_array_mut() {
+        rows.retain(|row| !hidden_intl_watch(st, row["key"].as_str().unwrap_or("")));
+    }
     if let Some(o) = s.as_object_mut() {
         o.remove("last");
     }
@@ -423,8 +434,8 @@ pub fn refresh() -> Value {
             // 建表是在无锁阶段做的，期间用户可能又藏/恢复了号；按落盘清单把标记补齐，
             // 免得这份旧 items 把刚写的隐藏盖回去、界面要等下一轮才重新藏起来。
             reconcile_hidden_marks(&mut items, &st);
-            apply_workbuddy_statuses(&mut items, &st);
             record_external_signins(&items, &mut st);
+            apply_workbuddy_statuses(&mut items, &st);
             // 把这次的结果落盘：下次刚开机、后台第一轮还没跑完时，界面就能拿它先把
             // 整张表画出来（产品名、备注、操作列都在里面），不用干等六家接口。
             let mut persisted = st.clone();
@@ -476,8 +487,7 @@ fn apply_workbuddy_status(item: &mut Value, st: &Value) {
     item["words"]["done"] = json!(if inferred { "已活跃·推测到账" } else { "今天已活跃" });
     item["words"]["done_act"] = json!("今天已用过");
     item["note"] = json!(if at.is_empty() {
-        // 本地会话库里没这条（多半是驾驶舱自己用命令行发的那句），得说清是谁发的
-        format!("驾驶舱今天已经替你发过一句对话，今天的积分{}；{note}",
+        format!("台账已记录今天的活跃，今天的积分{}；{note}",
             if inferred { "有推测属于今天的到账记录，归属未经厂商确认" }
             else { "尚未发现到账记录" })
     } else {
@@ -507,9 +517,13 @@ fn log_hit_today(st: &Value, store: &str, account: &str, today: &str) -> bool {
 }
 
 fn append_external(st: &mut Value, store: &str, account: &str, today: &str, message: &str) {
+    append_external_at(st, store, account, today, &now_hms(), message);
+}
+
+fn append_external_at(st: &mut Value, store: &str, account: &str, today: &str, time: &str, message: &str) {
     let mut log = st["log"].as_array().cloned().unwrap_or_default();
     log.push(json!({
-        "at": today, "at_time": now_hms(), "store": store, "account": account,
+        "at": today, "at_time": time, "store": store, "account": account,
         "source": "external", "message": message,
     }));
     if log.len() > 2000 {
@@ -554,6 +568,51 @@ pub fn record_external(store: &str, account: &str) -> Value {
     json!({ "ok": true, "message": format!("已补记 {today} 的外部签到") })
 }
 
+/// Keep the actual receipt from the read-only snapshot. The arrival worker can
+/// publish it even if the package was spent or the login changed before its next poll.
+fn observe_intl_activity(it: &Value, st: &mut Value) {
+    let store = "workbuddy-intl";
+    let account = it["ledger_account"].as_str().or(it["account"].as_str()).unwrap_or("");
+    if account.is_empty() || it["hidden"] == true || !it["error"].is_null()
+        || account_hidden(st, store, account) || !it["bonus_entries"].is_array() { return; }
+    let Some(today) = it["today"].as_str().and_then(|d| d.parse::<chrono::NaiveDate>().ok()) else { return };
+    let key = format!("{store}@{account}");
+    for date in [today.pred_opt(), Some(today)].into_iter().flatten() {
+        let day = date.to_string();
+        let observed = if date == today { it["signed_today"] == true } else { it["previous_activity_day"] == day };
+        let logged = st["log"].as_array().is_some_and(|rows| rows.iter().any(|r|
+            r["store"] == store && r["account"] == account && r["at"] == day && r["source"] == "external"));
+        if !logged && !observed { continue; }
+        let pending = format!("{key}|{day}");
+        if observed && !logged && st["pending"].get(&pending).is_none() {
+            let time = if date == today { it["activity_at"].as_str() } else { it["previous_activity_at"].as_str() };
+            append_external_at(st, store, account, &day, time.unwrap_or(""), "检测到官方客户端对话，跟踪这一天的 30 积分");
+        }
+        if observed && date == today { st["done"][&key] = json!(day); }
+        let arrival_day = date.succ_opt().map(|d| d.to_string()).unwrap_or_default();
+        let settled = st["log"].as_array().is_some_and(|rows| rows.iter().any(|r|
+            r["store"] == store && r["account"] == account && r["arrived"] == true
+                && (r["activity_date"] == day || (r["activity_date"].is_null() && r["at"] == arrival_day))));
+        let expired = st["expired"].as_array().is_some_and(|rows| rows.iter().any(|r| r["key"] == pending));
+        if !settled && !expired && st["pending"].get(&pending).is_none() {
+            note_settling(st, &key, it, &day);
+        }
+    }
+    // Keep vendor evidence even after a timeout or a day the cockpit was offline.
+    for entry in it["bonus_entries"].as_array().into_iter().flatten() {
+        let Some(day) = entry["inferred_activity_date"].as_str() else { continue };
+        let Some(stamp) = entry["arrived_at"].as_str() else { continue };
+        let Some((at, time)) = stamp.split_once(' ') else { continue };
+        let recorded = st["log"].as_array().is_some_and(|rows| rows.iter().any(|r|
+            r["store"] == store && r["account"] == account && r["arrived"] == true
+                && r["at"] == at && r["at_time"] == time));
+        if recorded { continue; }
+        let pending = format!("{key}|{day}");
+        if st["pending"].get(&pending).is_none() { note_settling(st, &key, it, day); }
+        st["pending"][&pending]["receipt"] = entry.clone();
+    }
+}
+
 /// 刷新时顺带认领外部签到：状态读出来今天已签、但这天既不是驾驶舱经手的
 /// （done / pending / 日志都没有），就把这笔按"官方客户端"补进日志。她在客户端
 /// 里自己签的（含国际版当天在客户端里聊过）从此也有台账，当天也不会再被自动领
@@ -562,6 +621,10 @@ fn record_external_signins(items: &Value, st: &mut Value) {
     let Some(arr) = items.as_array() else { return };
     let mut seen: Vec<String> = Vec::new();
     for it in arr {
+        if it["product"] == "workbuddy-intl" {
+            observe_intl_activity(it, st);
+            continue;
+        }
         if it["signed_today"].as_bool() != Some(true) { continue; }
         if !it["error"].is_null() || it["mode"].as_str() == Some("travel") { continue; }
         // 隐藏的号不认领外部签到：它今天本来就没打算签，替它记一笔等于凭空多一条"已签"
@@ -1273,6 +1336,11 @@ fn sync_checkin_hidden(store: &str, name: &str, hide: bool, by_card: bool) {
             }
         }
         save_state(&st);
+        if let Some(v) = CACHE.lock().unwrap().as_mut() {
+            v["state"] = public_state(&st);
+            if st["last"]["items"].is_array() { v["items"] = st["last"]["items"].clone(); }
+        }
+        *FALLBACK.lock().unwrap() = None;
     }
 }
 
@@ -1286,6 +1354,9 @@ pub fn refresh_one(store: &str, acct: Option<(&str, &str)>) -> Value {
     let mut staged: Option<std::path::PathBuf> = None;
     // 账号级要按它自己的登录包读；产品不支持按账号读时忽略 acct（否则会拿别人的号冒充）
     if let Some((app_id, name)) = acct {
+        if store == "workbuddy-intl" && account_hidden(&load_state(), store, name) {
+            return json!({"ok": false, "msg":"该账号已隐藏"});
+        }
         if per_account(store) {
             match stage(app_id, store, name) {
                 Ok(d) => {
@@ -1331,18 +1402,35 @@ pub fn refresh_one(store: &str, acct: Option<(&str, &str)>) -> Value {
         }
     }
     soften_item(&mut item);
-    apply_workbuddy_status(&mut item, &load_state());
-    apply_reminder_policy(&mut item);
+    // Publish row and ledger under the same write lock as full refresh/hide.
+    let _guard = LEDGER_WRITE.lock().unwrap();
+    let mut intl_state = None;
+    if store == "workbuddy-intl" {
+        let mut st = load_state();
+        let owner = item["ledger_account"].as_str().or(item["account"].as_str()).unwrap_or("");
+        if account_hidden(&st, store, owner) { return json!({"ok": false, "msg":"该账号已隐藏"}); }
+        observe_intl_activity(&item, &mut st);
+        apply_workbuddy_status(&mut item, &st);
+        apply_reminder_policy(&mut item);
+        if let Some(rows) = st["last"]["items"].as_array_mut() {
+            if let Some(row) = rows.iter_mut().find(|x| x["product"] == store && x["scope"] == scope
+                && (scope == "product" || x["account"] == acct_key)) { *row = item.clone(); }
+        }
+        save_state(&st);
+        intl_state = Some(public_state(&st));
+        *FALLBACK.lock().unwrap() = None;
+    }
     // 并进缓存：只换掉同一条，别的行原样留着。**不动 fetched_at**——
     // 那是"整张表最后一次查于"，动它会让别的行看起来也刚查过。
     {
         let mut g = CACHE.lock().unwrap();
         if let Some(v) = g.as_mut() {
+            if let Some(state) = intl_state { v["state"] = state; }
             if let Some(arr) = v["items"].as_array_mut() {
                 let hit = arr.iter().position(|x| {
                     x["product"].as_str() == Some(store)
                         && x["scope"].as_str().unwrap_or("product") == scope
-                        && x["account"].as_str().unwrap_or("") == acct_key
+                        && (scope == "product" || x["account"].as_str().unwrap_or("") == acct_key)
                 });
                 match hit {
                     Some(i) => arr[i] = item.clone(),
@@ -1522,7 +1610,7 @@ fn note_settling(st: &mut Value, key: &str, item: &Value, today: &str) {
         Some(n) => format!("{prod} · {n}"),
         None => prod.to_string(),
     };
-    let expect = item["expect"].as_str().unwrap_or("今天这份积分").to_string();
+    let expect = item["expect"].as_str().unwrap_or(if store == "workbuddy-intl" { "今天这 30 积分" } else { "今天这份积分" }).to_string();
     let pend = match st["pending"].as_object_mut() {
         Some(o) => o,
         None => return,
@@ -1585,7 +1673,8 @@ pub fn check_arrivals() -> Vec<Value> {
     let mut expired: Vec<Value> = Vec::new();
     let mut done: Vec<String> = Vec::new();
     for (key, p) in &pend {
-        if p["until"].as_f64().unwrap_or(0.0) < now {
+        if hidden_intl_watch(&st, key) { continue; }
+        if p["receipt"].is_null() && p["until"].as_f64().unwrap_or(0.0) < now {
             expired.push(expired_record(key, p, now));
             done.push(key.clone());
             continue;
@@ -1597,35 +1686,40 @@ pub fn check_arrivals() -> Vec<Value> {
             Some((s, n)) => (s.to_string(), Some(n.to_string())),
             None => (base_key.to_string(), None),
         };
-        let app_id = crate::local_quota::app_for_store(&store).unwrap_or("");
-        let staged = match (&acct, app_id.is_empty()) {
-            (Some(n), false) => stage(app_id, &store, n).ok(),
-            _ => None,
-        };
-        // 指定了账号但登录包铺不开时绝不能退回当前账号，避免串号。
-        if acct.is_some() && staged.is_none() { continue; }
-        let mut extra: Vec<String> = vec![store.clone()];
-        if let Some(d) = &staged {
-            let (f, v) = stage_arg(app_id, &store, d);
-            extra.push(f);
-            extra.push(v);
-        }
-        let refs: Vec<&str> = extra.iter().map(|s| s.as_str()).collect();
-        let item = match run(&refs) {
-            Ok(v) => v
-                .as_array()
-                .and_then(|a| a.first().cloned())
-                .unwrap_or_else(|| json!({})),
-            Err(_) => {
-                if let Some(d) = staged {
-                    crate::authpack::drop_profile(&d);
-                }
-                continue; // 这一次没读到就下一轮再说，别把"待观察"当失败清掉
+        let item = if p["receipt"].is_object() {
+            json!({ "bonus_entries": [p["receipt"]] })
+        } else {
+            let app_id = crate::local_quota::app_for_store(&store).unwrap_or("");
+            let staged = match (&acct, app_id.is_empty()) {
+                (Some(n), false) => stage(app_id, &store, n).ok(),
+                _ => None,
+            };
+            // 指定了账号但登录包铺不开时绝不能退回当前账号，避免串号。
+            if acct.is_some() && staged.is_none() { continue; }
+            let mut extra: Vec<String> = vec![store.clone()];
+            if let Some(d) = &staged {
+                let (f, v) = stage_arg(app_id, &store, d);
+                extra.push(f);
+                extra.push(v);
             }
+            let refs: Vec<&str> = extra.iter().map(|s| s.as_str()).collect();
+            let item = match run(&refs) {
+                Ok(v) => v
+                    .as_array()
+                    .and_then(|a| a.first().cloned())
+                    .unwrap_or_else(|| json!({})),
+                Err(_) => {
+                    if let Some(d) = staged {
+                        crate::authpack::drop_profile(&d);
+                    }
+                    continue; // 这一次没读到就下一轮再说，别把"待观察"当失败清掉
+                }
+            };
+            if let Some(d) = staged {
+                crate::authpack::drop_profile(&d);
+            }
+            item
         };
-        if let Some(d) = staged {
-            crate::authpack::drop_profile(&d);
-        }
         let activity_date = p["today"].as_str().unwrap_or("");
         let inferred_arrival = if store == "workbuddy-intl" {
             item["bonus_entries"].as_array().and_then(|entries| entries.iter().find(|e|
@@ -1646,6 +1740,7 @@ pub fn check_arrivals() -> Vec<Value> {
             .unwrap_or_else(|| now_hms());
         arrived.push(json!({
             "id": format!("{key}-{}", p["today"].as_str().unwrap_or("")),
+            "key": key, "activity_date": activity_date,
             "at": now, "store": store, "account": acct.clone().unwrap_or_default(),
             "log_date": inferred_arrival.and_then(|entry| entry["arrived_at"].as_str())
                 .and_then(|date| date.get(..10)).unwrap_or(activity_date),
@@ -1664,8 +1759,21 @@ pub fn check_arrivals() -> Vec<Value> {
     }
     let _guard = LEDGER_WRITE.lock().unwrap();
     let mut st = load_state();
+    commit_arrivals(&mut st, &mut done, &mut arrived, &mut expired);
+    save_state(&st);
+    *CACHE.lock().unwrap() = None;
+    *FALLBACK.lock().unwrap() = None;
+    arrived
+}
+
+fn commit_arrivals(st: &mut Value, done: &mut Vec<String>, arrived: &mut Vec<Value>, expired: &mut Vec<Value>) {
+    // A concurrent refresh may have attached a receipt, or the user may have hidden the account.
+    done.retain(|k| st["pending"].get(k).is_some() && !hidden_intl_watch(st, k)
+        && (st["pending"][k]["receipt"].is_null() || arrived.iter().any(|e| e["key"] == *k)));
+    expired.retain(|e| done.iter().any(|k| e["key"] == *k));
+    arrived.retain(|e| done.iter().any(|k| e["key"] == *k));
     if let Some(o) = st["pending"].as_object_mut() {
-        for k in &done {
+        for k in done.iter() {
             o.remove(k);
         }
     }
@@ -1675,18 +1783,19 @@ pub fn check_arrivals() -> Vec<Value> {
         arr.drain(0..arr.len() - 20);
     }
     st["arrived"] = json!(arr);
-    note_expired(&mut st, &expired);
+    if let Some(rows) = st["expired"].as_array_mut() {
+        rows.retain(|row| !arrived.iter().any(|entry| entry["key"] == row["key"]));
+    }
+    note_expired(st, expired);
     let mut log = st["log"].as_array().cloned().unwrap_or_default();
-    for entry in &arrived {
+    for entry in arrived.iter() {
         // arrived 标记：日志筛选要分清「积分到账」和「已签未到」，两者都是 settling，
         // 靠翻消息文案猜会错；老条目没这栏，界面回落按文案认
         log.push(json!({ "at": entry["log_date"], "at_time": entry["log_time"], "store": entry["store"], "account": entry["account"],
-            "settling": true, "arrived": true, "message": entry["text"] }));
+            "settling": true, "arrived": true, "activity_date": entry["activity_date"], "message": entry["text"] }));
     }
     if log.len() > 2000 { log.drain(0..log.len() - 2000); }
     st["log"] = json!(log);
-    save_state(&st);
-    arrived
 }
 
 /// 到账监测：每 4 分钟回来读一次，直到到账或超过 24 小时。
@@ -2759,7 +2868,7 @@ mod tests {
             {"product": "qoder-cn", "account": "", "today": "2026-11-04", "signed_today": true},
             {"product": "qoder-cn", "account": "", "today": "2026-11-04", "signed_today": true},
             {"product": "workbuddy-intl", "account": "Gerald", "today": "2026-11-04",
-             "signed_today": true, "mode": "activity"}
+             "signed_today": true, "mode": "activity", "bonus_entries":[]}
         ]), &mut st);
         assert_eq!(st["log"].as_array().unwrap().len(), 2);
         assert_eq!(st["log"][0]["source"], "external");
@@ -2791,6 +2900,40 @@ mod tests {
              "signed_today": true, "mode": "travel"}
         ]), &mut st4);
         assert_eq!(st4["log"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn manual_activity_resumes_yesterday_and_captures_receipt_once() {
+        let mut st = json!({"log":[{"store":"workbuddy-intl","account":"current","source":"external","at":"2026-12-01"}],
+            "done":{}, "pending":{}, "expired":[{"key":"workbuddy-intl@old|2026-11-08"}],
+            "hidden_by_card":["workbuddy-intl\u{1f}old"]});
+        let mut item = json!({"product":"workbuddy-intl","account":"nickname","ledger_account":"current","today":"2026-12-02",
+            "signed_today":true,"activity_at":"09:00","bonus_entries":[]});
+        let y = "workbuddy-intl@current|2026-12-01";
+        let t = "workbuddy-intl@current|2026-12-02";
+        observe_intl_activity(&item, &mut st);
+        let deadlines = st["pending"].clone();
+        observe_intl_activity(&item, &mut st);
+        assert_eq!(st["pending"], deadlines);
+        assert_eq!(st["log"].as_array().unwrap().len(), 2);
+        assert_eq!(st["pending"][y]["expect"], "今天这 30 积分");
+        item["bonus_entries"] = json!([{"inferred_activity_date":"2026-12-01","arrived_at":"2026-12-02 05:06:07"}]);
+        observe_intl_activity(&item, &mut st);
+        assert_eq!(st["pending"][y]["receipt"]["arrived_at"], "2026-12-02 05:06:07");
+        let entry = json!({"key":y,"activity_date":"2026-12-01","account":"current","store":"workbuddy-intl",
+            "log_date":"2026-12-02","log_time":"05:06:07"});
+        for _ in 0..2 {
+            commit_arrivals(&mut st, &mut vec![y.into()], &mut vec![entry.clone()], &mut vec![]);
+            observe_intl_activity(&item, &mut st);
+        }
+        assert_eq!(st["log"].as_array().unwrap().len(), 3);
+        assert!(st["pending"][y].is_null());
+        assert!(st["pending"][t].is_object());
+        item["ledger_account"] = json!("old");
+        observe_intl_activity(&item, &mut st);
+        assert_eq!(st["pending"].as_object().unwrap().len(), 1);
+        assert_eq!(public_state(&st)["expired"], json!([]));
+        assert_eq!(st["expired"].as_array().unwrap().len(), 1);
     }
 
     /// 到期那一条必须把「欠的是哪天、盯到什么时候」一起带走，否则界面只剩一句空话

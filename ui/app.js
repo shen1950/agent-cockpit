@@ -20,7 +20,7 @@ const S = {
   ciWait: {},
   // API 页勾选中的 key（键 = 站点id|keyid）。站点内批量操作全靠它。
   keySel: null,
-  // 签到页领取日志的时间范围：today / d7 / d30 / all（默认只看今天）
+  // 签到页领取日志的时间范围：today / yesterday / d7 / d30 / all（默认只看今天）
   ciLogRange: 'today',
   // 领取日志的表头筛选（WPS 打勾清单那意思）：三个都是数组，[] = 不筛，
   // 勾几个筛几个（她 2026-11-08 要的多选）
@@ -1757,7 +1757,7 @@ function renderCheckin() {
   const sig = JSON.stringify([d && d.items, d && d.state, d && d.placeholder, d && d.agenthub_error,
     // ciLoading 不进签名：它只是状态栏的"正在刷新…"字样，跳过重建时那行
     // 文字会单独更新；进签名会让每次点补记/刷新都白重建一遍
-    d && d.refreshing, st, S.ciLogRange, S.ciFold, S.ciWait,
+    d && d.refreshing, st, localDay(), S.ciLogRange, S.ciFold, S.ciWait,
     // 表头筛选状态必须进签名：她 2026-11-08 选了筛选值页面纹丝不动——
     // 签名没算它，renderCheckin 以为"内容没变"直接跳过重建，筛选落不到列表上
     S.ciLogDay, S.ciLogKind, S.ciLogWho, S.checkinAuto, S.checkinMute,
@@ -2123,6 +2123,7 @@ function ciLogColHead(label, active, menuId, tip, items, getSel, onPick) {
 /* 领取日志面板：今天 / 近 7 天 / 近 30 天 / 全部 + 按类型/按 Agent 筛选 + 导出 CSV */
 const CI_LOG_RANGES = [
   ['today', '今天', 0],
+  ['yesterday', '昨天', 1],
   ['d7', '近 7 天', 6],
   ['d30', '近 30 天', 29],
   ['all', '全部', null],
@@ -2137,7 +2138,8 @@ function ciLogPanel(d) {
   const range = S.ciLogRange || 'today';
   const def = CI_LOG_RANGES.find((x) => x[0] === range) || CI_LOG_RANGES[0];
   const from = def[2] == null ? '' : localDay(def[2]);
-  const ranged = from ? all.filter((x) => (x.at || '') >= from) : all;
+  const singleDay = range === 'today' || range === 'yesterday';
+  const ranged = from ? all.filter((x) => singleDay ? x.at === from : (x.at || '') >= from) : all;
   // 表头筛选（她 2026-11-08 要的 WPS 表格那意思）：三列表头各带小三角——
   // 时间筛具体某天、Agent·账号筛号、结果筛类型；各列计数互不管对方筛到哪
   const dayCount = new Map();
@@ -2165,7 +2167,7 @@ function ciLogPanel(d) {
   const head = el('div', { class: 'ciloghead' },
     el('b', {}, '领取日志'),
     el('span', { class: 'kv' }, rows.length
-      ? `${rows.length} 条${(S.ciLogDay.length || S.ciLogKind.length || S.ciLogWho.length) ? `（筛自 ${ranged.length}）` : from ? `（${from} 起）` : ''}`
+      ? `${rows.length} 条${(S.ciLogDay.length || S.ciLogKind.length || S.ciLogWho.length) ? `（筛自 ${ranged.length}）` : from ? `（${from}${singleDay ? '' : ' 起'}）` : ''}`
       : (ranged.length ? '这几个筛选条件下没有记录' : '这段时间没有记录')));
   head.appendChild(el('span', { class: 'sp' }));
   for (const [id, label] of CI_LOG_RANGES) {
