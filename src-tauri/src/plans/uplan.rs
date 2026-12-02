@@ -93,6 +93,7 @@ pub(super) fn snapshot(body: &Value) -> Result<(Value, Value), String> {
         "total": total, "used": used, "left": left,
         "expires_on": super::expires_text(Some(expiry), time_unit),
     });
+
     let gifts = detail["giftQuotas"].as_array().map(|rows| {
         rows.iter().filter_map(|row| {
             let model = row["modelId"].as_str()?.trim();

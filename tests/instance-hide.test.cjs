@@ -65,7 +65,33 @@ test('签到账号行的隐藏读独立清单，且清单会落盘（刷新后�
   const sync = slice(checkin, 'fn sync_checkin_hidden(');
   assert.match(sync, /set_hidden_key/, '清单要写进 state，刷新重建账号行时才认得');
   assert.match(sync, /save_state\(&st\)/, '清单要落盘');
-  // 领取也不该被账号卡的隐藏拦住
+  // 领取守卫：显式账号与产品行（解析当前登录号）都要拦被隐藏的号
   const claim = slice(checkin, 'pub fn claim(');
   assert.match(claim, /account_hidden\(&load_state\(\), store, name\)/);
+  assert.match(claim, /acct\.is_none\(\) && per_account\(store\)/,
+    '产品行不传 account 时也要解析当前登录号再查隐藏，否则 qoder/qoder-cn 能绕过去');
+});
+
+test('卡隐藏与签到隐藏分两份清单，恢复卡不清掉用户的独立选择', () => {
+  assert.match(checkin, /fn card_hidden_list\(/, '要有卡隐藏那份清单');
+  assert.match(checkin, /"hidden_by_card"/, '卡隐藏键落在 hidden_by_card');
+  const ah = slice(checkin, 'fn account_hidden(');
+  assert.match(ah, /hidden_list\(st\)/);
+  assert.match(ah, /card_hidden_list\(st\)/, '两份清单任一命中都算隐藏');
+  const card = slice(checkin, 'pub fn set_card_hidden(');
+  assert.match(card, /sync_checkin_hidden\(store, name, hide, true\)/, '卡联动写卡那份');
+  const acct = checkin.slice(checkin.indexOf('pub fn set_account_hidden('),
+    checkin.indexOf('pub fn set_card_hidden('));
+  assert.match(acct, /sync_checkin_hidden\(store, name, hide, false\)/, '签到隐藏写用户那份');
+  assert.match(acct, /return set_card_hidden\(app_id, name, false\)/,
+    '卡隐藏导致的行隐藏，恢复时委托恢复卡，不再死胡同');
+});
+
+test('单卡隐藏也展开（含整机一份登录态的产品），刷新按清单补标记，改名迁移隐藏键', () => {
+  const items = slice(checkin, 'pub fn account_items(', '\n/// 签到隐藏的账号清单');
+  assert.match(items, /cards\.len\(\) < 2 && !cards\.first\(\)\.is_some_and\(\|\(_, hidden\)\| \*hidden\)/,
+    '唯一的号被隐藏就要摆出隐藏行，不再限定 per_account');
+  assert.match(checkin, /fn reconcile_hidden_marks\(/, '刷新取锁后按清单补齐隐藏标记');
+  assert.match(checkin, /fn rename_hidden_keys\(/, '改名要迁移两份隐藏清单的键');
+  assert.match(checkin, /pub fn reconcile_card_hidden_once\(/, '启动对账旧数据');
 });

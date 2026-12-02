@@ -208,6 +208,7 @@
     if (!inst.length) { list.append(el('div', { class: 'card empty' }, txt('还没有账号档案，先在桌面端建卡'))); }
     let lastApp = '';
     for (const i of inst) {
+      if (i.hidden === true) continue;
       if (i.app_name !== lastApp) {
         lastApp = i.app_name;
         list.append(el('div', { class: 'meta', style: 'margin:4px 2px 6px' }, txt(lastApp)));

@@ -59,6 +59,8 @@
           item.granted_src === 'snapshot' ? '' : item.granted_on || '', number(item.total),
         ];
         const key = JSON.stringify([instance.app, quota.user_id || instance.name, identity]);
+        // 绑定补上 user_id 后主键会变；另存一份按卡名的键，隐藏状态才不会因为换键而"复活"
+        const altKey = quota.user_id ? JSON.stringify([instance.app, instance.name, identity]) : null;
         if (seen.has(key)) return;
         seen.add(key);
         const group = expiryGroup(dayOffset, expired);
@@ -68,7 +70,7 @@
         const amount = known;
         const unit = item.unit || quota.unit || 'credits';
         rows.push({
-          key, appId: instance.app, app: names.get(instance.app) || instance.app,
+          key, altKey, appId: instance.app, app: names.get(instance.app) || instance.app,
           account: instance.name, type, label: item.label || '', resourceId: item.resource_id || '',
           group, dayOffset, expired, fresh: accountFresh && (accountSummary || !quota.detail_stale), summary,
           status: expired ? (dayOffset === -1 ? '昨天已过期' : '今天已过期')
@@ -204,6 +206,9 @@
 
   function create({ el, storage, notify, onChange }) {
     const hidden = createHiddenStore(storage);
+    const isHidden = row => hidden.has(row.key) || (row.altKey != null && hidden.has(row.altKey));
+    const hideRow = row => { hidden.hide(row.key); if (row.altKey != null) hidden.hide(row.altKey); };
+    const restoreRow = row => { hidden.restore(row.key); if (row.altKey != null) hidden.restore(row.altKey); };
     let rows = [];
     let showHidden = false;
     const folded = { expired: true, spent: true };
@@ -300,15 +305,15 @@
       (actions[Math.min(focusIndex, actions.length - 1)] || hiddenButton).focus();
     }
     function draw(force = false) {
-      const signature = JSON.stringify([rows, showHidden, folded, rows.map(row => hidden.has(row.key))]);
+      const signature = JSON.stringify([rows, showHidden, folded, rows.map(row => isHidden(row))]);
       if (!force && signature === lastSignature) return;
       lastSignature = signature;
       countdownNodes = [];
       const now = Date.now();
       const scrollTop = body.scrollTop;
       const focusedKey = document.activeElement?.dataset?.expiryKey;
-      const visible = rows.filter(row => !hidden.has(row.key));
-      const concealed = rows.filter(row => hidden.has(row.key));
+      const visible = rows.filter(row => !isHidden(row));
+      const concealed = rows.filter(row => isHidden(row));
       const shown = showHidden ? concealed : visible.filter(row =>
         !foldControls.some(({ key, matches }) => folded[key] && matches(row)));
       heading.textContent = showHidden ? `⏳ ${concealed.length} 笔积分已隐藏` : `⏳ ${shown.length} 笔积分临期`;
@@ -334,7 +339,7 @@
       const list = el('div', { class: 'expiry-list', role: 'list' });
       shown.forEach((row, index) => {
         const action = button(showHidden ? '恢复' : '隐藏', 'expiry-row-action', () => {
-          changeHidden(() => showHidden ? hidden.restore(row.key) : hidden.hide(row.key),
+          changeHidden(() => showHidden ? restoreRow(row) : hideRow(row),
             showHidden ? '已恢复这笔提醒' : '已隐藏，可在底部恢复', index);
         }, showHidden ? '恢复这笔到期提醒' : '只隐藏这笔积分，不影响后续新批次');
         action.dataset.expiryKey = row.key;
@@ -367,13 +372,13 @@
         .find(action => action.dataset.expiryKey === focusedKey)?.focus({ preventScroll: true });
     }
     return {
-      visible() { return rows.filter(row => !hidden.has(row.key)); },
+      visible() { return rows.filter(row => !isHidden(row)); },
       update(data) {
         currentData = data;
         rows = collect(data);
         renderedDay = localDay(new Date());
         if (!modal.hidden) draw();
-        return { visible: rows.filter(row => !hidden.has(row.key)), hiddenCount: rows.filter(row => hidden.has(row.key)).length };
+        return { visible: rows.filter(row => !isHidden(row)), hiddenCount: rows.filter(row => isHidden(row)).length };
       },
       open() {
         returnFocus = document.activeElement;

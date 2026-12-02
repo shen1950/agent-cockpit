@@ -133,6 +133,16 @@ pub fn make_id(host: &str, kind: &str, name: &str) -> String {
     format!("{host}{ID_SEP}{kind}{ID_SEP}{name}")
 }
 
+/// 同一宿主里两个市场可以装同名插件：主键必须带市场，否则两行共用一个 ID，
+/// 按钮点了只能报「没找到」。展示用的 name 保持原名不动。
+fn scoped_id(host: &str, kind: &str, scope: &str, name: &str) -> String {
+    if scope.is_empty() {
+        make_id(host, kind, name)
+    } else {
+        make_id(host, kind, &format!("{scope}/{name}"))
+    }
+}
+
 /// 公共项（跨工具共享技能、未归属扩展）：不挂在任何 Agent 名下，
 /// 所以没有启停可言，界面上只给「打开目录」。
 fn common_item(kind: &str, name: &str) -> ExtItem {
@@ -175,33 +185,48 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-/// 先复制一份带时间戳的备份，再原子改写。宿主配置被写坏等于客户端起不来，
-/// 所以这里不直接用 `fs::write`（那会先截断，另一边正在读就拿到半截 JSON）。
-fn write_json_guarded(path: &Path, value: &Value) -> Result<(), String> {
+/// 同目录临时文件 + 原子改名。任何宿主配置文件都走这里，避免 `fs::write`
+/// 先截断再写入、宿主恰好在读时拿到半截内容（JSON 坏掉等于客户端起不来）。
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("无法创建目录 {}：{e}", parent.display()))?;
-    }
-    if path.exists() {
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let bak = path.with_file_name(format!(
-            "{}.extbak-{stamp}",
-            path.file_name().and_then(|s| s.to_str()).unwrap_or("config")
-        ));
-        fs::copy(path, &bak).map_err(|e| format!("备份 {} 失败：{e}", path.display()))?;
     }
     let parent = path.parent().unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(parent)
         .map_err(|e| format!("无法在 {} 建临时文件：{e}", parent.display()))?;
     {
         use std::io::Write;
-        serde_json::to_writer_pretty(tmp.as_file_mut(), value)
-            .map_err(|e| format!("序列化失败：{e}"))?;
+        tmp.as_file_mut().write_all(bytes).map_err(|e| format!("写入临时文件失败：{e}"))?;
         tmp.flush().map_err(|e| format!("写入临时文件失败：{e}"))?;
         tmp.as_file().sync_all().map_err(|e| format!("落盘失败：{e}"))?;
     }
     tmp.persist(path)
         .map_err(|e| format!("覆盖 {} 失败，原文件未截断：{}", path.display(), e.error))?;
     Ok(())
+}
+
+/// 带时间戳备份；同一秒内连写两份时追加 -2、-3，不会互相覆盖。
+fn backup_file(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("config");
+    let mut bak = path.with_file_name(format!("{base}.extbak-{stamp}"));
+    let mut n = 1;
+    while bak.exists() {
+        bak = path.with_file_name(format!("{base}.extbak-{stamp}-{n}"));
+        n += 1;
+    }
+    fs::copy(path, &bak).map_err(|e| format!("备份 {} 失败：{e}", path.display()))?;
+    Ok(())
+}
+
+/// 先复制一份带时间戳的备份，再原子改写。
+fn write_json_guarded(path: &Path, value: &Value) -> Result<(), String> {
+    backup_file(path)?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| format!("序列化失败：{e}"))?;
+    write_atomic(path, &bytes)
 }
 
 fn mtime_secs(path: &Path) -> i64 {
@@ -355,6 +380,19 @@ struct Manifest {
     config_value: Value,
     #[serde(default)]
     config_only: bool,
+    /// 同一个扩展可能登记在多份配置里（WorkBuddy：settings.json 的开关
+    /// + installed_plugins.json 的安装登记），逐份记录、还原时一起放回去
+    #[serde(default)]
+    extra_configs: Vec<ConfigEdit>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+struct ConfigEdit {
+    config_path: String,
+    #[serde(default)]
+    config_key: Vec<String>,
+    #[serde(default)]
+    config_value: Value,
 }
 
 fn manifest_path(dir: &Path) -> PathBuf {
@@ -390,8 +428,8 @@ fn quarantine(src: &Path, m: &Manifest) -> Result<PathBuf, String> {
         n += 1;
     }
     fs::create_dir(&dir).map_err(|e| format!("无法创建隔离目录：{e}"))?;
-    fs::write(manifest_path(&dir), serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("写清单失败：{e}"))?;
+    let bytes = serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?;
+    write_atomic(&manifest_path(&dir), &bytes).map_err(|e| format!("写清单失败：{e}"))?;
     if !m.config_only {
         if let Err(e) = move_path(src, &dir.join("content")) {
             if !dir.join("content").exists() {
@@ -402,6 +440,52 @@ fn quarantine(src: &Path, m: &Manifest) -> Result<PathBuf, String> {
         }
     }
     Ok(dir)
+}
+
+/// 把一条被删掉的配置项放回宿主文件；已有同名且内容不同就拒绝（人工处理），
+/// 同名同值视为已经还原过。
+fn restore_config_edit(path: &str, key: &[String], value: &Value) -> Result<(), String> {
+    if path.is_empty() || key.is_empty() {
+        return Ok(());
+    }
+    let cfg_path = PathBuf::from(path);
+    let mut cfg = read_json(&cfg_path).filter(Value::is_object).ok_or("宿主配置无法读取，保留隔离副本")?;
+    match key.iter().try_fold(&cfg, |v, k| v.get(k)) {
+        Some(current) if current != value => return Err("宿主已有同名配置，保留隔离副本".into()),
+        None => {
+            insert_path(&mut cfg, key, value.clone());
+            write_json_guarded(&cfg_path, &cfg)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 还原前只走这里：拒绝清单里指向用户主目录之外的配置（隔离区可被本机程序伪造，
+/// 至少不让人借「还原」往任意 JSON 里插键）。
+fn validate_manifest(m: &Manifest) -> Result<(), String> {
+    let h = home();
+    let mut paths: Vec<&str> = Vec::new();
+    if !m.config_path.is_empty() {
+        paths.push(&m.config_path);
+    }
+    for e in &m.extra_configs {
+        if !e.config_path.is_empty() {
+            paths.push(&e.config_path);
+        }
+    }
+    for p in paths {
+        if !Path::new(p).starts_with(&h) {
+            return Err(format!("清单里的配置路径不在用户主目录下，拒绝写入：{p}"));
+        }
+    }
+    Ok(())
+}
+
+fn restore_checked(manifest_dir: &Path) -> Result<PathBuf, String> {
+    let m = read_manifest(manifest_dir).ok_or("隔离区清单读不出来")?;
+    validate_manifest(&m)?;
+    restore_dir(manifest_dir)
 }
 
 /// 从隔离区还原一条清单。返回还原后的目录。
@@ -418,27 +502,14 @@ fn restore_dir(manifest_dir: &Path) -> Result<PathBuf, String> {
     if !m.config_only && fs::symlink_metadata(&orig).is_ok() {
         return Err(format!("原位置已经有同名目录：{}", orig.display()));
     }
-    if !m.config_path.is_empty() && !m.config_key.is_empty() {
-        let cfg_path = PathBuf::from(&m.config_path);
-        let mut cfg = read_json(&cfg_path).filter(Value::is_object).ok_or("宿主配置无法读取，保留隔离副本")?;
-        let mut node = &cfg;
-        for key in &m.config_key {
-            if !node.is_object() { return Err("宿主配置结构已变化，保留隔离副本".into()); }
-            let Some(next) = node.get(key) else { break };
-            node = next;
-        }
-        let old = m.config_key.iter().try_fold(&cfg, |v, k| v.get(k));
-        match old {
-            Some(current) if current != &m.config_value => return Err("宿主已有同名配置，保留隔离副本".into()),
-            None => {
-                insert_path(&mut cfg, &m.config_key, m.config_value.clone());
-                write_json_guarded(&cfg_path, &cfg)?;
-            }
-            _ => {}
-        }
+    restore_config_edit(&m.config_path, &m.config_key, &m.config_value)?;
+    for extra in &m.extra_configs {
+        restore_config_edit(&extra.config_path, &extra.config_key, &extra.config_value)?;
     }
     if !m.config_only { move_path(&content, &orig)?; }
-    fs::remove_dir_all(manifest_dir).map_err(|e| format!("还原成功但清单目录没清掉：{e}"))?;
+    // 目录和配置都已经还原：清单目录清不掉只说明残留一份记录，
+    // 不把成功说成失败（扫描侧会跳过没有 content 的残留清单）
+    let _ = fs::remove_dir_all(manifest_dir);
     Ok(orig)
 }
 
@@ -574,10 +645,12 @@ fn scan_claude(app: &AppDef) -> Vec<ExtItem> {
 
     let plugins_root = home().join(".claude").join("plugins");
     for market in list_subdirs(&plugins_root.join("cache")) {
+        let market_name = market.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
         for dir in list_subdirs(&market) {
             let Some(name) = dir.file_name().and_then(|s| s.to_str()).map(str::to_string) else { continue };
             let mut item = ExtItem::new(app, KIND_PLUGIN, &name);
-            item.source = market.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            item.id = scoped_id(&app.id, KIND_PLUGIN, &market_name, &name);
+            item.source = market_name.clone();
             let manifest = read_json(&dir.join("plugin.json")).unwrap_or_else(|| json!({}));
             item.detail = manifest["description"].as_str().unwrap_or("").to_string();
             item.version = manifest["version"].as_str().unwrap_or("").to_string();
@@ -627,10 +700,12 @@ fn scan_codex(app: &AppDef) -> Vec<ExtItem> {
 
     let cache = home().join(".codex").join("plugins").join("cache");
     for market in list_subdirs(&cache) {
+        let market_name = market.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
         for dir in list_subdirs(&market) {
             let Some(name) = dir.file_name().and_then(|s| s.to_str()).map(str::to_string) else { continue };
             let mut item = ExtItem::new(app, KIND_PLUGIN, &name);
-            item.source = market.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            item.id = scoped_id(&app.id, KIND_PLUGIN, &market_name, &name);
+            item.source = market_name.clone();
             item.install_time = mtime_secs(&dir);
             let (size, binaries) = dir_size(&dir);
             item.size_bytes = size;
@@ -760,6 +835,8 @@ fn scan_workbuddy(app: &AppDef) -> Vec<ExtItem> {
                 KIND_PLUGIN
             };
             let mut item = ExtItem::new(app, kind, short);
+            // 插件登记键本身就是「短名@市场」，直接拿来当 ID 的唯一后缀
+            item.id = make_id(&app.id, kind, id);
             item.removable = fs::canonicalize(root.join("cache")).ok()
                 .zip(fs::canonicalize(&dir).ok())
                 .is_some_and(|(cache, path)| path != cache && path.starts_with(cache));
@@ -803,28 +880,44 @@ fn scan_workbuddy(app: &AppDef) -> Vec<ExtItem> {
     out
 }
 
+/// VS Code 一系的扩展目录：官方约定是 `~/.<宿主>/extensions`（VS Code 自身
+/// 是 `~/.vscode/extensions`）。旧版实现写成 `~/.<宿主>.extensions`，两个都试，
+/// 兼容早期版本可能已经选过的位置。
+fn vscode_ext_dirs(app_id: &str) -> Vec<PathBuf> {
+    vec![
+        home().join(format!(".{app_id}")).join("extensions"),
+        home().join(format!(".{app_id}.extensions")),
+    ]
+}
+
 /// VS Code 一系的扩展目录（Cursor / Windsurf / Zed / Kiro）。
 /// 本机没装这几个，属于按通用布局实现的适配器，未经真机验证。
 fn scan_vscode(app: &AppDef) -> Vec<ExtItem> {
     let mut out = Vec::new();
-    let dir = home().join(format!(".{}.extensions", app.id));
-    if !dir.is_dir() {
-        return out;
-    }
-    for sub in list_subdirs(&dir) {
-        let Some(name) = sub.file_name().and_then(|s| s.to_str()).map(str::to_string) else { continue };
-        if name.starts_with('.') {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for dir in vscode_ext_dirs(&app.id) {
+        if !dir.is_dir() {
             continue;
         }
-        let mut item = ExtItem::new(app, KIND_PLUGIN, &name);
-        item.source = "扩展市场".into();
-        item.note = "停用需移出目录".into();
-        item.install_time = mtime_secs(&sub);
-        let (size, binaries) = dir_size(&sub);
-        item.size_bytes = size;
-        item.has_binaries = binaries;
-        item.path = sub.to_string_lossy().into_owned();
-        out.push(item);
+        for sub in list_subdirs(&dir) {
+            let Some(name) = sub.file_name().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = sub.to_string_lossy().into_owned();
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let mut item = ExtItem::new(app, KIND_PLUGIN, &name);
+            item.source = "扩展市场".into();
+            item.note = "停用需移出目录".into();
+            item.install_time = mtime_secs(&sub);
+            let (size, binaries) = dir_size(&sub);
+            item.size_bytes = size;
+            item.has_binaries = binaries;
+            item.path = path;
+            out.push(item);
+        }
     }
     out
 }
@@ -861,17 +954,51 @@ fn scan_key(app_id: &str) -> Option<PathBuf> {
         "claude" => Some(home().join(".claude")),
         "codex" => Some(home().join(".codex")),
         "workbuddy" => Some(home().join(".workbuddy")),
-        "vscode" => Some(home().join(format!(".{app_id}.extensions"))),
+        "vscode" => Some(home().join(format!(".{app_id}"))),
         _ => None,
     }
 }
 
-/// 扫描所有「已安装或数据目录还在」的宿主，外加跨工具公共技能。
+/// 宿主配置文件读不出来时不能静默当成「没有扩展」：列成告警让界面能说话。
+fn config_warnings() -> Vec<String> {
+    let mut out = Vec::new();
+    {
+        let mut check_json = |path: PathBuf, label: &str| {
+            if path.exists() && read_json(&path).is_none() {
+                out.push(format!("{label} 解析失败：{}", path.display()));
+            }
+        };
+        check_json(gemini_config().join("config.json"), "Antigravity 设置");
+        check_json(gemini_config().join("mcp_config.json"), "Antigravity MCP 配置");
+        check_json(home().join(".claude.json"), "Claude 配置");
+        check_json(
+            home().join(".workbuddy").join("plugins").join("installed_plugins.json"),
+            "WorkBuddy 插件登记",
+        );
+        check_json(home().join(".workbuddy").join("settings.json"), "WorkBuddy 设置");
+    }
+    let toml = home().join(".codex").join("config.toml");
+    if toml.exists() && fs::read_to_string(&toml).is_err() {
+        out.push(format!("Codex config.toml 读取失败：{}", toml.display()));
+    }
+    out
+}
+
+/// 扫描所有「已安装或数据目录还在」的宿主，外加跨工具公共技能与隔离区。
 /// 没装的内置条目不扫，否则每次进页面都要等一遍无谓的目录探测。
-pub fn scan() -> Vec<ExtItem> {
+/// 整个扫描有 4 秒预算：慢盘/巨大目录不至于让界面一直停在「正在扫描」。
+fn scan_all() -> (Vec<ExtItem>, Vec<String>) {
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(4);
+    let mut warnings = config_warnings();
+    let mut timed_out = false;
     let mut items: Vec<ExtItem> = Vec::new();
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for app in crate::registry::all_apps_raw() {
+        if started.elapsed() > budget {
+            timed_out = true;
+            break;
+        }
         let Some(key) = scan_key(&app.id) else { continue };
         if !seen.insert(key) {
             continue;
@@ -881,10 +1008,20 @@ pub fn scan() -> Vec<ExtItem> {
         }
         items.extend(scan_host(&app));
     }
-    items.extend(scan_common_skills());
+    if !timed_out {
+        if started.elapsed() > budget {
+            timed_out = true;
+        } else {
+            items.extend(scan_common_skills());
+        }
+    }
+    // 隔离区必须列出来：否则超时跳过宿主时，被停用的东西连还原入口都没了
     items.extend(scan_quarantine());
+    if timed_out {
+        warnings.push("扫描超过 4 秒，剩余宿主本次跳过；结果可能不全，稍后可点「重新扫描」".into());
+    }
     items.sort_by(|a, b| b.install_time.cmp(&a.install_time));
-    items
+    (items, warnings)
 }
 
 /// 跨工具公共技能：`~/.agents/skills`（catalog 里写明驾驶舱与 agenthub/AgentFind 共用）。
@@ -914,7 +1051,7 @@ fn host_data_present(app_id: &str) -> bool {
         Some("claude") => home().join(".claude").is_dir(),
         Some("codex") => home().join(".codex").is_dir(),
         Some("workbuddy") => home().join(".workbuddy").is_dir(),
-        Some("vscode") => home().join(format!(".{app_id}.extensions")).is_dir(),
+        Some("vscode") => vscode_ext_dirs(app_id).iter().any(|d| d.is_dir()),
         _ => false,
     }
 }
@@ -925,6 +1062,10 @@ fn scan_quarantine() -> Vec<ExtItem> {
     for dir in quarantine_dirs() {
         let Some(m) = read_manifest(&dir) else { continue };
         let content = dir.join("content");
+        // 残留清单（还原后没清理掉）没有 content，不能当成一条可还原的扩展再列出来
+        if !m.config_only && !content.exists() {
+            continue;
+        }
         let (size, binaries) = if content.is_dir() { dir_size(&content) } else { (0, false) };
         out.push(ExtItem {
             id: m.id.clone(),
@@ -953,18 +1094,35 @@ fn scan_quarantine() -> Vec<ExtItem> {
 
 // ---------------------------------------------------------------- 操作
 
-fn find_live(host: &str, kind: &str, name: &str) -> Option<ExtItem> {
-    let app = crate::registry::app_def(host)?;
-    let mut matches = scan_host(&app).into_iter().filter(|i| i.kind == kind && i.name == name);
+fn find_live_id(id: &str) -> Option<ExtItem> {
+    let (host, _kind, _name) = parse_id(id)?;
+    let app = crate::registry::app_def(&host)?;
+    let mut matches = scan_host(&app).into_iter().filter(|i| i.id == id);
     let item = matches.next()?;
     matches.next().is_none().then_some(item)
 }
 
+/// 公共技能不挂在任何宿主名下，单独按 ID 找（「打开」按钮要用）。
+fn find_item(id: &str) -> Option<ExtItem> {
+    if id.starts_with(&format!("common{ID_SEP}")) {
+        scan_common_skills().into_iter().find(|i| i.id == id)
+    } else {
+        find_live_id(id)
+    }
+}
+
+fn rollback_quarantine(dir: &Path) -> String {
+    match restore_checked(dir) {
+        Ok(_) => "已把目录和配置还原".into(),
+        Err(e) => format!("自动还原也失败了（{e}），请到隔离区手工还原"),
+    }
+}
+
 /// 启停。配置型的改配置；目录型的移出 / 还原。
 pub fn toggle(id: &str, enable: bool) -> Result<String, String> {
-    let (host, kind, name) = parse_id(id).ok_or("扩展 ID 解析失败")?;
+    let (_, _, name) = parse_id(id).ok_or("扩展 ID 解析失败")?;
     if !enable {
-        let item = find_live(&host, &kind, &name).ok_or("没找到这个扩展，可能已经卸载了")?;
+        let item = find_live_id(id).ok_or("没找到这个扩展，可能已经卸载了")?;
         if item.config_bound {
             set_config_enabled(&item, false)?;
             Ok(format!("已停用 {}（改的是宿主配置，重启{}生效）", item.name, item.host_name))
@@ -985,6 +1143,7 @@ pub fn toggle(id: &str, enable: bool) -> Result<String, String> {
                 config_key: Vec::new(),
                 config_value: Value::Null,
                 config_only: false,
+                extra_configs: Vec::new(),
             };
             quarantine(&PathBuf::from(&item.path), &m)?;
             Ok(format!("已把 {} 移进隔离区，可随时还原", item.name))
@@ -992,18 +1151,18 @@ pub fn toggle(id: &str, enable: bool) -> Result<String, String> {
     } else {
         // 启用：优先看隔离区里有没有同 ID 的清单
         if let Some(dir) = find_quarantine(id) {
-            restore_dir(&dir)?;
+            restore_checked(&dir)?;
             return Ok(format!("已还原 {}", name));
         }
-        let item = find_live(&host, &kind, &name).ok_or("没找到这个扩展")?;
+        let item = find_live_id(id).ok_or("没找到这个扩展")?;
         set_config_enabled(&item, true)?;
         Ok(format!("已启用 {}", item.name))
     }
 }
 
 pub fn uninstall(id: &str) -> Result<String, String> {
-    let (host, kind, name) = parse_id(id).ok_or("扩展 ID 解析失败")?;
-    let item = find_live(&host, &kind, &name).ok_or("没找到这个扩展，可能已经卸载了")?;
+    parse_id(id).ok_or("扩展 ID 解析失败")?;
+    let item = find_live_id(id).ok_or("没找到这个扩展，可能已经卸载了")?;
     if !item.removable {
         return Err("这类扩展只能停用，没有实现卸载".into());
     }
@@ -1011,6 +1170,8 @@ pub fn uninstall(id: &str) -> Result<String, String> {
     let mut config_path = String::new();
     let mut config_key = Vec::new();
     let mut config_value = Value::Null;
+    let mut extra_configs: Vec<ConfigEdit> = Vec::new();
+    let mut pending_extras: Vec<(PathBuf, Value)> = Vec::new();
 
     if item.config_bound {
         let (path, key, value, cfg) = prepare_config_removal(&item)?;
@@ -1020,6 +1181,21 @@ pub fn uninstall(id: &str) -> Result<String, String> {
         config_path = path;
         config_key = key;
         config_value = value;
+
+        // WorkBuddy 除了开关，还在 installed_plugins.json 里登记了安装目录；
+        // 不删这条，宿主会认为插件仍在，下次启动可能自己装回来。
+        if item.host_kind == "workbuddy"
+            && matches!(item.kind.as_str(), KIND_PLUGIN | KIND_CONNECTOR)
+        {
+            if let Some((path, key, value, cfg)) = prepare_workbuddy_registry_removal(&item)? {
+                extra_configs.push(ConfigEdit {
+                    config_path: path.to_string_lossy().into_owned(),
+                    config_key: key,
+                    config_value: value,
+                });
+                pending_extras.push((path, cfg));
+            }
+        }
     }
     let m = Manifest {
         id: item.id.clone(),
@@ -1037,18 +1213,60 @@ pub fn uninstall(id: &str) -> Result<String, String> {
         config_key,
         config_value,
         config_only: item.kind == KIND_MCP,
+        extra_configs,
     };
-    quarantine(&PathBuf::from(&item.path), &m)?;
+    let qdir = quarantine(&PathBuf::from(&item.path), &m)?;
     if let Some((path, cfg)) = pending_config {
-        write_json_guarded(&path, &cfg)?;
+        if let Err(e) = write_json_guarded(&path, &cfg) {
+            let rb = rollback_quarantine(&qdir);
+            return Err(format!("写回宿主配置失败：{e}；{rb}"));
+        }
+    }
+    for (path, cfg) in pending_extras {
+        if let Err(e) = write_json_guarded(&path, &cfg) {
+            let rb = rollback_quarantine(&qdir);
+            return Err(format!("写回 WorkBuddy 插件登记失败：{e}；{rb}"));
+        }
     }
     Ok(format!("已卸载 {}（原目录进隔离区，可还原）", item.name))
 }
 
 pub fn restore(id: &str) -> Result<String, String> {
     let dir = find_quarantine(id).ok_or("隔离区里没有这个扩展")?;
-    let orig = restore_dir(&dir)?;
+    let orig = restore_checked(&dir)?;
     Ok(format!("已还原到 {}", orig.display()))
+}
+
+/// 打开扩展所在目录；MCP 这类 path 是配置文件的，在资源管理器里定位该文件。
+fn reveal(id: &str) -> Result<String, String> {
+    let path = if let Some(item) = find_item(id) {
+        PathBuf::from(item.path)
+    } else if let Some(dir) = find_quarantine(id) {
+        let m = read_manifest(&dir).ok_or("隔离区清单读不出来")?;
+        if m.config_only || !dir.join("content").exists() {
+            PathBuf::from(m.orig_path)
+        } else {
+            dir.join("content")
+        }
+    } else {
+        return Err("没找到这个扩展".into());
+    };
+    if !path.exists() {
+        return Err(format!("路径不存在，可能已被移动：{}", path.display()));
+    }
+    let mut command = std::process::Command::new("explorer");
+    if path.is_dir() {
+        command.arg(&path);
+    } else {
+        command.arg(format!("/select,{}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command.spawn().map_err(|e| format!("打开失败：{e}"))?;
+    Ok(if path.is_dir() { "已打开所在文件夹".into() } else { "已在资源管理器中定位".into() })
 }
 
 fn find_quarantine(id: &str) -> Option<PathBuf> {
@@ -1102,12 +1320,8 @@ fn set_config_enabled(item: &ExtItem, enable: bool) -> Result<(), String> {
             let path = home().join(".codex").join("config.toml");
             let text = fs::read_to_string(&path).map_err(|e| format!("读取 config.toml 失败：{e}"))?;
             let updated = toml_set_enabled(&text, &item.name, enable)?;
-            if path.exists() {
-                let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-                let bak = path.with_file_name(format!("config.toml.extbak-{stamp}"));
-                fs::copy(&path, &bak).map_err(|e| format!("备份 config.toml 失败：{e}"))?;
-            }
-            fs::write(&path, updated).map_err(|e| format!("写回 config.toml 失败：{e}"))
+            backup_file(&path)?;
+            write_atomic(&path, updated.as_bytes()).map_err(|e| format!("写回 config.toml 失败：{e}"))
         }
         ("antigravity", KIND_MCP) | ("claude", KIND_MCP) => {
             let path = if item.host_kind == "antigravity" {
@@ -1212,11 +1426,32 @@ fn prepare_config_removal(item: &ExtItem) -> Result<(String, Vec<String>, Value,
     }
 }
 
+/// WorkBuddy 的安装登记（`~/.workbuddy/plugins/installed_plugins.json`）。
+/// 返回（文件、键路径、原值、改后内容）；登记里本来没有这一条时返回 None。
+fn prepare_workbuddy_registry_removal(
+    item: &ExtItem,
+) -> Result<Option<(PathBuf, Vec<String>, Value, Value)>, String> {
+    let path = home().join(".workbuddy").join("plugins").join("installed_plugins.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut cfg = read_json(&path).filter(Value::is_object).ok_or("读不到 WorkBuddy 插件登记")?;
+    let full = format!("{}@{}", item.name, item.source);
+    let old = cfg
+        .get_mut("plugins")
+        .and_then(Value::as_object_mut)
+        .and_then(|o| o.remove(&full));
+    match old {
+        Some(old) => Ok(Some((path, vec!["plugins".into(), full], old, cfg))),
+        None => Ok(None),
+    }
+}
+
 // ---------------------------------------------------------------- 命令
 
 #[tauri::command]
 pub async fn extensions_list() -> Result<Value, String> {
-    let items = tauri::async_runtime::spawn_blocking(scan)
+    let (items, warnings) = tauri::async_runtime::spawn_blocking(scan_all)
         .await
         .map_err(|e| e.to_string())?;
     let hosts: Vec<String> = {
@@ -1225,10 +1460,17 @@ pub async fn extensions_list() -> Result<Value, String> {
         v.dedup();
         v
     };
+    // 新增宿主只要在 host_kind 登记一次，前端不用再维护一份映射
+    let host_kinds: serde_json::Map<String, Value> = crate::registry::all_apps_raw()
+        .iter()
+        .filter_map(|a| host_kind(&a.id).map(|k| (a.id.clone(), json!(k))))
+        .collect();
     Ok(json!({
         "ok": true,
         "items": items,
         "hosts": hosts,
+        "hostKinds": host_kinds,
+        "warnings": warnings,
         "scannedAt": now_secs(),
     }))
 }
@@ -1243,13 +1485,14 @@ pub async fn extensions_action(payload: Value) -> Result<Value, String> {
     }
     let result = tauri::async_runtime::spawn_blocking(move || {
         static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = WRITE.lock().map_err(|_| "上一次扩展操作异常结束")?;
+        // 一次 panic 毒化锁不该让整个会话的扩展操作永久失败
+        let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
         match action.as_str() {
         "toggle" => toggle(&id, enable),
         "uninstall" => uninstall(&id),
         "restore" => restore(&id),
-        // 更新按钮先在界面上留出来，接口也留好了；等各家的「怎么查新版本、
-        // 从哪拉」谈清楚再实现，现在点下去会明确回一句还没做。
+        "reveal" => reveal(&id),
+        // 更新按钮在界面上是置灰的；接口保留，等各家的版本源定下来再实现
         "update" => Err("更新功能还没实现：要先确定这个宿主从哪里查新版本".into()),
         _ => Err("未知操作".into()),
         }
@@ -1391,5 +1634,93 @@ mod tests {
         let mut v = json!({});
         insert_path(&mut v, &["plugins".into(), "p".into()], json!({ "enabled": false }));
         assert_eq!(v["plugins"]["p"]["enabled"], json!(false));
+    }
+
+    #[test]
+    fn vscode_dirs_use_the_documented_dot_dir_layout() {
+        let dirs = vscode_ext_dirs("cursor");
+        assert_eq!(dirs[0], home().join(".cursor").join("extensions"));
+        assert_eq!(dirs[1], home().join(".cursor.extensions"), "旧路径继续兜底");
+    }
+
+    #[test]
+    fn market_scoped_ids_do_not_collide() {
+        let a = scoped_id("claude", KIND_PLUGIN, "m1", "same");
+        let b = scoped_id("claude", KIND_PLUGIN, "m2", "same");
+        assert_ne!(a, b, "不同市场的同名插件必须能分开操作");
+        assert_eq!(scoped_id("claude", KIND_PLUGIN, "", "same"), make_id("claude", KIND_PLUGIN, "same"));
+    }
+
+    #[test]
+    fn atomic_write_replaces_content_and_leaves_no_temp() {
+        let temp = tempfile::tempdir().unwrap();
+        let f = temp.path().join("x.json");
+        fs::write(&f, "old").unwrap();
+        write_atomic(&f, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "new");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1, "不该留下临时文件");
+    }
+
+    #[test]
+    fn atomic_write_failure_keeps_the_target_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        assert!(write_atomic(&target, b"x").is_err());
+        assert!(target.is_dir(), "失败时原目标不能被破坏");
+    }
+
+    #[test]
+    fn backups_in_the_same_second_do_not_overwrite_each_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let f = temp.path().join("settings.json");
+        fs::write(&f, "one").unwrap();
+        backup_file(&f).unwrap();
+        fs::write(&f, "two").unwrap();
+        backup_file(&f).unwrap();
+        let baks = fs::read_dir(temp.path()).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".extbak-"))
+            .count();
+        assert_eq!(baks, 2);
+    }
+
+    #[test]
+    fn restore_puts_back_extra_config_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("q");
+        fs::create_dir(&dir).unwrap();
+        let main_cfg = temp.path().join("settings.json");
+        fs::write(&main_cfg, r#"{"enabledPlugins":{}}"#).unwrap();
+        let reg = temp.path().join("installed_plugins.json");
+        fs::write(&reg, r#"{"plugins":{}}"#).unwrap();
+        let manifest = json!({
+            "id":"x","host":"workbuddy","host_name":"WorkBuddy","kind":"plugin","name":"p",
+            "orig_path": temp.path().join("gone"), "quarantined_at":0, "reason":"uninstalled",
+            "config_path": main_cfg, "config_key": ["enabledPlugins","p@m"], "config_value": false,
+            "config_only": true,
+            "extra_configs": [{"config_path": reg, "config_key": ["plugins","p@m"], "config_value": [{"version":"1"}]}]
+        });
+        fs::write(manifest_path(&dir), manifest.to_string()).unwrap();
+        restore_dir(&dir).unwrap();
+        assert_eq!(read_json(&main_cfg).unwrap()["enabledPlugins"]["p@m"], json!(false));
+        assert_eq!(read_json(&reg).unwrap()["plugins"]["p@m"], json!([{"version":"1"}]));
+    }
+
+    #[test]
+    fn manifest_with_foreign_config_path_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("q");
+        fs::create_dir(&dir).unwrap();
+        let outside = if cfg!(windows) {
+            std::path::PathBuf::from("C:\\Windows\\system.ini")
+        } else {
+            std::path::PathBuf::from("/etc/hosts")
+        };
+        let manifest = json!({"id":"x","host":"claude","host_name":"Claude","kind":"mcp","name":"a",
+            "orig_path": outside, "quarantined_at":0, "reason":"uninstalled",
+            "config_path": outside, "config_key":["mcpServers","a"], "config_value": {},
+            "config_only": true});
+        fs::write(manifest_path(&dir), manifest.to_string()).unwrap();
+        assert!(restore_checked(&dir).is_err(), "不能借还原往主目录外写配置");
     }
 }

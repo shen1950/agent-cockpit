@@ -16,6 +16,13 @@ use serde_json::{json, Value};
 /// 六小时读不到就是真读不到（产品没开、令牌掉了），这时候报的到期日多半属于已经花光的笔。
 const STALE_ALERT_SEC: f64 = 6.0 * 3600.0;
 
+/// I2：只读客户端缓存的产品（小爱）不算 stale（它没有服务端这条路），但缓存过旧时
+/// 同样不能拿它催"临期"——几天前的旧数可能早已花光/作废，催了就是假提醒。
+/// 过旧判据与卡片上的 sync_hint 同一阈值：没读到联网时刻，或距今超过提示阈值。
+pub(crate) fn readonly_cache_too_old(observed: f64, now: f64) -> bool {
+    observed <= 0.0 || now - observed > crate::machine::xiaoai::SYNC_HINT_SEC
+}
+
 fn fmt_date(ts: f64) -> String {
     chrono::DateTime::from_timestamp(ts as i64, 0)
         .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
@@ -174,6 +181,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
 
 pub fn home_state(proxy: &Proxy) -> Value {
     let ledger = std::cell::OnceCell::new();
+    crate::checkin::reconcile_card_hidden_once();
     crate::gateway::migrate_legacy_names();
     let snap = snapshot();
     let vis = windowed_pids();
@@ -447,6 +455,9 @@ pub fn home_state(proxy: &Proxy) -> Value {
                 && (!live_error.is_empty()
                     || snap_at <= 0.0
                     || (now as f64) - snap_at > STALE_ALERT_SEC);
+            // 只读缓存虽不算 stale，但过旧时一样不许催临期（I2）；sync_hint 仍照常提示。
+            let cache_too_old = identity_only
+                && readonly_cache_too_old(m["quota_fetched_at"].as_f64().unwrap_or(0.0), now as f64);
             let mut portions: Vec<Value> = Vec::new();
             let mut sum_left = 0.0f64;
             let mut has_left = false;
@@ -677,7 +688,7 @@ pub fn home_state(proxy: &Proxy) -> Value {
                     if let (Some(dd), Some(l)) = (d, top_left) {
                         earliest_dl = Some(dd);
                         earliest_exp = e.clone();
-                        if !quota_stale && dd <= warn_days && l > 0.0 {
+                        if !quota_stale && !cache_too_old && dd <= warn_days && l > 0.0 {
                             let at = fmt_min(m["quota_detail_at"].as_f64().unwrap_or(0.0));
                             alerts.push(json!({
                                 "app": app.name, "app_id": app.id,
@@ -707,7 +718,7 @@ pub fn home_state(proxy: &Proxy) -> Value {
                     // 这一档没有"还没用完又还没作废"的笔 → expires 是空，不出到期也不出提醒
                     let Some(d) = days_left(&e) else { continue };
                     sooner(&mut earliest_dl, &mut earliest_exp, d, &e);
-                    if quota_stale || d > warn_days {
+                    if quota_stale || cache_too_old || d > warn_days {
                         continue;
                     }
                     let left = match g["left"].as_f64() {
@@ -757,7 +768,7 @@ pub fn home_state(proxy: &Proxy) -> Value {
                         continue;
                     }
                     sooner(&mut earliest_dl, &mut earliest_exp, d, &e);
-                    if quota_stale || d > warn_days {
+                    if quota_stale || cache_too_old || d > warn_days {
                         continue;
                     }
                     let en = soon.entry(e).or_insert((d, None, 0));
@@ -837,6 +848,11 @@ pub fn home_state(proxy: &Proxy) -> Value {
             let local_trend = if identity_only { None } else { crate::usage_dashboard::trend_for(&app.id, m["data_dir"].as_str().unwrap_or("")) };
             let vendor_trend = m["quota_trend"].clone();
             let preferred_trend = local_trend.clone().unwrap_or_else(|| vendor_trend.clone());
+            // 只读缓存的「有多旧/该不该提示同步」算一次复用两字段，别每卡 clone 两遍（m3）。
+            let xiaoai_hint = if identity_only {
+                let observed = m["quota_fetched_at"].as_f64().unwrap_or(0.0);
+                crate::machine::xiaoai::sync_hint(&m, observed)
+            } else { Value::Null };
             instances.push(json!({
                 "app": app.id, "app_name": app.name, "kind": app.kind,
                 "name": m["name"], "workdir": m["workdir"].as_str().unwrap_or(""),
@@ -912,14 +928,8 @@ pub fn home_state(proxy: &Proxy) -> Value {
                     // 只读客户端缓存的产品（小爱）：这份数有多旧、该不该提示"打开客户端同步"。
                     // 与上面的 stale 分开——stale 是"这数不可信"，这里是"这数有点旧了，
                     // 打开一次客户端才会变新"，两件事不能混成一件事。
-                    "sync_hint": if identity_only {
-                        let observed = m["quota_fetched_at"].as_f64().unwrap_or(0.0);
-                        crate::machine::xiaoai::sync_hint(&m.clone(), observed)["quota_syncing"].clone()
-                    } else { Value::Bool(false) },
-                    "cached_age": if identity_only {
-                        let observed = m["quota_fetched_at"].as_f64().unwrap_or(0.0);
-                        crate::machine::xiaoai::sync_hint(&m.clone(), observed)["quota_cached_age"].clone()
-                    } else { Value::Null },
+                    "sync_hint": if identity_only { xiaoai_hint["quota_syncing"].clone() } else { Value::Bool(false) },
+                    "cached_age": if identity_only { xiaoai_hint["quota_cached_age"].clone() } else { Value::Null },
                     // 只有登录账号、没有余额接口的店（MiMo/Antigravity/Coze）：
                     // live_error 是解释不是警告，话术层据此换一套说法（见 quotaMiss/staleNote）
                     "account_only": account_only,
@@ -1185,6 +1195,17 @@ fn pool_labels() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::exp_sort_key;
+
+    // I2：只读缓存（小爱）过旧时不许再催临期——旧数可能早已作废，催了就是假提醒。
+    #[test]
+    fn readonly_cache_too_old_blocks_expiry_alerts() {
+        let now = 1_000_000.0f64;
+        let hint = crate::machine::xiaoai::SYNC_HINT_SEC;
+        assert!(super::readonly_cache_too_old(0.0, now), "没读到联网时刻一律算过旧");
+        assert!(super::readonly_cache_too_old(now - hint - 1.0, now), "超过提示阈值算过旧");
+        assert!(!super::readonly_cache_too_old(now - hint + 1.0, now), "阈值内不算过旧");
+        assert!(!super::readonly_cache_too_old(now, now), "刚联网不算过旧");
+    }
 
     /// 同一天里"0 点刷新"的那笔必须排在 22:18 那笔前面：千问每日积分 00:00 就作废，
     /// WorkBuddy 的裂变包要到 22:18——两者都是"1 天后到期"，只按天数排会把先作废的压后。

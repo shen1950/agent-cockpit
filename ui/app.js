@@ -550,8 +550,10 @@ function loadProxyDetails() {
 
 let localRequest = null;
 
-async function load(explicit = true) {
+async function load(explicit = true, fresh = false) {
   const previousProbe = explicit ? proxyRequest : null;
+  // fresh：先等在途那趟落地（它可能是改动前发出的旧快照），再发一趟新的。
+  if (fresh && localRequest) { try { await localRequest; } catch {} }
   if (!localRequest) localRequest = loadLocalState().finally(() => { localRequest = null; });
   const ok = await localRequest;
   if (!ok || !wantsProxyDetails()) return ok;
@@ -646,9 +648,9 @@ function render() {
   // 拖拽排序进行中更不能重建——整块 clear 会把被拖的行和落点线当场抹掉
   if (S.view === 'keys' && !editingIn('#keysites') && !S.keyDrag) renderKeys(d);
   // 订阅套餐：卡片不高也不会跳位置，但保持和其他页同一套护栏。
-  // 有套餐正在手动刷新时跳过重建：清空重建的那一下会吃掉还没抬起的点击，
-  // 而刷新结果返回时 run() 自己会 load() 重画，不缺这一趟。
-  if (S.view === 'plans' && !planBusy.size) keepScroll(scrollerIn('plans'), () => renderPlans(d));
+  // 手动刷新在飞、或指针正按在这一页时都跳过重建：清空重建的那一下会吃掉还没抬起的
+  // 点击，而刷新结果返回时 refreshPlan 自己会取新快照重画，不缺这一趟。
+  if (S.view === 'plans' && plansRenderable()) keepScroll(scrollerIn('plans'), () => renderPlans(d));
   if (S.view === 'checkin') { renderCheckin(); loadCheckin(false); }
   // 设置页 4 秒轮询整块重建；侧导菜单拖拽中绝不能重建——面板一换，
   // 落点线和被拖的行当场消失，用户看到的就是"拖到一半没反应"
@@ -797,7 +799,7 @@ function renderNav(d) {
   for (const a of productEntries(d.apps)) {
     const ids = a.runtimeIds || [a.id];
     const accounts = !isLaunchTool(a) && (a.id !== 'claude-desktop' || !!a.runtimeIds);
-    const n = accounts ? d.instances.filter(i => ids.includes(i.app)).length : 0;
+    const n = accounts ? d.instances.filter(i => ids.includes(i.app) && i.hidden !== true).length : 0;
     // 只有"有窗口"才算这个程序开着：后台驻留的进程不该让侧栏亮绿灯
     const running = d.instances.some((i) => ids.includes(i.app) && i.running)
       || d.procs.some((p) => ids.includes(p.app_id) && (p.windows ?? 1) > 0)
@@ -1085,6 +1087,7 @@ function renderHome(d, loading = false) {
     const ids = a.runtimeIds || [a.id];
     const tool = isLaunchTool(a);
     const insts = tool ? [] : (d.instances || []).filter(i => ids.includes(i.app));
+    const visInsts = insts.filter(i => i.hidden !== true);
     const mv = (a.machine && a.machine.value) || {};
     const logged = a.shared_profile
       ? (insts.find((x) => x.logged_in)?.name || (mv.ok ? mv.account || '' : ''))
@@ -1099,14 +1102,14 @@ function renderHome(d, loading = false) {
     const cap = loading ? '' : capabilityLabel(a);
     // 档案不占卡面（她 11-05："档案和临期可以省略了"）：这一列拿掉之后，
     // 名字能多分到 ~85px，长名字（DeepSeek Harness / Claude Code CLI）才不用截断。
-    const archive = desktop ? '桌面客户端' : !insts.length ? '没有账号' : a.shared_profile ? '共用一份档案' : '各自独立档案';
+    const archive = desktop ? '桌面客户端' : !visInsts.length ? '没有账号' : a.shared_profile ? '共用一份档案' : '各自独立档案';
     // 签到：卡上只放状态，每日额度挂在悬停提示里（那一格只有 ~30px 宽）
     const sign = ci ? (ciWord[ci.state] || '未知') : '—';
     const signTip = ci && ci.reward != null ? `${sign} · 每日 ${ci.reward}` : sign;
     // 卡面第二行：能力标在左、账号数/签到在右，一行挤满——她 11-06：
     // "列宽砍一半，两列变四列都绰绰有余"。右侧那两列竖排标签在 170px 卡宽里塞不下。
     const meta = el('span', { class: 'hacard-meta' },
-      el('span', { class: 'hm' }, insts.length ? `${insts.length} 账号` : '没账号'),
+      el('span', { class: 'hm' }, visInsts.length ? `${visInsts.length} 账号` : '没账号'),
       sign === '—' ? null : el('span', {
         class: `hm${ci.state === 'claimable' ? ' go' : ''}`, title: signTip,
       }, sign));
@@ -2698,6 +2701,33 @@ function expText(days) {
   if (days == null) return '';
   return days < 0 ? '已过期' : days === 0 ? '今天到期' : `${days} 天后过期`;
 }
+/* 百分比额度（Antigravity）用的是周期重置时刻，不是"过期作废"：
+   - 卡片分档行：紧凑显示「HH:MM 重置」（当天）或「MM-DD HH:MM 重置」（跨天），完整日期放 title；
+   - 详情页 & 顶部总览：显示具体重置时间 +「今天重置 / X 天后重置」。 */
+function groupResetExp(g) {
+  if (!g) return '';
+  if (g.expires && g.expires !== '—' && g.expires !== EXP_NONE && g.expires !== '无限期') return g.expires;
+  const it = (g.items || []).find((x) => x.expires_on && x.expires_on !== '—' && x.expires_on !== EXP_NONE && x.expires_on !== '无限期');
+  return it ? it.expires_on : '';
+}
+function groupResetDays(g) {
+  if (!g) return null;
+  if (g.days_left != null) return g.days_left;
+  const it = (g.items || []).find((x) => x.days_left != null);
+  return it ? it.days_left : null;
+}
+function resetDaysText(days) {
+  if (days == null) return '';
+  return days < 0 ? '待刷新' : days === 0 ? '今天重置' : `${days} 天后重置`;
+}
+function pctResetShort(exp, days) {
+  const s = exp ? dtxt(exp) : '';
+  const m = s.match(/^\d{4}-(\d{2}-\d{2}) (\d{2}:\d{2})/);
+  if (m) return days === 0 ? `${m[2]} 重置` : `${m[1]} ${m[2]} 重置`;
+  const d = s.match(/^\d{4}-(\d{2}-\d{2})$/);
+  if (d) return days === 0 ? '今天重置' : `${d[1]} 重置`;
+  return resetDaysText(days);
+}
 
 /* 读数来源的话术。三个来源能给出的东西完全不一样：官网逐包才有每个资源包各自的
    到期日，服务端/本机只有「主额度 + 附加包」两个汇总数。
@@ -2789,13 +2819,24 @@ function quotaBox(i) {
   const pct = quotaPct(aTotal, left);
   const uPct = usedPct(aTotal, used);
   const dl = groups.map((g) => g.days_left).find((x) => x != null);
+  const tightG = a.pctMode ? (groups.find((g) => g.left === left) || groups.find((g) => groupResetExp(g))) : null;
+  const tightExp = a.pctMode ? (groupResetExp(tightG) || q.expires_on || '') : '';
+  const topDays = q.days_left != null ? q.days_left : (tightG ? groupResetDays(tightG) : dl);
+  const topBadge = a.pctMode
+    ? ((tightExp || topDays != null)
+      ? el('span', {
+        class: 'exp',
+        title: tightExp ? `最紧一档重置时间 ${dtxt(tightExp)}` : '',
+      }, pctResetShort(tightExp, topDays))
+      : null)
+    : (q.days_left != null || dl != null
+      ? el('span', { class: expCls(q.stale ? null : (q.days_left != null ? q.days_left : dl), q.stale) },
+        expText(q.days_left != null ? q.days_left : dl)) : null);
   box.appendChild(el('div', { class: 'row' },
     el('span', { class: 'cap' }, a.pctMode ? '最紧一档' : '总剩余'),
     el('span', { class: 'val' }, a.pctMode ? `${nfmt(left)}%` : nfmt(left)),
     el('span', { class: 'unit' }, a.pctMode ? '' : up.main),
-    q.days_left != null || dl != null
-      ? el('span', { class: expCls(q.stale ? null : (q.days_left != null ? q.days_left : dl), q.stale) },
-        expText(q.days_left != null ? q.days_left : dl)) : null));
+    topBadge));
   const srow = [
     // 百分比额度不摆"共 100 %/已用 0"：分母是 100% 这件事没信息量，各档自己那行已经写清楚了
     !a.pctMode && pct != null && used != null && usedKnown
@@ -2820,8 +2861,9 @@ function quotaBox(i) {
     const gp = quotaPct(g.total, g.left);
     const uPct = usedPct(g.total, g.used);
     const gu = utxt(g.unit);
-    // 百分比额度（Antigravity）：没有"到期"这回事，重置时刻已经写在档名里
     const pctG = String(g.unit) === '%';
+    const resetExp = pctG ? groupResetExp(g) : '';
+    const resetDays = pctG ? groupResetDays(g) : null;
     // 厂商没给「已用」时（used_known=false），g.total 是**当前余额**不是发放总额，
     // 拿它当分母算「已用 X / Y」会算出 0/余额 —— 看着像一分没动，实际是厂商没这个数。
     // 这时改说厂商给的「累计发放」（granted_total），并在标题里说清是哪个口径。
@@ -2849,13 +2891,20 @@ function quotaBox(i) {
             : (String(g.unit) === '%'
               ? `剩 ${nfmt(g.left)}%`
               : `剩 ${nfmt(g.left)}${up.mixed ? ` ${gu}` : ''}${gp != null ? `（${pctTxt(gp)}）` : ''}`)),
-        !pctG && (g.days_left != null || g.expires)
-          ? el('span', {
-            class: expCls(g.days_left, q.stale),
-            title: `${g.expires === EXP_NONE || g.expires === '无限期' ? '到期时间' : expiryLabel(g)} ${dtxt(g.expires)}${g.expired_count ? ` · 另有 ${g.expired_count} 笔已过期` : ''}`,
-          }, g.expires === EXP_NONE || g.expires === '无限期'
-            ? g.expires : expText(g.days_left) || dtxt(g.expires))
-          : null),
+        pctG
+          ? ((resetExp || resetDays != null)
+            ? el('span', {
+              class: 'exp',
+              title: resetExp ? `重置时间 ${dtxt(resetExp)}` : '',
+            }, pctResetShort(resetExp, resetDays))
+            : null)
+          : (g.days_left != null || g.expires)
+            ? el('span', {
+              class: expCls(g.days_left, q.stale),
+              title: `${g.expires === EXP_NONE || g.expires === '无限期' ? '到期时间' : expiryLabel(g)} ${dtxt(g.expires)}${g.expired_count ? ` · 另有 ${g.expired_count} 笔已过期` : ''}`,
+            }, g.expires === EXP_NONE || g.expires === '无限期'
+              ? g.expires : expText(g.days_left) || dtxt(g.expires))
+            : null),
       sub.length ? el('div', { class: 'row sub' }, sub) : null,
       uPct != null ? el('div', { class: 'cbar', title: `已用 ${nfmt(g.used)} / 共 ${nfmt(g.total)} ${gu}（剩 ${nfmt(g.left)}）` },
         el('b', { style: `width:${uPct}%` })) : null));
@@ -3413,16 +3462,22 @@ function quotaPanel(i) {
     const gp = quotaPct(g.total, g.left);
     const uPct = usedPct(g.total, g.used);
     const gu = utxt(g.unit);
-    // 百分比额度（Antigravity）：没有"到期"，重置时刻已经写在档名里；
-    // 也没有"笔"这个概念，所以不摆到期与逐笔那两行
+    // 百分比额度（Antigravity）：没有"笔"这个概念，但要显示每一档具体的重置时间
     const pctG = String(g.unit) === '%';
     const noLeft = (g.items || []).filter((it) => it.left == null).length;
     // 到期话术：只有真给了日期才说"最近到期 / 下次刷新"，无限期和没给的说成"到期时间 …"
     const noEnd = !g.expires || g.expires === '—' || g.expires === EXP_NONE || g.expires === '无限期';
-    const when = pctG ? null : (!noEnd
-      ? el('span', { class: 'qgwhen' }, `${expiryLabel(g)} ${dtxt(g.expires)}`,
-        g.days_left != null ? el('em', { class: expCls(g.days_left, q.stale) }, expText(g.days_left)) : null)
-      : el('span', { class: 'qgwhen' }, `到期时间 ${g.expires || EXP_NONE}`));
+    const resetExp = pctG ? groupResetExp(g) : '';
+    const resetDays = pctG ? groupResetDays(g) : null;
+    const when = pctG
+      ? (resetExp
+        ? el('span', { class: 'qgwhen' }, `重置时间 ${dtxt(resetExp)}`,
+          resetDays != null ? el('em', { class: 'exp' }, resetDaysText(resetDays)) : null)
+        : el('span', { class: 'qgwhen' }, `重置时间 ${EXP_NONE}`))
+      : (!noEnd
+        ? el('span', { class: 'qgwhen' }, `${expiryLabel(g)} ${dtxt(g.expires)}`,
+          g.days_left != null ? el('em', { class: expCls(g.days_left, q.stale) }, expText(g.days_left)) : null)
+        : el('span', { class: 'qgwhen' }, `到期时间 ${g.expires || EXP_NONE}`));
     const foot = el('div', { class: 'qgfoot' },
       el('span', { class: 'qgcount' },
         `有效期内 ${g.live_count || 0} 笔`
@@ -3803,7 +3858,8 @@ function renderCards(d) {
     wrap.appendChild(node);
   }
   if (hiddenList.length) {
-    const show = !!S.cardShowHidden;
+    const showMap = S.cardShowHidden || (S.cardShowHidden = {});
+    const show = !!showMap[S.cur];
     wrap.appendChild(el('div', { class: 'cihid' },
       el('span', {}, `已隐藏 ${hiddenList.length} 个账号`,
         ihelp('账号卡隐藏是总开关：藏起来的号，账号库页不摆它的卡片，它的签到行与临期提醒也一并隐藏。'
@@ -3811,7 +3867,7 @@ function renderCards(d) {
           + '点右边「显示」把它们按灰色卡摆出来，每张卡上就是「恢复」。')),
       el('span', { class: 'sp' }),
       btn(show ? '收起' : '显示', 'sm ci-ext', () => {
-        S.cardShowHidden = !show;
+        showMap[S.cur] = !show;
         renderCards(S.data);
       }, show ? '把灰色卡收起来' : '把隐藏的账号按灰色卡摆出来，好逐个恢复')));
     if (show) {
@@ -6116,6 +6172,46 @@ const planLastAutoTry = new Map();
    ②整页轮询跳过这一页的重建——否则 4 秒一次的清空重建会把按下与抬起之间的那次
    点击吃掉（和向导页 2026-11 修过的是同一个坑）。 */
 const planBusy = new Set();
+/* 指针正按在套餐页里时也不重建：4 秒轮询的清空重建若落在 mousedown 与 mouseup 之间，
+   click 根本不会派发到按钮上——那一下 planBusy 还没置位，光靠它拦不住（2026-12-01 评审）。 */
+let planPress = false;
+document.addEventListener('pointerdown', (e) => {
+  planPress = !!e.target?.closest?.('#view-plans');
+}, true);
+for (const ev of ['pointerup', 'pointercancel', 'blur']) {
+  window.addEventListener(ev, () => { planPress = false; }, true);
+}
+/* 套餐页这会儿能不能重建：手动刷新在飞、或指针正按着，都先别动 DOM。 */
+function plansRenderable() { return !planBusy.size && !planPress; }
+
+/* 手动刷新一份套餐：互斥 + 读取中态 + 看门狗 + 完成后取新快照。
+   看门狗：后端最坏 8 秒连接 + 20 秒请求，但 DNS 没有 deadline（httpclient.rs 自述），
+   invoke 理论上可能永不返回；到点先放行按钮与页面，别让整页卡死在「读取中」。 */
+const PLAN_FETCH_WATCHDOG_MS = 35000;
+async function refreshPlan(p, refreshBtn) {
+  if (planBusy.has(p.id)) return;
+  planBusy.add(p.id);
+  // 手动刷过就登记时刻：自动同步别紧接着再抓同一份，两路并发会有一路被快照校验丢成假失败
+  planLastAutoTry.set(p.id, Date.now());
+  const setLabel = (t) => { if (refreshBtn?.lastChild) refreshBtn.lastChild.nodeValue = t; };
+  const release = () => {
+    planBusy.delete(p.id);
+    if (refreshBtn) refreshBtn.disabled = false;
+    setLabel('刷新额度');
+  };
+  if (refreshBtn) refreshBtn.disabled = true;
+  setLabel('读取中…');
+  const watchdog = setTimeout(release, PLAN_FETCH_WATCHDOG_MS);
+  try {
+    await run('plan_fetch', { id: p.id });
+  } finally {
+    clearTimeout(watchdog);
+    release();
+    // run() 里的 load() 可能复用了刷新前发出的在途请求（去重），拿到旧快照；
+    // 等它落地后再强制取一趟新的，保证成功后界面一定是新数。
+    await load(true, true);
+  }
+}
 
 const planUnitText = (u) => (u === 'tokens' ? 'Token' : u === 'credits' ? '积分' : (u || ''));
 /* token 用「万」：826.73 万 比 8,267,300 直观 */
@@ -6192,21 +6288,9 @@ function planCard(p) {
         ? el('span', { class: 'plan-badge ok' }, '自动同步')
         : el('span', { class: 'plan-badge' }, '手工登记');
 
-  // 点击后当场给反馈：按钮禁用 + 文字变「读取中…」。以前点了要等后端 HTTP 回来
-  // （最坏 20 秒）才弹提示，中间界面纹丝不动，看着就是"点了没反应"（2026-12-01 实测）。
+  // 点击后当场给反馈：按钮禁用 + 文字变「读取中…」，互斥与看门狗都在 refreshPlan 里。
   const refreshBtn = src.kind === 'web'
-    ? iconBtn('refresh', '刷新额度', 'sm', async () => {
-        if (planBusy.has(p.id)) return;
-        planBusy.add(p.id);
-        refreshBtn.disabled = true;
-        if (refreshBtn.lastChild) refreshBtn.lastChild.nodeValue = '读取中…';
-        try { await run('plan_fetch', { id: p.id }); }
-        finally {
-          planBusy.delete(p.id);
-          refreshBtn.disabled = false;
-          if (refreshBtn.lastChild) refreshBtn.lastChild.nodeValue = '刷新额度';
-        }
-      }, '立即按已保存的接口与 Cookie 同步一次')
+    ? iconBtn('refresh', '刷新额度', 'sm', () => refreshPlan(p, refreshBtn), '立即按已保存的接口与 Cookie 同步一次')
     : null;
   const acts = el('div', { class: 'planacts' },
     refreshBtn,
@@ -6251,6 +6335,7 @@ function planCard(p) {
     }
     if (windows.status === 'RETRYING') meta.push('续费重试中');
   }
+  // 当前这一期：resource_id 是 'uplan-weekly'（历史留档的笔在 archived_packs 里，不算在内）。
   const weekPack = weekly && p.packs?.find(pk => pk.resource_id === 'uplan-weekly');
   const expiry = p.expires_on || weekPack?.expires_on;
   if (expiry) meta.push(`有效期至 ${expiry}`);
@@ -6266,6 +6351,9 @@ function planCard(p) {
       meta.length ? el('span', {}, meta.join(' · ')) : null,
       src.last_error ? el('span', { class: 'planmeta-err' }, `同步失败：${src.last_error}`) : null));
 
+  // 厂商已不再返回、留了档的那几笔（多半是用光被删的）：单独一块，
+  // 不混进「资源包明细」——那一栏的语义是"厂商这一轮给的包"。
+  const archivedPacks = p.archived_packs || [];
   const packsList = (p.packs || []).filter(pk => pk !== weekPack);
   let packsSec = null;
   if (packsList.length) {
@@ -6282,16 +6370,37 @@ function planCard(p) {
       packs);
   }
 
+  // 历史留档：厂商不再返回的那些笔。写清楚是"历史记录"，
+  // 别让它跟"已作废"混为一谈——用户要知道自己那笔额度去哪了。
+  const archivedSec = archivedPacks.length
+    ? el('div', { class: 'plan-section' },
+        el('div', { class: 'plan-sec-head' }, svgBox('', 'clock'),
+          el('span', {}, `历史留档（${archivedPacks.length} 笔）`),
+          el('span', { class: 'kv', style: 'margin-left:auto' }, '厂商已不再返回，数字是最后一次读到的')),
+        el('div', { class: 'planpacks' }, ...archivedPacks.map(pk => {
+          const left = pk.left > 0 ? `剩 ${planAmount(pk.left, unit)}` : '已用完';
+          return el('div', { class: 'planpack archived',
+              title: pk.note || '厂商不再返回这一笔；数字是最后一次从厂商读到的' },
+            el('span', { class: 'ppname', title: pk.label || '' }, packLabel(pk.label)),
+            el('span', { class: 'ppnum' }, `${left} ${planUnitText(unit)} / 共 ${planAmount(pk.total, unit)}`),
+            el('span', { class: 'ppexp' }, pk.expires_on ? `周期截至 ${pk.expires_on}` : '周期 未给出'));
+        })))
+    : null;
+
   return el('div', { class: 'panel plan' },
     head, hero,
     weekly ? uPlanDetails(p, weekPack, { svgBox }) : null,
-    packsSec);
+    packsSec,
+    archivedSec);
 }
 
 function uPlanDetails(plan, weekPack, helpers = {}) {
   const svgBox = helpers.svgBox || ((cls) => el('span', { class: cls }));
   const data = plan.uplan || {};
-  const expired = !!weekPack?.expired || data.status === 'EXPIRED';
+  // 「已到期」只认**当前这一期**：周期重置后 status 可能还留着上期的 EXPIRED，
+  // 但接口给的 periodEnd 已经是新的一期了——那就不是到期，是换了周期。
+  const expired = !!weekPack?.expired
+    || (data.status === 'EXPIRED' && !weekPack?.archived && !weekPack?.gone);
   const count = value => Number.isFinite(value)
     ? value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '—';
   const ratio = (left, total) => Number.isFinite(left) && Number.isFinite(total) && total > 0
@@ -6344,10 +6453,27 @@ function uPlanDetails(plan, weekPack, helpers = {}) {
       ...['模型标识', '模型类型', '剩余额度'].map(label => el('th', { scope: 'col' }, label)))), body));
   }
 
+  // 历史周期留档：U Plan 的积分按周期重置，接口只给当前这一期。
+  // 用户明确要求保留历史（2026-12-01），所以上一期/上上期都留在这儿可查。
+  const history = plan.archived_packs || [];
+  const historySec = history.length
+    ? el('div', { class: 'plan-section' },
+        el('div', { class: 'plan-sec-head' }, svgBox('', 'clock'), el('span', {}, `历史周期（${history.length} 笔）`)),
+        el('div', { class: 'planpacks' }, ...history.map(pk => el('div', {
+            class: 'planpack archived',
+            title: pk.note || '这一期的数已经无法从接口读到，这里留的是最后一次读到的值',
+          },
+          el('span', { class: 'ppname' }, '上一周期积分'),
+          el('span', { class: 'ppnum' },
+            `共 ${count(pk.total)} 积分${Number.isFinite(pk.used) ? ` · 已用 ${count(pk.used)}` : ''}`),
+          el('span', { class: 'ppexp' }, pk.expires_on ? `周期截至 ${pk.expires_on}` : '周期 未给出')))))
+    : null;
+
   return el('div', { class: 'uplan-details' },
     expired ? el('b', { class: 'planmeta-err' }, '订阅已到期 · 以下为上次同步的历史额度') : null,
     windowsBox,
-    giftsSec);
+    giftsSec,
+    historySec);
 }
 
 async function autoSyncPlans(plans) {
@@ -6355,6 +6481,7 @@ async function autoSyncPlans(plans) {
   const now = Date.now();
   const due = (plans || []).filter((p) => {
     if (p.source?.kind !== 'web') return false;
+    if (planBusy.has(p.id)) return false;   // 正在手动刷新的别再抓一遍，免得并发假失败
     const lastOkMs = (p.source?.last_ok || 0) * 1000;
     const lastTryMs = planLastAutoTry.get(p.id) || 0;
     // 超过 2 分钟没读过，且本次会话 90 秒内没尝试过，进入页面时自动刷新
@@ -6363,16 +6490,21 @@ async function autoSyncPlans(plans) {
   if (!due.length) return;
   planAutoSyncLock = true;
   const pill = $('plans-sync-state');
+  const t0 = Date.now();
   if (pill) { pill.textContent = `自动同步中 (${due.length})…`; pill.hidden = false; }
   try {
-    for (const p of due) {
+    // 并行发起，不要一个接一个等：单份套餐实测只要 0.2~0.4 秒，
+    // 串行两趟就是两倍等待，看着像"卡住不动"（2026-12-01 实测）。
+    await Promise.all(due.map(async (p) => {
       planLastAutoTry.set(p.id, Date.now());
       try { await invoke('action', { payload: { action: 'plan_fetch', id: p.id } }); } catch {}
-    }
+    }));
     await load();
   } finally {
     planAutoSyncLock = false;
     if (pill) pill.hidden = true;
+    const secs = ((Date.now() - t0) / 1000).toFixed(1);
+    if (secs >= 1) console.info(`[plans] 自动同步 ${due.length} 份，用了 ${secs} 秒`);
   }
 }
 
@@ -6400,7 +6532,7 @@ function renderPlans(d) {
       // 「null」（2026-12-01 截图实测）。有圆点才追加，没有就什么都不加。
       b.append(ico, txt);
       if (dotCls) b.append(el('span', { class: `plans-nav-dot ${dotCls}` }));
-      b.addEventListener('click', () => { planSel = id; renderPlans(S.data); });
+      b.addEventListener('click', () => { planSel = id; if (plansRenderable()) renderPlans(S.data); });
       return el('li', {}, b);
     };
     const ICO_ALL = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1"/><rect x="9" y="2.2" width="4.8" height="4.8" rx="1"/><rect x="2.2" y="9" width="4.8" height="4.8" rx="1"/><rect x="9" y="9" width="4.8" height="4.8" rx="1"/></svg>';
@@ -11726,8 +11858,9 @@ function bind() {
   // 订阅套餐页：登记 / 编辑弹窗。规矩同密钥弹窗——点保存才落盘，Enter 保存，Esc/点外面关掉
   $('btn-plan-new').addEventListener('click', () => openPlanModal(null));
   $('btn-plans-fetch-all').addEventListener('click', async () => {
-    const plans = (S.data?.plans?.plans || []).filter((p) => p.source?.kind === 'web');
-    if (!plans.length) { toast('没有配了接口的套餐（手工登记的不需要读）', false); return; }
+    const web = (S.data?.plans?.plans || []).filter((p) => p.source?.kind === 'web');
+    const plans = web.filter((p) => !planBusy.has(p.id));
+    if (!plans.length) { toast(web.length ? '有套餐正在读取中，请稍候再试' : '没有配了接口的套餐（手工登记的不需要读）', false); return; }
     const button = $('btn-plans-fetch-all');
     button.disabled = true;
     const failures = [];

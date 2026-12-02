@@ -175,7 +175,7 @@ fn load_state() -> Value {
         Some(o) => o.clone(),
         None => serde_json::Map::new(),
     };
-    for (k, d) in [("done", json!({})), ("log", json!([])), ("pending", json!({})), ("arrived", json!([])), ("expired", json!([])), ("auto_fails", json!({})), ("hidden_accounts", json!([]))] {
+    for (k, d) in [("done", json!({})), ("log", json!([])), ("pending", json!({})), ("arrived", json!([])), ("expired", json!([])), ("auto_fails", json!({})), ("hidden_accounts", json!([])), ("hidden_by_card", json!([]))] {
         if !o.contains_key(k) {
             o.insert(k.into(), d);
         }
@@ -351,6 +351,7 @@ pub fn rename_account(app: &str, from: &str, to: &str) {
     let _guard = LEDGER_WRITE.lock().unwrap();
     let mut st = load_state();
     rename_ledger_account(&mut st, store, from, to);
+    rename_hidden_keys(&mut st, store, from, to);
     save_state(&st);
     *CACHE.lock().unwrap() = None;
     *FALLBACK.lock().unwrap() = None;
@@ -419,6 +420,9 @@ pub fn refresh() -> Value {
             soften_missing_login(&mut items);
             let _guard = LEDGER_WRITE.lock().unwrap();
             let mut st = load_state();
+            // 建表是在无锁阶段做的，期间用户可能又藏/恢复了号；按落盘清单把标记补齐，
+            // 免得这份旧 items 把刚写的隐藏盖回去、界面要等下一轮才重新藏起来。
+            reconcile_hidden_marks(&mut items, &st);
             apply_workbuddy_statuses(&mut items, &st);
             record_external_signins(&items, &mut st);
             // 把这次的结果落盘：下次刚开机、后台第一轮还没跑完时，界面就能拿它先把
@@ -869,8 +873,10 @@ pub fn account_items(app_id: &str, store: &str) -> Vec<Value> {
             Some((n, hid))
         })
         .collect();
-    // 一个号的产品不展开：产品级那一行就是它，再挂一条同名子行只是重复
-    if cards.len() < 2 && !cards.first().is_some_and(|(_, hidden)| *hidden && per_account(store)) {
+    // 一个号的产品通常不展开：产品级那一行就是它，再挂一条同名子行只是重复。
+    // 但唯一的号被隐藏时要摆出那条隐藏行——否则产品行没有"名下账号已隐藏"的依据，
+    // 整机一份登录态的产品（Trae CN / MiniMax…）单卡藏了也照样自动领。
+    if cards.len() < 2 && !cards.first().is_some_and(|(_, hidden)| *hidden) {
         return Vec::new();
     }
     let readable = per_account(store);
@@ -949,21 +955,26 @@ pub fn account_items(app_id: &str, store: &str) -> Vec<Value> {
 /// 临期提醒隐藏（浏览器 localStorage）互不相干。存 `store\x1fname`，分隔符跟台账一致用 \x1f。
 fn hidden_key(store: &str, name: &str) -> String { format!("{store}\x1f{name}") }
 
-fn hidden_list(st: &Value) -> Vec<String> {
-    st["hidden_accounts"].as_array()
+fn list_of(st: &Value, field: &str) -> Vec<String> {
+    st[field].as_array()
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .unwrap_or_default()
 }
 
+fn hidden_list(st: &Value) -> Vec<String> { list_of(st, "hidden_accounts") }
+
+/// 账号卡隐藏（总开关）联动写的那一份，与用户在签到页自己藏的 hidden_accounts 分开存。
+/// 恢复卡时只动这一份，不会把用户独立的签到隐藏选择一起清掉。
+fn card_hidden_list(st: &Value) -> Vec<String> { list_of(st, "hidden_by_card") }
+
 fn account_hidden(st: &Value, store: &str, name: &str) -> bool {
     let key = hidden_key(store, name);
-    hidden_list(st).iter().any(|k| k == &key)
+    hidden_list(st).iter().any(|k| k == &key) || card_hidden_list(st).iter().any(|k| k == &key)
 }
 
-/// 往清单里加/删一条，返回有没有变化（没变化就不用回写）。
-fn set_hidden_key(st: &mut Value, store: &str, name: &str, hide: bool) -> bool {
+fn set_key_in(st: &mut Value, field: &str, store: &str, name: &str, hide: bool) -> bool {
     let key = hidden_key(store, name);
-    let mut list = hidden_list(st);
+    let mut list = list_of(st, field);
     let has = list.iter().any(|k| k == &key);
     if hide == has {
         return false;
@@ -973,8 +984,17 @@ fn set_hidden_key(st: &mut Value, store: &str, name: &str, hide: bool) -> bool {
     } else {
         list.retain(|k| k != &key);
     }
-    st["hidden_accounts"] = json!(list);
+    st[field] = json!(list);
     true
+}
+
+/// 往签到独立清单里加/删一条，返回有没有变化（没变化就不用回写）。
+fn set_hidden_key(st: &mut Value, store: &str, name: &str, hide: bool) -> bool {
+    set_key_in(st, "hidden_accounts", store, name, hide)
+}
+
+fn set_card_hidden_key(st: &mut Value, store: &str, name: &str, hide: bool) -> bool {
+    set_key_in(st, "hidden_by_card", store, name, hide)
 }
 
 /// 把「隐藏」标记写到 items 里属于某个账号的那一行上（缓存与落盘快照共用）。
@@ -1005,6 +1025,9 @@ fn mark_hidden(items: &mut Value, store: &str, name: &str, hide: bool) -> bool {
         if let Some(o) = it.as_object_mut() {
             if hide {
                 o.insert("hidden".into(), json!(true));
+                // 藏起来的行不再当"切号入口"看：摘掉 shared，全隐藏判定才把它算进去，
+                // 与 account_items 重建出来的隐藏行（本来就不带 shared）保持一致。
+                o.remove("shared");
                 o.insert("pending".into(), json!(false));
                 o.insert("signed_today".into(), Value::Null);
                 o.insert("claimable".into(), json!(false));
@@ -1065,6 +1088,98 @@ fn sync_all_hidden(items: &mut Value) {
     }
 }
 
+/// 按落盘的两份隐藏清单把 items 上的标记补齐：清单里有的补隐藏，清单里没有却还挂着隐藏的摘掉。
+/// 只在刷新取锁后调，保证与刚读到的 state 一致。
+fn reconcile_hidden_marks(items: &mut Value, st: &Value) {
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for field in ["hidden_accounts", "hidden_by_card"] {
+        for k in list_of(st, field) {
+            if let Some((s, n)) = k.split_once('\x1f') {
+                let pair = (s.to_string(), n.to_string());
+                if !keys.contains(&pair) {
+                    keys.push(pair);
+                }
+            }
+        }
+    }
+    for (s, n) in &keys {
+        mark_hidden(items, s, n, true);
+    }
+    let stale: Vec<(String, String)> = items
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|it| it["scope"].as_str() == Some("account") && it["hidden"].as_bool() == Some(true))
+                .filter_map(|it| {
+                    let s = it["product"].as_str()?.to_string();
+                    let n = it["account"].as_str()?.to_string();
+                    if keys.iter().any(|(a, b)| *a == s && *b == n) { None } else { Some((s, n)) }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for (s, n) in &stale {
+        mark_hidden(items, s, n, false);
+    }
+    sync_all_hidden(items);
+}
+
+/// 改名时把两份隐藏清单里的旧键换成新键，否则隐藏号改名后签到行"复活"、
+/// 新建的同名号又会被旧键静默隐藏。
+fn rename_hidden_keys(st: &mut Value, store: &str, from: &str, to: &str) {
+    let old = hidden_key(store, from);
+    let new = hidden_key(store, to);
+    for field in ["hidden_accounts", "hidden_by_card"] {
+        let mut list = list_of(st, field);
+        let mut changed = false;
+        for k in list.iter_mut() {
+            if *k == old {
+                *k = new.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            st[field] = json!(list);
+        }
+    }
+}
+
+/// 启动时一次性对账：把 registry 里 hidden 的实例补进 hidden_by_card，
+/// 并把 v3 早期误写进 hidden_accounts 的卡隐藏键挪过来（只挪卡确实隐藏的那些）。
+/// 没有这一步，旧数据会留下"卡藏了、签到行却可见可领"的组合。
+pub fn reconcile_card_hidden_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _guard = LEDGER_WRITE.lock().unwrap();
+        let mut st = load_state();
+        let mut changed = false;
+        for (app_id, store) in crate::local_quota::LOCAL_STORES {
+            for m in crate::registry::load_instances(app_id) {
+                if m["hidden"].as_bool() != Some(true) {
+                    continue;
+                }
+                let Some(name) = m["name"].as_str() else { continue };
+                if set_card_hidden_key(&mut st, store, name, true) {
+                    changed = true;
+                }
+                // 早期卡隐藏把键写进了用户清单：卡确实隐藏着，挪到卡那份，恢复卡时才放得回来
+                let key = hidden_key(store, name);
+                let mut user = hidden_list(&st);
+                if user.iter().any(|k| k == &key) {
+                    user.retain(|k| k != &key);
+                    st["hidden_accounts"] = json!(user);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            save_state(&st);
+            *CACHE.lock().unwrap() = None;
+            *FALLBACK.lock().unwrap() = None;
+        }
+    });
+}
+
 /// 隐藏 / 恢复一个账号（她 2026-11-12）。**只管签到这一份**：这个号在签到页不再查、不再自动签、
 /// 不计入统计，账号行淡出成灰色；账号库页的卡片、临期提醒一概不受影响（她 2026-12-01 要求三处隔离）。
 /// 清单落 checkin.json，缓存与落盘快照一起改，界面下一次轮询就是新样子，不必等一轮网络。
@@ -1072,16 +1187,18 @@ pub fn set_account_hidden(app_id: &str, store: &str, name: &str, hide: bool) -> 
     if app_id.is_empty() || name.is_empty() || store.is_empty() {
         return json!({ "ok": false, "msg": "没说要隐藏哪个账号" });
     }
+    // 这一行是因为账号卡隐藏（总开关）才藏的：恢复它等于恢复卡，签到与临期一起放回。
+    // 放在 per_account 检查之前——整机一份登录态的产品也有账号卡，也得能从这里恢复。
+    if !hide && crate::registry::find_instance(app_id, name).is_some_and(|m| m["hidden"] == true) {
+        return set_card_hidden(app_id, name, false);
+    }
     // 整机一份登录态的产品（Trae CN / MiniMax / AStudio…）没有"这个号自己的签到"可言，
     // 藏掉账号行只会把换号入口一起藏了。真要让那家不签，关它的「自动领」就行。
     if !per_account(store) {
         return json!({ "ok": false,
             "msg": "这个产品的登录态是整机一份，藏账号没意义：要停就取消它那一行的「自动领」" });
     }
-    if !hide && crate::registry::find_instance(app_id, name).is_some_and(|m| m["hidden"] == true) {
-        return json!({"ok":false,"msg":"这张账号卡已隐藏，请先在账号库恢复它"});
-    }
-    sync_checkin_hidden(store, name, hide);
+    sync_checkin_hidden(store, name, hide, false);
     json!({
         "ok": true, "hidden": hide,
         "msg": if hide {
@@ -1105,10 +1222,11 @@ pub fn set_card_hidden(app_id: &str, name: &str, hide: bool) -> Value {
     if let Err(e) = crate::registry::set_instance_hidden(app_id, name, hide) {
         return json!({ "ok": false, "msg": e });
     }
-    // 联动签到：把同一个号写进/移出签到清单（不在签到台账里的产品没有 store，自动跳过）。
+    // 联动签到：把同一个号写进/移出「卡隐藏」那份清单（不在签到台账里的产品没有 store，自动跳过）。
+    // 只动 hidden_by_card，不碰用户在签到页自己藏的 hidden_accounts——恢复卡不会清掉用户的独立选择。
     // 临期提醒不用额外动作——它前端读的就是账号卡这份 hidden。
     let store = crate::local_quota::store_for(app_id).unwrap_or("");
-    sync_checkin_hidden(store, name, hide);
+    sync_checkin_hidden(store, name, hide, true);
     json!({
         "ok": true, "hidden": hide,
         "msg": if hide {
@@ -1119,9 +1237,10 @@ pub fn set_card_hidden(app_id: &str, name: &str, hide: bool) -> Value {
     })
 }
 
-/// 把「签到隐藏」同步到三处：checkin.json 的独立清单（刷新后仍然生效）、内存缓存、落盘快照。
+/// 把「隐藏」同步到三处：checkin.json 的清单（刷新后仍然生效）、内存缓存、落盘快照。
+/// `by_card`＝这次是账号卡总开关联动（写 hidden_by_card），否则是用户在签到页自己藏（写 hidden_accounts）。
 /// store 为空＝这家不在签到台账里，没什么可同步的。
-fn sync_checkin_hidden(store: &str, name: &str, hide: bool) {
+fn sync_checkin_hidden(store: &str, name: &str, hide: bool, by_card: bool) {
     if store.is_empty() {
         return;
     }
@@ -1140,7 +1259,11 @@ fn sync_checkin_hidden(store: &str, name: &str, hide: bool) {
         let _guard = LEDGER_WRITE.lock().unwrap();
         let mut st = load_state();
         // 清单是"刷新后仍然生效"的那一份：account_items 重建账号行时读它
-        set_hidden_key(&mut st, store, name, hide);
+        if by_card {
+            set_card_hidden_key(&mut st, store, name, hide);
+        } else {
+            set_hidden_key(&mut st, store, name, hide);
+        }
         // 落盘快照同样只在真有 items 时才改（首装机器上 last 是空的）
         if st["last"].get("items").map(|x| x.is_array()).unwrap_or(false) {
             let mut last = st["last"].clone();
@@ -1254,13 +1377,26 @@ pub fn claim(store: &str, acct: Option<(&str, &str)>) -> Value {
             None => return json!({"ok": false, "result": {"error": "当前登录身份没有对应的账号卡片，未签到"}}),
         }
     } else { acct.filter(|_| per_account(store)) };
-    // 被隐藏（签到页藏起来）的号不签（她 2026-11-12）。账号行本来就不会给出领取按钮，这条防的是
-    // "从产品行绕过去"——产品行签的是本机现在登着的那个号，而它可能正是被藏起来的那一个。
-    // 只认签到那份清单（她 2026-12-01：与账号卡隐藏隔离，别拿账号卡的隐藏去拦领取）。
+    // 被隐藏的号不签。账号行本来就不会给出领取按钮，这条防的是"从产品行绕过去"——
+    // 产品行签的是本机现在登着的那个号，而它可能正是被藏起来的那一个。
+    // 两份清单都认：用户在签到页藏的、以及账号卡总开关联动藏的，都不许再领。
     if let Some((_app, name)) = acct {
         if account_hidden(&load_state(), store, name) {
             return json!({"ok": false, "result": {
                 "error": "这个号的签到已隐藏：先在签到页把它「恢复」出来再签"}});
+        }
+    }
+    // 产品行不传 account：按账号各存登录态的家，先解析出"本机现在登着的是哪张卡"，
+    // 它被隐藏就不许从产品行绕过去领（qoder/qoder-cn 以前不解析，守卫形同虚设）。
+    if acct.is_none() && per_account(store) {
+        let app = crate::local_quota::app_for_store(store).unwrap_or(store);
+        if let Some(name) = crate::authpack::live_identity(app)
+            .and_then(|(a, u)| crate::authpack::card_for_login(app, &a, &u))
+        {
+            if account_hidden(&load_state(), store, &name) {
+                return json!({"ok": false, "result": {
+                    "error": "这个号的签到已隐藏：先在签到页把它「恢复」出来再签"}});
+            }
         }
     }
     let mut staged: Option<std::path::PathBuf> = None;
@@ -1899,6 +2035,10 @@ pub fn for_instance(app_id: &str, name: &str) -> Value {
     if it["pending"].as_bool() == Some(true) {
         return Value::Null;
     }
+    // 隐藏的号不画签到角标：首页/卡片上不该再露出它的签到状态
+    if it["hidden"].as_bool() == Some(true) || it["all_hidden"].as_bool() == Some(true) {
+        return Value::Null;
+    }
     if it.get("error").is_some() {
         return json!({ "state": "error", "msg": it["error"] });
     }
@@ -2290,6 +2430,60 @@ mod tests {
         // 整机一份登录态的产品（shared 占位行）不参与"全隐藏"判定：藏了它也不该让产品行停下
         let shared = vec![json!({"scope": "account", "shared": true, "hidden": true})];
         assert!(!all_accounts_hidden(&shared));
+    }
+
+    /// 卡隐藏与签到隐藏分两份清单：恢复卡只动 hidden_by_card，
+    /// 用户在签到页自己藏的那条（hidden_accounts）必须原样保留。
+    #[test]
+    fn card_restore_keeps_the_users_own_checkin_hidden() {
+        use super::*;
+        let mut st = json!({ "hidden_accounts": [], "hidden_by_card": [] });
+        // 用户先在签到页藏
+        assert!(set_hidden_key(&mut st, "qoder", "A", true));
+        // 卡再藏（联动写卡那份）
+        assert!(set_card_hidden_key(&mut st, "qoder", "A", true));
+        assert!(account_hidden(&st, "qoder", "A"));
+        // 恢复卡：只删卡那份
+        assert!(set_card_hidden_key(&mut st, "qoder", "A", false));
+        assert!(account_hidden(&st, "qoder", "A"), "用户自己的签到隐藏还在");
+        assert_eq!(hidden_list(&st), vec!["qoder\x1fA".to_string()]);
+        assert!(card_hidden_list(&st).is_empty());
+        // 用户再恢复签到，才真正放回来
+        assert!(set_hidden_key(&mut st, "qoder", "A", false));
+        assert!(!account_hidden(&st, "qoder", "A"));
+    }
+
+    /// 改名要把两份隐藏清单的键一起迁过去，否则隐藏号改名后签到行复活、
+    /// 新建的同名号又被旧键静默隐藏。
+    #[test]
+    fn rename_moves_both_hidden_lists() {
+        use super::*;
+        let mut st = json!({
+            "hidden_accounts": ["qoder\x1f旧名"],
+            "hidden_by_card": ["qoder\x1f旧名", "workbuddy\x1f别的号"],
+        });
+        rename_hidden_keys(&mut st, "qoder", "旧名", "新名");
+        assert!(account_hidden(&st, "qoder", "新名"));
+        assert!(!account_hidden(&st, "qoder", "旧名"));
+        assert!(account_hidden(&st, "workbuddy", "别的号"), "别家的键不受影响");
+    }
+
+    /// 刷新取锁后按清单补标记：清单里有的补隐藏，清单里没有却还挂着隐藏的摘掉。
+    #[test]
+    fn reconcile_marks_follow_the_persisted_lists() {
+        use super::*;
+        let st = json!({ "hidden_accounts": ["qoder\x1fA"], "hidden_by_card": ["qoder\x1fB"] });
+        let mut items = json!([
+            {"product": "qoder", "scope": "product"},
+            {"product": "qoder", "scope": "account", "account": "A"},
+            {"product": "qoder", "scope": "account", "account": "B"},
+            {"product": "qoder", "scope": "account", "account": "C", "hidden": true},
+        ]);
+        reconcile_hidden_marks(&mut items, &st);
+        assert_eq!(items[1]["hidden"], json!(true));
+        assert_eq!(items[2]["hidden"], json!(true));
+        assert!(items[3].get("hidden").is_none(), "清单里没有的隐藏标记要摘掉");
+        assert!(items[0].get("all_hidden").is_none(), "C 摘掉隐藏后名下还有可见号，不算全隐藏");
     }
 
     /// 「没找到登录态 <路径>」是"还没登录"，不该画成红字报错；真错误不能被这条吞掉。

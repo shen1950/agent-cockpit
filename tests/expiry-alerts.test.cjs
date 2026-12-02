@@ -536,3 +536,27 @@ test('浏览器mock晚于load事件加载也能自动打开预览，深浅主题
     assert.equal(DATA.settings.appearance.theme, theme);
   }
 });
+
+test('绑定补上或丢失 user_id 后，已隐藏的那笔不会复活（altKey 兜底）', () => {
+  const mod = api();
+  const memory = new Map();
+  const storage = { getItem: k => memory.get(k) ?? null, setItem: (k, v) => memory.set(k, v) };
+  const hidden = mod.createHiddenStore(storage);
+  // 先没有 user_id：按卡名藏
+  const before = mod.collect(state([item('a', '2026-11-23')], { user_id: undefined }), now);
+  hidden.hide(before[0].key);
+  if (before[0].altKey != null) hidden.hide(before[0].altKey);
+  // 后来绑定补上 user_id：主键变了，仍要认得隐藏
+  const after = mod.collect(state([item('a', '2026-11-23')]), now);
+  assert.notEqual(after[0].key, before[0].key);
+  const isHidden = row => hidden.has(row.key) || (row.altKey != null && hidden.has(row.altKey));
+  assert.equal(isHidden(after[0]), true);
+  // 反向：user_id 在场时藏，之后丢失 user_id 也仍隐藏
+  memory.clear();
+  const h2 = mod.createHiddenStore(storage);
+  const withId = mod.collect(state([item('b', '2026-11-24')]), now);
+  h2.hide(withId[0].key);
+  if (withId[0].altKey != null) h2.hide(withId[0].altKey);
+  const noId = mod.collect(state([item('b', '2026-11-24')], { user_id: undefined }), now);
+  assert.equal(h2.has(noId[0].key) || (noId[0].altKey != null && h2.has(noId[0].altKey)), true);
+});

@@ -11,6 +11,12 @@ const EXT = {
   items: [],
   loading: false,
   loaded: false,
+  // 后端由 host_kind 统一给出「哪个 Agent 属于哪个宿主族」，前端不再自己维护一份
+  hostKinds: {},
+  // 扫描时读不出来的宿主配置（解析失败/无权限），界面要能说出来而不是装作没装
+  warnings: [],
+  error: '',
+  retryAt: 0,
   // 公共页：搜索词 + 当前标签
   q: '', commonTab: '',
   // Agent 页：标签 + 折叠 + 当前 Agent
@@ -25,9 +31,11 @@ const EXT_KIND_ORDER = ['plugin', 'connector', 'mcp', 'skill'];
 /* Agent 页标签页默认只露这么多行，其余折起来——一屏能看完，又不至于把页面撑长 */
 const EXT_ROW_LIMIT = 3;
 
-/* 与后端 extensions.rs 的 host_kind() 保持一致：
+/* 与后端 extensions.rs 的 host_kind() 保持一致：后端通过 extensions_list 的
+   hostKinds 返回权威映射；这里留一份兜底，供 mock/旧后端响应使用。
    同一族的多个登记条目（antigravity / antigravity-ide）指向同一个安装 */
 function extHostKind(appId) {
+  if (EXT.hostKinds && EXT.hostKinds[appId]) return EXT.hostKinds[appId];
   return {
     'antigravity': 'antigravity', 'antigravity-ide': 'antigravity',
     'claude': 'claude', 'codex': 'codex',
@@ -42,14 +50,23 @@ function extStateOf(item) {
 }
 
 async function ensureExtItems(force = false) {
-  if (EXT.loading || (!force && EXT.loaded)) return;
+  if (EXT.loading) return;
+  if (!force && EXT.loaded) return;
+  // 失败后 30 秒内不自动重试：4 秒轮询会把一个坏掉的扫描变成重试风暴
+  if (!force && EXT.retryAt && Date.now() < EXT.retryAt) return;
   EXT.loading = true;
   try {
     const r = await invoke('extensions_list');
     EXT.items = Array.isArray(r?.items) ? r.items : [];
+    EXT.hostKinds = r?.hostKinds && typeof r.hostKinds === 'object' ? r.hostKinds : {};
+    EXT.warnings = Array.isArray(r?.warnings) ? r.warnings : [];
     EXT.loaded = true;
+    EXT.error = '';
+    EXT.retryAt = 0;
   } catch (e) {
-    toast(`读取扩展清单失败：${e?.message || e}`, false);
+    EXT.error = String(e?.message || e);
+    EXT.retryAt = Date.now() + 30000;
+    toast(`读取扩展清单失败：${EXT.error}`, false);
   } finally {
     EXT.loading = false;
     if (S.data) render();
@@ -72,6 +89,13 @@ function fmtMb(bytes) {
   return `${bytes} B`;
 }
 
+/* 打开目录/定位配置文件。后端按 ID 找路径，前端不再传任意路径。 */
+function extReveal(id) {
+  invoke('extensions_action', { payload: { action: 'reveal', id } })
+    .then((r) => { if (!r?.ok) toast(r?.msg || '打开失败', false); })
+    .catch((e) => toast(String(e?.message || e), false));
+}
+
 function extActions(item) {
   const acts = [];
   if (item.quarantined) {
@@ -83,14 +107,14 @@ function extActions(item) {
       acts.push(btn('卸载', 'danger sm', () => extAct('uninstall', item.id),
         '把目录移进隔离区，并从宿主配置里删掉登记（可还原）'));
     }
+    // 更新还没实现：按钮置灰，避免每点一次弹一条红色错误
+    const up = btn('更新', 'sm', () => {}, '检查并安装新版本（开发中：各宿主的版本源还没接）');
+    up.disabled = true;
+    acts.push(up);
   }
-  // 更新：接口先留好（后端 extensions_action 的 update 分支），具体怎么检测与拉取
-  // 新版本等数据源谈清楚再实现，现在点下去会明确告诉你还没做。
-  acts.push(btn('更新', 'sm', () => extAct('update', item.id), '检查并安装新版本（功能开发中）'));
   if (item.path) {
-    acts.push(btn('打开', 'sm', () => invoke('action', {
-      payload: { action: 'reveal_dir', dir: item.path },
-    }).catch(() => null), item.quarantined ? '打开隔离区里这份副本' : '在资源管理器里打开所在文件夹'));
+    acts.push(btn('打开', 'sm', () => extReveal(item.id),
+      item.quarantined ? '打开隔离区里这份副本' : '在资源管理器里打开所在文件夹'));
   }
   return el('div', { class: 'rowacts' }, acts);
 }
@@ -201,9 +225,12 @@ function extResizeInit(table, key) {
   });
 }
 
-/* 清掉 Agent 页记住的列宽，下一帧重画就回到默认。 */
+/* 清掉记住的列宽，下一帧重画就回到默认。 */
 function extResetWidths() {
-  try { localStorage.removeItem('extw-compact'); } catch (_) {}
+  try {
+    localStorage.removeItem('extw-compact');
+    localStorage.removeItem('extw-full');
+  } catch (_) {}
   rerenderAgentExt();
 }
 
@@ -265,6 +292,7 @@ function renderAgentExtensions(app, force) {
   if (!counts.some(([k]) => k === EXT.agentTab)) EXT.agentTab = (counts[0] || [])[0] || '';
 
   const sig = `${EXT.agentApp}|${EXT.agentTab}|${EXT.agentExpand ? 1 : 0}|`
+    + `${[...EXT.busy].sort().join(';')}|`
     + mine.map((i) => `${i.id}:${i.enabled ? 1 : 0}${i.quarantined ? 'q' : ''}`).join(',');
   if (!force && sig === extPanelSig) return;
   extPanelSig = sig;
@@ -276,7 +304,7 @@ function renderAgentExtensions(app, force) {
     host.hidden = false;
     clear(host);
     host.appendChild(el('header', { class: 'panelhead' }, el('h2', {}, '已装扩展'),
-      el('span', { class: 'sub' }, '正在扫描…')));
+      el('span', { class: 'sub' }, EXT.error ? `扫描失败：${EXT.error}` : '正在扫描…')));
     return;
   }
 
@@ -285,6 +313,10 @@ function renderAgentExtensions(app, force) {
   host.appendChild(el('header', { class: 'panelhead' },
     el('h2', {}, '已装扩展'),
     el('span', { class: 'sub' }, `${mine.length} 项 · ${EXT_KIND_LABEL[EXT.agentTab] || ''}`)));
+  if (EXT.warnings.length) {
+    host.appendChild(el('div', { class: 'ext-warn', title: EXT.warnings.join('\n') },
+      `部分宿主读取异常：${EXT.warnings.join('；')}`));
+  }
 
   host.appendChild(el('div', { class: 'extabs', role: 'tablist', aria: { label: '扩展类型' } },
     counts.map(([k, n]) => {
@@ -337,9 +369,7 @@ function extCommonRow(item) {
     el('td', { class: 'col-path', title: item.path || '' }, item.path || '—'),
     el('td', { class: 'col-act' },
       el('div', { class: 'rowacts' },
-        btn('打开', 'sm', () => invoke('action', {
-          payload: { action: 'reveal_dir', dir: item.path },
-        }).catch(() => null), '在资源管理器里打开所在文件夹'))));
+        btn('打开', 'sm', () => extReveal(item.id), '在资源管理器里打开所在文件夹'))));
 }
 
 /* 公共页的表格：表头和数据行同一处生成，整张表放在普通 div 里。
@@ -372,16 +402,17 @@ function renderExtensions(force = false) {
   const body = $('ext-body');
   if (!body) return;
   const all = EXT.loaded ? extCommonItems() : [];
-  const sig = `${EXT.loaded ? 1 : 0}|${EXT.q}|${EXT.commonTab}|`
-    + all.map((i) => `${i.id}:${i.installTime}:${i.sizeBytes}`).join(',');
+  const sig = `${EXT.loaded ? 1 : 0}|${EXT.q}|${EXT.commonTab}|${EXT.error}|${EXT.warnings.join('|')}|`
+    + all.map((i) => `${i.id}:${i.name}:${i.installTime}:${i.sizeBytes}:${i.detail || ''}`).join(',');
   if (!force && sig === extCommonSig) return;
   extCommonSig = sig;
 
   clear(body);
   if (!EXT.loaded) {
-    $('ext-count').textContent = '正在扫描…';
+    $('ext-count').textContent = EXT.error ? '扫描失败' : '正在扫描…';
     body.appendChild(el('div', { class: 'ext-empty' },
-      EXT.loading ? '正在扫描…' : '还没有扫描结果，点右上角「重新扫描」。'));
+      EXT.error ? `扫描失败：${EXT.error}。稍后点右上角「重新扫描」重试。`
+        : EXT.loading ? '正在扫描…' : '还没有扫描结果，点右上角「重新扫描」。'));
     return;
   }
 
@@ -389,6 +420,11 @@ function renderExtensions(force = false) {
   if (!EXT.commonTab) {
     const total = EXT.items.filter((i) => i.common);
     EXT.commonTab = EXT_KIND_ORDER.find((k) => total.some((i) => i.kind === k)) || 'skill';
+  }
+
+  if (EXT.warnings.length) {
+    body.appendChild(el('div', { class: 'ext-warn', title: EXT.warnings.join('\n') },
+      `部分宿主读取异常：${EXT.warnings.join('；')}`));
   }
 
   const counts = EXT_KIND_ORDER.map((k) => [k, all.filter((i) => i.kind === k).length]);

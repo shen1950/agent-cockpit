@@ -795,7 +795,16 @@ window.__TAURI__ = {
             path: 'D:\\AIHome\\.agents\\mcp.json', detail: 'http://127.0.0.1:3000/sse',
           }),
         ];
-        return Promise.resolve({ ok: true, items, hosts: ['公共'], scannedAt: Math.floor(now) });
+        return Promise.resolve({
+          ok: true, items, hosts: ['公共'], scannedAt: Math.floor(now),
+          warnings: [],
+          hostKinds: {
+            'antigravity': 'antigravity', 'antigravity-ide': 'antigravity',
+            'claude': 'claude', 'codex': 'codex',
+            'workbuddy': 'workbuddy', 'workbuddy-intl': 'workbuddy',
+            'cursor': 'vscode', 'windsurf': 'vscode', 'zed': 'vscode', 'kiro': 'vscode',
+          },
+        });
       }
       if (cmd === 'extensions_action') {
         return Promise.resolve({ ok: true, msg: '演示模式：扩展操作未实际执行' });

@@ -610,6 +610,8 @@ html.rail .layout.full { grid-template-columns: minmax(0, 1fr) }
   transition: border-color .14s ease, color .14s ease, background .14s ease;
 }
 .btn:hover { border-color: var(--accent); color: var(--accent) }
+/* 禁用态要看得见：刷新进入「读取中…」时整颗变淡且不响应 hover，光改文字不够（2026-12-01 评审） */
+.btn:disabled { opacity: .55; cursor: default; pointer-events: none }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink) }
 .btn.primary:hover { background: var(--accent-hi); border-color: var(--accent-hi); color: var(--accent-ink) }
 .btn.danger { color: var(--danger); border-color: var(--danger-line) }
@@ -3081,6 +3083,11 @@ table.tbl td.acts > *:last-child { margin-right: 0 }
 .planpack .ppexp { color: var(--text-faint); white-space: nowrap; font-variant-numeric: tabular-nums }
 .planpack.dead { opacity: .6 }
 .planpack.dead .ppexp { color: var(--danger) }
+/* 历史留档笔（厂商已不再返回）：和"已作废"区分开——它是过去发生过的记录，
+   要让人一眼看出"这笔还在账上，只是厂商不再给了"，而不是"额度被清零了"。 */
+.planpack.archived { background: var(--bg-sunken); border-left: 2px solid var(--text-faint) }
+.planpack.archived .ppname { color: var(--text-muted); font-weight: 400 }
+.planpack.archived .ppexp { color: var(--text-faint) }
 
 .uplan-details { display: flex; flex-direction: column; gap: 12px; min-width: 0; font-size: 12.5px }
 .uplan-windows {

@@ -888,7 +888,9 @@ fn fraction_percent(v: &Value) -> Option<f64> {
     }
 }
 
-fn read_quota_on(host: &str, access_token: &str, version: &str) -> Result<(String, Vec<Value>), String> {
+/// 返回 (tier, 旧四档 portions, 原始 buckets)。原始 buckets 一并带出，
+/// 供 read_quota 在旧四档全空时做新结构聚合兜底——不必再重打一次摘要请求。
+fn read_quota_on(host: &str, access_token: &str, version: &str) -> Result<(String, Vec<Value>, Vec<Value>), String> {
     let loaded = load_code_assist(host, access_token, version)?;
     let tier = ["paidTier", "currentTier"]
         .iter()
@@ -925,7 +927,7 @@ fn read_quota_on(host: &str, access_token: &str, version: &str) -> Result<(Strin
             "expires_on": reset,
         }));
     }
-    Ok((tier, portions))
+    Ok((tier, portions, buckets))
 }
 
 /// 新版响应的兜底聚合（2026-12-01 prod 实测）：prod 的 retrieveUserQuotaSummary
@@ -934,7 +936,9 @@ fn read_quota_on(host: &str, access_token: &str, version: &str) -> Result<(Strin
 /// 「每组各带 per-week 与 per-5-hour 两道帽，这里只显示最接近用满的那一档」。
 /// 按 bucketId 前缀分成 Gemini / 3p 两池，每池取 remainingFraction 最小的那笔，
 /// 用它的 resetTime 当该池窗口到期——与旧四档的「最紧一档」口径一致。
-/// 沙箱端点若哪天也改掉，这条照样兜得住。
+/// 注意：2026-12-01 实测 **prod 的 bucket 没有 window 字段**（只有 daily 有），
+/// 所以这条对当前 prod 不生效（返回 None），出数靠 read_quota 降级到 daily。
+/// 它只在某个 host 给出「按模型拆 + 带 window」的形状时才兜底（如沙箱将来也改）。
 fn aggregate_model_buckets(buckets: &[Value]) -> Option<Vec<Value>> {
     // 有任何旧聚合 id 就不用这条兜底（read_quota_on 已按旧口径出数）
     if buckets.iter().any(|b| {
@@ -997,10 +1001,20 @@ fn aggregate_model_buckets(buckets: &[Value]) -> Option<Vec<Value>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// 逐个 host 试新结构聚合，返回第一个能聚出四档的 (tier, portions)。
+/// 各 host 的原始 bucket 已由 read_quota_on 带出，这里不重打请求。
+/// prod 无 window 会聚不出（None）→ 自动轮到 daily；哪个 host 带 window 就用哪个。
+fn pick_aggregated(candidates: &[(String, Vec<Value>)]) -> Option<(String, Vec<Value>)> {
+    candidates.iter().find_map(|(tier, buckets)| {
+        aggregate_model_buckets(buckets).map(|portions| (tier.clone(), portions))
+    })
+}
+
 /// 读额度：换 token → loadCodeAssist → retrieveUserQuotaSummary。
-/// prod（cloudcode-pa）在 2026-12-01 后只给按模型的 bucket，旧四档 id 匹配不上时
-/// 全是 null——不能把这种「成功但全空」当结果返回，要降级去试沙箱端点
-/// （daily 仍保留旧四档），两边都拿不到再试新结构聚合兜底。
+/// prod（cloudcode-pa）在 2026-12-01 后只给按模型的 bucket（且无 window 字段），
+/// 旧四档 id 匹配不上时全是 null——不能把这种「成功但全空」当结果返回，
+/// 要降级去试沙箱端点（daily 仍保留旧四档）。两边都没有旧四档时，再用各 host
+/// 已拿到的原始 bucket 试新结构聚合兜底（复用，不重打请求）。
 fn read_quota(payload: &Payload) -> Result<(String, Vec<Value>), String> {
     let rt = payload.clean_refresh_token();
     if rt.is_empty() {
@@ -1008,61 +1022,33 @@ fn read_quota(payload: &Payload) -> Result<(String, Vec<Value>), String> {
     }
     let (access, _, _) = refresh_access_token(rt)?;
     let version = detect_ide_version();
-    let mut last_err = String::new();
-    let mut portions_any = false;
+    // 收集各 host 的诊断与「200 但旧四档全空」时留下的原始 bucket+tier，
+    // 报错时全部拼上（不再被后一个 host 的错误覆盖掉降级线索）。
+    let mut notes: Vec<String> = Vec::new();
+    let mut candidates: Vec<(String, Vec<Value>)> = Vec::new();
     for host in CODE_ASSIST_HOSTS {
         match read_quota_on(host, &access, &version) {
-            Ok((tier, portions)) => {
+            Ok((tier, portions, buckets)) => {
                 // 旧口径有数：直接用（daily 或未来恢复的 prod 都走这条）
                 if portions.iter().any(|p| p["left"].as_f64().is_some()) {
                     return Ok((tier, portions));
                 }
-                // prod 返回 200 但四档全空：留着这次结果，先试下一个 host
-                if !portions_any {
-                    portions_any = true;
-                    last_err = format!(
-                        "{host} 返回 200 但四档额度全空（疑似新版按模型 bucket），已降级重试"
-                    );
-                }
+                notes.push(format!(
+                    "{host} 返回 200 但四档额度全空（疑似新版按模型 bucket），已降级重试"
+                ));
+                candidates.push((tier, buckets));
             }
-            Err(e) => last_err = e,
+            Err(e) => notes.push(e),
         }
     }
-    // 全部 host 都没给旧四档：按新版结构聚合（window 字段分组取最紧）
-    let mut fallback_buckets = Vec::new();
-    for host in CODE_ASSIST_HOSTS {
-        // 摘要请求单独重打：read_quota_on 里拿过但没把原始 buckets 带出来
-        if let Ok(summary) = http_post_json(
-            &format!("{host}/v1internal:retrieveUserQuotaSummary"),
-            &access,
-            &json!({}),
-            &version,
-        ) {
-            collect_buckets(&summary, &mut fallback_buckets);
-        }
-        if !fallback_buckets.is_empty() {
-            break;
-        }
-    }
-    if let Some(portions) = aggregate_model_buckets(&fallback_buckets) {
-        let tier = CODE_ASSIST_HOSTS
-            .iter()
-            .find_map(|host| {
-                load_code_assist(host, &access, &version)
-                    .ok()
-                    .and_then(|loaded| {
-                        ["paidTier", "currentTier"]
-                            .iter()
-                            .find_map(|k| loaded[*k]["name"].as_str().filter(|s| !s.is_empty()).map(str::to_string))
-                    })
-            })
-            .unwrap_or_default();
+    // 旧四档都没拿到：逐 host 试新结构聚合（prod 无 window 跳过，轮到 daily）
+    if let Some((tier, portions)) = pick_aggregated(&candidates) {
         return Ok((tier, portions));
     }
-    Err(if last_err.is_empty() {
+    Err(if notes.is_empty() {
         "两个端点都没有返回可用的额度数据".into()
     } else {
-        last_err
+        notes.join("；")
     })
 }
 
@@ -1556,6 +1542,40 @@ mod tests {
     fn shape_without_window_is_not_aggregated() {
         let buckets = vec![json!({"bucketId":"weird-bucket","remainingFraction":0.5})];
         assert!(aggregate_model_buckets(&buckets).is_none());
+    }
+
+    /// 真实场景：prod 按模型拆但**无 window**（聚不出），daily 按模型拆**带 window**。
+    /// pick_aggregated 应跳过 prod、用 daily 聚出四档，并带回 daily 的 tier。
+    #[test]
+    fn pick_aggregated_falls_through_windowless_prod_to_windowed_daily() {
+        let prod = vec![
+            json!({"bucketId":"gemini-3.8-flash-high","remainingFraction":0.9,"resetTime":"2026-12-01T17:30:11Z"}),
+            json!({"bucketId":"claude-opus-4-6-thinking","remainingFraction":0.55,"resetTime":"2026-12-02T06:58:13Z"}),
+        ];
+        let daily = vec![
+            json!({"bucketId":"gemini-3.8-flash-high","window":"5h","remainingFraction":0.9,"resetTime":"2026-12-01T17:30:11Z"}),
+            json!({"bucketId":"gemini-3.8-flash-medium","window":"weekly","remainingFraction":0.95,"resetTime":"2026-12-08T06:19:04Z"}),
+            json!({"bucketId":"claude-sonnet-4-6","window":"5h","remainingFraction":1.0,"resetTime":"2026-12-01T17:30:11Z"}),
+            json!({"bucketId":"claude-opus-4-6-thinking","window":"weekly","remainingFraction":0.55,"resetTime":"2026-12-02T06:58:13Z"}),
+        ];
+        let candidates = vec![
+            ("prod-tier".to_string(), prod),
+            ("daily-tier".to_string(), daily),
+        ];
+        let (tier, portions) = pick_aggregated(&candidates).expect("daily 应能聚出四档");
+        assert_eq!(tier, "daily-tier", "应取聚成功那个 host 的 tier");
+        assert_eq!(portions.len(), 4);
+    }
+
+    /// 两个 host 都无 window（当前 prod 形状落到 daily 也改了的最坏情况）：
+    /// 不猜，返回 None，让 read_quota 走报错而不是误聚合。
+    #[test]
+    fn pick_aggregated_none_when_all_windowless() {
+        let candidates = vec![
+            ("prod".to_string(), vec![json!({"bucketId":"gemini-3.8-flash-high","remainingFraction":0.9})]),
+            ("daily".to_string(), vec![json!({"bucketId":"claude-opus-4-6-thinking","remainingFraction":0.5})]),
+        ];
+        assert!(pick_aggregated(&candidates).is_none());
     }
 
     fn stub_token() -> Token {

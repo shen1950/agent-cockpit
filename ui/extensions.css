@@ -79,6 +79,26 @@ tr.ext-row.busy .rowacts .btn { pointer-events: none }
   color: var(--muted);
 }
 
+/* 扫描告警：某些宿主配置读不出来时，界面要直说，不能装作没装扩展 */
+.ext-warn {
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 还没实现的动作（更新）置灰，避免点了只弹一条错误 */
+.rowacts .btn[disabled] {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
 /* 类型分色的一条细边，扫一眼就能把插件和技能分开 */
 tr.ext-row.k-plugin td:first-child { box-shadow: inset 2px 0 0 var(--accent) }
 tr.ext-row.k-connector td:first-child { box-shadow: inset 2px 0 0 var(--warn) }
