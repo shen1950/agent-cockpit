@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { chromium } = require('playwright');
+const { firefox } = require('playwright');
 const root = path.resolve(__dirname, '../ui');
 const server = http.createServer((req, res) => {
   const p = path.resolve(root, '.' + (req.url === '/' ? '/index.html' : req.url.split('?')[0]));
@@ -26,9 +26,20 @@ const cnDate = (s) => `${Number(s.slice(5, 7))}月${Number(s.slice(8, 10))}日`;
 
 (async () => {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  const executablePath = process.env.CHECKIN_FIREFOX_EXE;
+  const browser = await firefox.launch(executablePath
+    ? { headless: true, channel: 'moz-firefox', executablePath } : { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.stack || e.message));
+    await page.addInitScript(() => {
+      if (location.hostname !== '127.0.0.1') return;
+      localStorage.setItem('cockpit-toured', '1');
+      const d = new Date();
+      const pad = n => String(n).padStart(2, '0');
+      localStorage.setItem('ac.expiringWarnedOn', [d.getFullYear(),pad(d.getMonth()+1),pad(d.getDate())].join('-'));
+    });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.waitForFunction(() => typeof S !== 'undefined' && S.data);
 
@@ -52,6 +63,31 @@ const cnDate = (s) => `${Number(s.slice(5, 7))}月${Number(s.slice(8, 10))}日`;
       S.checkin.state.log = [y, t, d4].map(at => ({ at, store: 'workbuddy-intl', source: 'external' }));
       renderCheckin();
     }, {y, t, d4});
+    const sample = await page.evaluate(() => {
+      const it = { product: 'workbuddy-intl', account: 'Alice', today: localDay(), signed_today: true };
+      const rows = [
+        { at: localDay(1), account: 'Alice', source: 'external' },
+        { at: localDay(1), account: 'Alice', claimed: true },
+        { at: localDay(2), account: 'Bob', claimed: true },
+        { at: localDay(2), account: 'Alice', settling: true, arrived: true },
+        { at: localDay(2), account: 'Alice', error: 'failed' },
+      ].map(x => ({ ...x, store: it.product }));
+      return [
+        ciStreak(it, rows).textContent, ciStreak({ ...it, signed_today: false }, rows).textContent,
+        ciStreak({ ...it, streak: 0 }, rows).textContent, ciStreak({ ...it, hidden: true }, rows).textContent,
+        ciAction(it, 'Alice').textContent, ciAction({...it, signed_today:false}, 'Alice').textContent,
+        ciState(it).word, ciState({ ...it, inferred_today_arrival:true }).word,
+        ciStreak({ product:'workbuddy-travel', today:localDay() }, [
+          { store:'workbuddy-travel', at:localDay(1), settling:true }]).textContent,
+      ];
+    });
+    assert.deepEqual(sample, ['2 天本机','1 天本机','0 天','—','今天已用过','请在官方客户端使用',
+      '已活跃·待到账','已活跃·推测到账','0 天本机']);
+    for (const [width, height] of [[940,620], [1320,860]]) {
+      await page.setViewportSize({width,height});
+      assert.equal(await page.locator('.ci-used').first().textContent(), '今天已用过');
+      assert.ok(await page.getByRole('textbox', { name: '自动领取开始时间' }).isVisible());
+    }
     const filters = page.locator('.ciloghead .ci-chip');
     assert.deepEqual(await filters.allTextContents(), ['今天', '昨天', '近 7 天', '近 30 天', '全部']);
     await filters.filter({hasText: '昨天'}).click();
@@ -136,6 +172,34 @@ const cnDate = (s) => `${Number(s.slice(5, 7))}月${Number(s.slice(8, 10))}日`;
     assert.equal(many[0], 'L13：11月1日这份积分至今未到账（盯到 11-12 08:07）', '按收手时间从新到旧排');
     assert.equal(many[10], '另有 4 条更早的');
 
+    const actionColors = await page.evaluate(() => {
+      const cell = document.createElement('div');
+      cell.className = 'ci-act';
+      document.body.appendChild(cell);
+      try {
+        return [true,false].map(signed_today => {
+          const button = ciAction({product:'qoder',signed_today,claimable:false}, 'Qoder');
+          cell.appendChild(button);
+          const style = getComputedStyle(button);
+          return [button.disabled, style.opacity, style.backgroundColor];
+        });
+      } finally { cell.remove(); }
+    });
+    assert.ok(actionColors.every(([disabled, opacity]) => disabled && opacity === '1'));
+    assert.notEqual(actionColors[0][2], actionColors[1][2]);
+    await page.evaluate(() => { window.submissions = []; run = (action, payload) => window.submissions.push([action,payload]); });
+    const from = page.getByRole('textbox', {name:'自动领取开始时间'});
+    const to = page.getByRole('textbox', {name:'自动领取截止时间'});
+    const save = page.locator('.cibar').getByRole('button', {name:'保存'});
+    await from.fill('24:01');
+    await to.fill('24:00');
+    await save.click();
+    assert.deepEqual(await page.evaluate(() => window.submissions), []);
+    await from.fill('15:30');
+    await save.click();
+    assert.deepEqual(await page.evaluate(() => window.submissions.map(([a,p]) => [a,p.window_minutes])),
+      [['checkin_auto',[930,1440]]]);
+    assert.deepEqual(errors, []);
     console.log('pending-day: 跨天可区分、最久排前、四种 expect 形状、到期留痕且只摆最近 10 条。');
   } finally { await browser.close(); server.close(); }
 })().catch((e) => { console.error(e); server.close(); process.exitCode = 1; });

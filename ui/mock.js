@@ -485,7 +485,7 @@ DATA.settings = {
     side_visible: [], side_menu: ['collab', 'keys', 'proxy', 'checkin', 'remote'], gear_menu: ['settings', 'appearance', 'logs', 'help'] },
   quota: { warn_days: 30, danger_days: 7, auto_fetch_min: 30 },
   proxy: { port: 8788, upstream: 'https://api.openai.com', log_keep: 100 },
-  checkin: { enabled: false, window_start: 6, window_end: 12, auto: { workbuddy: true },
+  checkin: { enabled: false, window_start: 6, window_end: 12, window_minutes: [360, 720], auto: { workbuddy: true },
     remind: true, remind_at: '10:05', remind_mute: {} },
 };
 /* 六家今天的状态：**合成样例**，只保留返回形状，账号名与数值全部虚构 */
@@ -841,6 +841,7 @@ window.__TAURI__ = {
         DATA.settings.checkin = { ...DATA.settings.checkin,
           ...(p.enabled === undefined ? {} : { enabled: p.enabled }),
           ...(p.auto ? { auto: p.auto } : {}),
+          ...(p.window_minutes === undefined ? {} : { window_minutes: p.window_minutes }),
           ...(p.window_start === undefined ? {} : { window_start: p.window_start }),
           ...(p.window_end === undefined ? {} : { window_end: p.window_end }) };
         return Promise.resolve({ ok: true, msg: '已保存（演示数据）' });

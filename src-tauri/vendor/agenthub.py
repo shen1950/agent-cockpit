@@ -11140,7 +11140,8 @@ def ci_trae(claim=False):
         # Trae 侧非 0 基本都是令牌过期
         return {"error": f"Trae 返回 code={code} {str(d.get('message') or '')[:100]}"}
     if claim:
-        return {"claimed": True, "message": str(d.get("message") or "已提交领取"),
+        return {"claimed": True, "account": (login.get("who") or {}).get("name") or uid[:8],
+                "message": str(d.get("message") or "已提交领取"),
                 "credit": _ci_pick(d, "credits"), "extra": _ci_pick(d, "extra_credits")}
     signed = _ci_pick(d, "checked_in", "checkedIn")
     did = _ci_pick(d, "did_checked_in", "didCheckedIn")
@@ -11572,7 +11573,7 @@ def ci_astudio(claim=False):
                 "source": ASTUDIO_POPUP_URL + "/pending"}
     payload = pop.get("payload") or {}
     if claim:
-        return _astudio_claim(headers, pop)
+        return {**_astudio_claim(headers, pop), "account": sess.get("nickname") or ""}
     # 两个事实分开判，合成一个必然说谎：
     #   got      —— 今天这 100 到没到账（登录就自动发，实测 12:11:09 那笔）
     #   pop 在不在 —— 界面上「限时每日福利 · 今日可领」还挂着没有

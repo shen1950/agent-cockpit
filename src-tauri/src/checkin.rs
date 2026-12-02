@@ -1445,6 +1445,10 @@ pub fn refresh_one(store: &str, acct: Option<(&str, &str)>) -> Value {
 /// 领一家。返回 agenthub 那一条结果，并把缓存作废（领完状态必然变了）。
 /// `acct` 给了就按那个账号领（先用它自己的登录包铺临时档案），否则照旧领"当前登着的号"。
 pub fn claim(store: &str, acct: Option<(&str, &str)>) -> Value {
+    claim_with_source(store, acct, "manual")
+}
+
+fn claim_with_source(store: &str, acct: Option<(&str, &str)>, source: &str) -> Value {
     if store == "workbuddy-intl" {
         return json!({"ok": false, "msg": INTL_REMINDER, "result": {"error": INTL_REMINDER}});
     }
@@ -1558,7 +1562,7 @@ pub fn claim(store: &str, acct: Option<(&str, &str)>) -> Value {
     log.push(json!({
         "at": today, "at_time": now_hms(), "store": store,
         // 账号级领取记下是哪个号领的——日志里两家都写 "qoder-cn" 就分不出是谁了
-        "account": log_acct,
+        "account": log_acct, "source": source,
         "claimed": item["claimed"].as_bool().unwrap_or(false),
         "already": item["already"].as_bool().unwrap_or(false),
         // 旅行猫那种"这一步做成了、奖励要等"的，日志得跟即时提示一样按中性画——
@@ -1830,7 +1834,7 @@ pub fn should_run(
     cfg_enabled: bool,
     store_on: bool,
     item: &Value,
-    hour: u32,
+    minute: u32,
     from: u32,
     to: u32,
     done_today: bool,
@@ -1841,8 +1845,8 @@ pub fn should_run(
         && item["claimable"].as_bool().unwrap_or(false)
         && item["activity_on"].as_bool().unwrap_or(false)
         && !done_today
-        && hour >= from
-        && hour < to
+        && minute >= from
+        && minute < to
 }
 
 /// 自动签到连续失败的封顶次数。她 2026-11-08："既然报错，能不能发几次就别发了，
@@ -2207,13 +2211,13 @@ pub fn tick(app: &tauri::AppHandle) {
         None => return,
     };
     let today = first["today"].as_str().unwrap_or("").to_string();
-    let now_min = first["hour"].as_u64().unwrap_or(0) as u32 * 60
-        + first["minute"].as_u64().unwrap_or(0) as u32;
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    if today != now.date_naive().to_string() { return; }
+    let now_min = now.hour() * 60 + now.minute();
     let mut state = load_state();
 
-    if auto_on {
-        let from = c["window_start"].as_u64().unwrap_or(6) as u32;
-        let to = c["window_end"].as_u64().unwrap_or(12) as u32;
+    if let Some((from, to)) = settings::checkin_window(c).filter(|_| auto_on) {
         // 按账号各存登录态的那几家（qoder 系 / WorkBuddy 系）：每个号各有各的当日名额。
         // 只走产品级那一行的话，自动签到永远只落在"当前登着的那个号"头上——
         // 她 2026-11-08："登录了哪个 WorkBuddy 国际版的账号，读取哪个积分到了，
@@ -2306,11 +2310,14 @@ pub fn tick(app: &tauri::AppHandle) {
             } else {
                 state["done"][&format!("{store}@{account}")].as_str() == Some(today.as_str())
             };
+            let clock = chrono::Local::now();
+            if clock.date_naive() != now.date_naive() { break; }
+            if it["today"].as_str() != Some(today.as_str()) { continue; }
             if !should_run(
                 true,
                 c["auto"][store].as_bool().unwrap_or(false),
                 it,
-                now_min / 60,
+                clock.hour() * 60 + clock.minute(),
                 from,
                 to,
                 already,
@@ -2323,9 +2330,9 @@ pub fn tick(app: &tauri::AppHandle) {
             }
             let app_id = it["app"].as_str().unwrap_or("");
             let r = if account.is_empty() {
-                claim(store, None)
+                claim_with_source(store, None, "auto")
             } else {
-                claim(store, Some((app_id, account)))
+                claim_with_source(store, Some((app_id, account)), "auto")
             };
             let x = &r["result"];
             if claim_failed(x) {
@@ -2745,6 +2752,22 @@ mod tests {
         assert!(!should_run(true, true, &ok, 9, 6, 12, true), "今天已经跑过不能再跑");
         assert!(!should_run(true, true, &ok, 5, 6, 12, false), "窗口之前不跑");
         assert!(!should_run(true, true, &ok, 13, 6, 12, false), "窗口之后不跑");
+    }
+
+    #[test]
+    fn minute_window_preserves_legacy_hours_and_rejects_invalid_bounds() {
+        use crate::settings::checkin_window;
+        assert_eq!(checkin_window(&json!({"window_start":6,"window_end":12})), Some((360,720)));
+        let (from,to) = checkin_window(&json!({"window_start":15,"window_end":30})).unwrap();
+        assert_eq!((from,to), (930,1440));
+        let yes = item(true,true,true);
+        for (time, expected) in [(902,false),(929,false),(930,true),(1439,true),(1440,false)] {
+            assert_eq!(should_run(true,true,&yes,time,from,to,false),expected);
+        }
+        assert_eq!(checkin_window(&json!({"window_minutes":[0,1]})), Some((0,1)));
+        for window in [json!([40,40]),json!([50,40]),json!([10,1441]),json!([0]),json!(null)] {
+            assert_eq!(checkin_window(&json!({"window_minutes":window})), None);
+        }
     }
 
     /// 旅行猫跨天领：领完昨晚那趟，回包 next_action=depart 说明还欠一次派出，

@@ -2364,11 +2364,22 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
             if let Some(v) = payload["auto"].as_object() {
                 patch.insert("auto".into(), json!(v.clone()));
             }
-            if let Some(v) = payload["window_start"].as_u64() {
-                patch.insert("window_start".into(), json!(v));
-            }
-            if let Some(v) = payload["window_end"].as_u64() {
-                patch.insert("window_end".into(), json!(v));
+            if let Some(value) = payload.get("window_minutes") {
+                if crate::settings::checkin_window(&payload).is_none() {
+                    return Some(err("自动领取时间范围无效"));
+                }
+                patch.insert("window_minutes".into(), value.clone());
+            } else if payload.get("window_start").is_some() || payload.get("window_end").is_some() {
+                let current = crate::settings::get();
+                let legacy = json!({
+                    "window_start": payload.get("window_start").unwrap_or(&current["checkin"]["window_start"]),
+                    "window_end": payload.get("window_end").unwrap_or(&current["checkin"]["window_end"]),
+                });
+                let Some(window) = crate::settings::checkin_window(&legacy) else {
+                    return Some(err("自动领取时间范围无效"));
+                };
+                for key in ["window_start", "window_end"] { patch.insert(key.into(), legacy[key].clone()); }
+                patch.insert("window_minutes".into(), json!(window));
             }
             if let Some(v) = payload["remind"].as_bool() {
                 patch.insert("remind".into(), json!(v));

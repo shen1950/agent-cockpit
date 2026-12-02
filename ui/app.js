@@ -1268,7 +1268,6 @@ function ciState(it) {
   const w = it.words || {};
   // 藏起来的号没有状态可言：它不是"没读到"，是我们有意不问
   if (it.hidden === true) return { cls: 'off', word: '已隐藏' };
-  if (it.product === 'workbuddy-intl') return { cls: 'off', word: it.signed_today ? '今天已活跃' : '仅提醒' };
   if (it.pending) return { cls: 'pending', word: '查询中…' };
   // 这次没读到（服务端回空列表，或者没拿到客户端设备令牌）：要写成"没读到"，
   // 不能落到最底下那句"状态未知"——那句等于把"我们没问出来"和"厂商没给"混成一件事
@@ -1276,6 +1275,12 @@ function ciState(it) {
   // 共用一份登录态的行：这个号自己读不到状态，别写"状态未知"（那像出错）
   if (it.shared) return { cls: 'off', word: '共用登录态' };
   if (it.error) return { cls: 'bad', word: '读不到' };
+  if (it.product === 'workbuddy-intl' && it.signed_today === true) {
+    return it.inferred_today_arrival
+      ? { cls: 'done', word: '已活跃·推测到账' }
+      : { cls: 'wait', word: '已活跃·待到账' };
+  }
+  if (it.product === 'workbuddy-intl' && !it.not_logged_in) return { cls: 'off', word: '仅提醒' };
   // 旅行猫是状态机不是签到：在路上要说"猫猫在路上"，写成"状态未知"等于什么都没说
   if (it.mode === 'travel') {
     if (it.next_action === 'wait') return { cls: 'wait', word: w.wait_badge || '猫猫在路上' };
@@ -1332,9 +1337,6 @@ function ciAction(it, name) {
   }
   // 名下账号卡全被藏起来的产品行：它签的是"本机现在登着的那个号"，而那个号正是被藏的一个。
   // 按钮不能装成还能点——先让她把要签的号恢复出来。
-  if (it.product === 'workbuddy-intl') {
-    return btn('启动', 'primary sm', () => run('launch_app', { app: it.product }), '打开当前登录的 WorkBuddy 国际版客户端');
-  }
   if (it.all_hidden === true) {
     return btn('名下账号已隐藏', 'sm', () => {},
       '这家的账号卡都隐藏了：先点下面「显示」把那几行摆出来，再逐个「恢复」，否则这一行签的是被藏起来的号');
@@ -1361,6 +1363,11 @@ function ciAction(it, name) {
     }, has ? (it.note || '这个号自己读不到签到状态，切过去再看') : '这个号还没存过登录态，先在客户端登它一次');
     if (!has) b.disabled = true;
     return b;
+  }
+  if (it.product === 'workbuddy-intl') {
+    if (it.unreadable) return el('span', { class: 'ci-num' }, '没读到');
+    return el('span', { class: it.signed_today ? 'ci-used' : 'ci-num' },
+      it.signed_today ? '今天已用过' : '请在官方客户端使用');
   }
   if (it.need_login) {
     // 已经点过、正在等它登录：不再让她点第二下
@@ -1438,7 +1445,10 @@ function ciAction(it, name) {
       !!(x.claimed || x.settling));
     loadCheckin(true);
   }, title);
-  if (!doable) b.disabled = true;
+  if (!doable) {
+    b.disabled = true;
+    b.classList.add(it.signed_today && (!travel || step === 'done') ? 'ci-complete' : 'ci-idle');
+  }
   return b;
 }
 
@@ -1624,6 +1634,28 @@ async function toggleCardHidden(i, hide) {
   if (!hide) loadCheckin(true);
 }
 
+function ciStreak(it, log) {
+  if (it.streak != null) return el('span', { class: 'ci-num', title: '官方连签天数' }, `${it.streak} 天`);
+  if (it.hidden || it.all_hidden || it.shared || it.pending || it.not_logged_in || it.unreadable) {
+    return el('span', { class: 'ci-num' }, '—');
+  }
+  const owner = it.ledger_account || it.account || '';
+  const days = new Set();
+  for (const row of log) {
+    if (row.store !== it.product || (row.account || '') !== owner || row.error || row.arrived) continue;
+    // 国际版旧账中 settling 既有已发对话，也有后续到账。历史到账行有时只有文字标记。
+    const used = it.product === 'workbuddy-intl' && ciLogKind(row) === 'pending';
+    if (row.claimed || row.already || row.source === 'external' || used) days.add(row.at);
+  }
+  if (it.signed_today && it.today) days.add(it.today);
+  let offset = days.has(localDay()) ? 0 : 1;
+  let count = 0;
+  while (days.has(localDay(offset++))) count++;
+  const hint = '按本机可核实的连续日期统计；今天尚未完成时从昨天倒数。';
+  return el('span', { class: 'ci-num', title: hint },
+    `${count} 天`, el('small', { class: 'ci-local' }, '本机'));
+}
+
 function ciCells(grid, it, autoOn, opts) {
   const o = opts || {};
   const isHidden = it.hidden === true;
@@ -1657,11 +1689,12 @@ function ciCells(grid, it, autoOn, opts) {
   // 有账号子行时，产品行的状态列换成**汇总**：「1/2 已签」。
   // 不然那一格写的是"这台机器现在登着的那个号"的状态，跟底下两行并排看着就像自相矛盾。
   if (o.agg) {
+    const isActivity = it.product === 'workbuddy-intl';
     const all = o.agg.total > 0 && o.agg.done === o.agg.total;
     grid.appendChild(el('span', {
       class: `ci-badge ${all ? 'done' : 'go'}`,
-      title: `名下 ${o.agg.total} 个账号里今天已有 ${o.agg.done} 个领到；各自的详细状态看下面那几行`,
-    }, `${o.agg.done}/${o.agg.total} 已签`));
+      title: `名下 ${o.agg.total} 个账号里今天已有 ${o.agg.done} 个${isActivity ? '活跃' : '领到'}；各自的详细状态看下面那几行`,
+    }, `${o.agg.done}/${o.agg.total} ${isActivity ? '已活跃' : '已签'}`));
   } else if (it.all_hidden === true && it.not_logged_in !== true) {
     // 名下的号全藏起来了：这一格不能再写"今天可领"——那一份签的是被藏起来的号
     grid.appendChild(el('span', {
@@ -1678,7 +1711,7 @@ function ciCells(grid, it, autoOn, opts) {
     return;
   }
   const u = it.unit || '积分';
-  grid.appendChild(el('span', { class: 'ci-num' }, it.streak != null ? `${it.streak} 天` : '官方没给'));
+  grid.appendChild(ciStreak(it, S.checkin?.state?.log || []));
   grid.appendChild(el('span', { class: 'ci-num' }, it.reward != null ? `${it.reward} ${u}` : '—'));
   grid.appendChild(el('span', { class: 'ci-num', title: it.days_signed ? `本季签了 ${it.days_signed} 天` : '' },
     it.total != null ? `${it.total}` : '—'));
@@ -1787,11 +1820,15 @@ function renderCheckin() {
       });
       return cb;
     })(), '允许自动签到'));
-  const from = el('input', { type: 'number', min: 0, max: 23, value: st.window_start ?? 6, class: 'cinum' });
-  const to = el('input', { type: 'number', min: 1, max: 24, value: st.window_end ?? 12, class: 'cinum' });
-  bar.appendChild(el('span', { class: 'cilab' }, '自动领时间窗'));
+  const bounds = st.window_minutes || [];
+  const clockField = (minute, label) => el('input', { type: 'text', class: 'cinum', maxLength: 5,
+    placeholder: 'HH:MM', aria: { label }, title: label,
+    value: Number.isInteger(minute) ? `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}` : '' });
+  const from = clockField(bounds[0], '自动领取开始时间');
+  const to = clockField(bounds[1], '自动领取截止时间');
+  bar.appendChild(el('span', { class: 'cilab', title: '在时间窗内的下一轮后台检查时领取' }, '自动领取'));
   bar.appendChild(from);
-  bar.appendChild(el('span', { class: 'cilab' }, '点到'));
+  bar.appendChild(el('span', { class: 'cilab' }, '至'));
   bar.appendChild(to);
   // 提醒：默认开。到点把"今天还有几家没领"报一次，一天只报一次
   const warn = el('input', { type: 'checkbox' });
@@ -1803,9 +1840,18 @@ function renderCheckin() {
   const at = el('input', { type: 'text', value: st.remind_at || '10:05', class: 'cinum wide', title: '每天几点提醒（HH:MM，按本机时间）' });
   bar.appendChild(at);
   bar.appendChild(btn('保存', 'sm', async () => {
+    const parseTime = (value) => {
+      const match = /^(\d{1,2}):([0-5]\d)$/.exec(value.trim());
+      return match ? Number(match[1]) * 60 + Number(match[2]) : NaN;
+    };
+    const start = parseTime(from.value), end = parseTime(to.value);
+    if (!(start < end && end <= 1440)) {
+      toast('请填写有效的开始和截止时间，例如 15:30 至 24:00', false);
+      return;
+    }
     await run('checkin_auto', {
       enabled: !!S.checkinEnabled, auto: S.checkinAuto || {},
-      window_start: Number(from.value) || 0, window_end: Number(to.value) || 24,
+      window_minutes: [start, end],
       remind_at: /^\d{1,2}:\d{2}$/.test(at.value.trim()) ? at.value.trim() : '10:05',
     });
   }));
@@ -2010,6 +2056,12 @@ const CI_LOG_KINDS = [
    等于把一次成功的派出说成事故（她 2026-10-23 圈的正是这条）。
    签到页日志、导出 CSV 两处共用这一个判据（首页那块「最近领过的」已按她 11-05 的要求撤掉）。 */
 function ciLogTone(x) {
+  const tone = ciLogResult(x);
+  const source = { auto: '自动领取', manual: '手动领取' }[x.source];
+  return source ? { ...tone, word: `${source} · ${tone.word}` } : tone;
+}
+
+function ciLogResult(x) {
   const k = ciLogKind(x);
   // 外部签到：她在官方客户端自己签的（或自动检测到的），不是驾驶舱领的，
   // 单独一个颜色，跟"领到"的绿、"没领成"的红都分开

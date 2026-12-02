@@ -1915,6 +1915,10 @@ svg.wave { display: block; width: 100%; height: 150px }
 .cimark.unreadable { color: var(--danger); background: var(--danger-soft); border-color: var(--danger-line) }
 /* 「未登录」不是故障：跟"活动未开"一样用中性灰，别跟"读不到"抢红色 */
 .cimark.unlogged { color: var(--text-muted); background: var(--bg-sunken) }
+.ci-act .btn.ci-complete:disabled, .ci-used { opacity: 1; color: var(--ok); background: var(--ok-soft) }
+.ci-used { padding: 3px 8px; border-radius: 6px; font-size: 12px }
+.ci-act .btn.ci-idle:disabled { opacity: 1; color: var(--text-muted); background: var(--bg-sunken) }
+.ci-local { display: block; color: var(--text-muted); font-size: 10px }
 .cinum.wide { width: 70px }
 .ciwarn { accent-color: var(--accent) }
 

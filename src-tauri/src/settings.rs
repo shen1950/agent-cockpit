@@ -87,12 +87,32 @@ fn flag_map<'a>(root: &'a mut Value, path: &[&str]) -> Option<&'a mut Value> {
     Some(node)
 }
 
+pub fn checkin_window(c: &Value) -> Option<(u32, u32)> {
+    let (start, end) = if let Some(window) = c.get("window_minutes") {
+        let pair = window.as_array()?;
+        if pair.len() != 2 { return None; }
+        (pair[0].as_u64()?, pair[1].as_u64()?)
+    } else {
+        let start = c["window_start"].as_u64()?;
+        let end = c["window_end"].as_u64()?;
+        if start >= 24 { return None; }
+        match end {
+            1..=24 => (start * 60, end * 60),
+            // The old form accepted 15 / 30 although 30 was outside its end-hour range.
+            25..=59 => (start * 60 + end, 1440),
+            _ => return None,
+        }
+    };
+    (start < end && end <= 1440).then_some((start as u32, end as u32))
+}
+
 pub fn get() -> Value {
     let mut s = defaults();
     let cfg = load_config();
     if let Some(saved) = cfg.get("settings") {
         merge(&mut s, saved);
     }
+    s["checkin"]["window_minutes"] = json!(checkin_window(&s["checkin"]));
     refill_ai_key(&mut s);
     s
 }
