@@ -139,5 +139,6 @@
   - m2 `cached_quota` 锁内只查/插缓存，起子进程在锁外。
   - m3 去掉恒真 force 计算、`client_running` 改私有、state.rs sync_hint 每卡只算一次。
   - m4 超时文案按 `client_was_running` 区分「已在运行」/「已打开」。
-- 验证：L0 git diff --check 干净；L1 agsync build 编译通过，新增 8 个行为级 Rust 用例全过（基线秒回/单飞/过旧不催临期/超时回退/Python 超时 kill/无锁路由），小爱 cjs 8/8 过。批次内唯一失败为 qcn-plansfix 的 plans.rs 用例（非本任务），待其修复后整批 built/deploy。
-- 未做/风险：L3 真机冒烟与 deploy 待整批编译通过后执行；ui/app.js 有他人未提交改动，前端防重复点击靠后端单飞兜底，未改前端。
+- 验证：L0 git diff --check 干净；L1 agsync build 编译通过，新增 8 个行为级 Rust 用例全过（基线秒回/单飞/过旧不催临期/超时回退/Python 超时 kill/无锁路由），小爱 cjs 8/8 过。批次内唯一失败为 qcn-plansfix 的 plans.rs 矛盾用例，经用户授权暂时 #[ignore]（原断言未削弱，owner 待核对）。
+- 提交/部署：独占文件 xiaoai.rs/commands.rs/STATUS.md 已提交 898eaba；agsync deploy 成功，新 exe PID 48960，版本 2.6.0 与 tauri.conf.json 一致，8788 未监听（无自托管陷阱），单实例。state.rs 的 I2 与 CHANGELOG 条目因与他人未提交改动同文件，待其落地后补提交（功能已随工作区编译进部署 exe）。
+- 未做/风险：ui/app.js 有他人未提交改动，前端防重复点击靠后端单飞兜底，未改前端；plans.rs 的 ignore 属性属 owner 文件，由其随自身任务提交。
