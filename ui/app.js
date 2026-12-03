@@ -9020,6 +9020,12 @@ async function wzOpenClient() {
   }, 3000);
   renderWizard();
 }
+function windowGuide(app) {
+  return app.id === 'traework-cn'
+    ? '日常窗口沿用原客户端的本地对话，账号在客户端内切换。独立窗口单独保存对话。'
+    : '建卡后，在账号卡上选择启动实例或在原客户端换号。';
+}
+
 function renderWizard() {
   const w = S.wizard;
   const body = $('wz-body');
@@ -9150,7 +9156,7 @@ function renderWizard() {
             '一份档案挂一张卡。卡片名字跟着现在登录的号变，额度按当前读数重写。', true));
         }
         body.appendChild(el('div', { class: 'hintline' },
-          Array.isArray(w.app.independent_windows) ? '建卡后，在账号卡上选择启动实例或在原客户端换号。' : w.app.kind === 'plain'
+          Array.isArray(w.app.independent_windows) ? windowGuide(w.app) : w.app.kind === 'plain'
             ? '管理方式：不支持独立数据目录，账号靠客户端里切换'
               + '（退出登录 → 登另一个号）。'
             : '管理方式：不能同时多开，账号靠客户端里切换'
@@ -9191,7 +9197,7 @@ function renderWizard() {
           '新实例使用独立的空目录，首次启动需登录。',
           '', true));
         if (Array.isArray(w.app.independent_windows)) {
-          body.appendChild(el('p', {}, '建卡后，在账号卡上选择启动实例或切换账号。'));
+          body.appendChild(el('p', {}, windowGuide(w.app)));
         } else {
           body.appendChild(el('p', { style: 'margin-top:14px' }, '实例运行方式'));
           const iso = el('div', { class: 'choice', aria: { checked: w.mode === 'isolate' } },
@@ -9420,14 +9426,14 @@ function renderWizard() {
         w.claimer && w.claimer !== w.name.trim()
           ? el('li', {}, `原来认领这份档案的「${w.claimer}」会被标成"已让位"，卡片留着、历史额度还能看（也不会动它的文件）`)
           : null,
-        el('li', {}, `管理方式：${w.app.identity_only ? '仅身份卡，不接管档案；客户端内手动换号' : Array.isArray(w.app.independent_windows) ? '在账号卡上选择启动或换号' : w.mode === 'isolate' ? '独立实例' : '切换默认档案'}`),
+        el('li', {}, `管理方式：${w.app.identity_only ? '仅身份卡，不接管档案；客户端内手动换号' : w.app.id === 'traework-cn' ? '日常窗口或独立窗口' : Array.isArray(w.app.independent_windows) ? '在账号卡上选择启动或换号' : w.mode === 'isolate' ? '独立实例' : '切换默认档案'}`),
         el('li', { class: n ? 'ok' : '' }, n
           ? `额度：逐笔 ${n} 包，最早到期 ${dtxt((w.credits || []).map((c) => c.expires_on).filter(Boolean).sort()[0] || '')}`
           : '额度：这步没填，之后在卡片「账号设置 → 额度与用量」里补'),
         el('li', {}, `登录方式：${METHODS[w.m].t}`)),
       el('div', { class: 'hintline' },
         '其余设置（额度、逐包明细、工作目录、备份恢复、改名、删除）都在卡片的「账号设置」里。',
-        ihelp(Array.isArray(w.app.independent_windows) ? '「启动」打开这张卡的实例。旁边的换号按钮使用原客户端。' : '卡片上只有一个主按钮，按状态自动变：已运行→「结束」；不是当前账号→「切到本账号并打开」；是当前账号→「启动」。')));
+        ihelp(Array.isArray(w.app.independent_windows) ? windowGuide(w.app) : '卡片上只有一个主按钮，按状态自动变：已运行→「结束」；不是当前账号→「切到本账号并打开」；是当前账号→「启动」。')));
   }
 }
 // 第 5 步的自动取数：官网逐包优先（它有每个资源包的到期日），没有就退回服务端/本机
@@ -9555,7 +9561,7 @@ async function wzCreate() {
   }
   if (Array.isArray(w.app.independent_windows)) {
     closeWizard();
-    toast(`已添加「${nm}」，可在账号卡上启动实例或换号。`, true);
+    toast(`已添加「${nm}」。${windowGuide(w.app)}`, true);
     return;
   }
   // 建卡之后的"打开"按模式分流，且每一步都看返回值：以前不管启动成不成都弹

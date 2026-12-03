@@ -66,7 +66,7 @@ test('签到账号行的隐藏读独立清单，且清单会落盘（刷新后�
   assert.match(sync, /set_hidden_key/, '清单要写进 state，刷新重建账号行时才认得');
   assert.match(sync, /save_state\(&st\)/, '清单要落盘');
   // 领取守卫：显式账号与产品行（解析当前登录号）都要拦被隐藏的号
-  const claim = slice(checkin, 'pub fn claim(');
+  const claim = slice(checkin, 'fn claim_with_source(');
   assert.match(claim, /account_hidden\(&load_state\(\), store, name\)/);
   assert.match(claim, /acct\.is_none\(\) && per_account\(store\)/,
     '产品行不传 account 时也要解析当前登录号再查隐藏，否则 qoder/qoder-cn 能绕过去');

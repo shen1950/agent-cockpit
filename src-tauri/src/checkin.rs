@@ -628,7 +628,7 @@ fn record_external_signins(items: &Value, st: &mut Value) {
         if it["signed_today"].as_bool() != Some(true) { continue; }
         if !it["error"].is_null() || it["mode"].as_str() == Some("travel") { continue; }
         // 隐藏的号不认领外部签到：它今天本来就没打算签，替它记一笔等于凭空多一条"已签"
-        if it["hidden"].as_bool() == Some(true) { continue; }
+        if it["hidden"] == true || it["all_hidden"] == true { continue; }
         let today = match it["today"].as_str() {
             Some(t) if !t.is_empty() => t.to_string(),
             _ => continue,
@@ -2124,17 +2124,14 @@ pub fn export_csv(csv: &str) -> Value {
 /// 走 `local_quota::store_for` 那一份真值，别在这里再抄一张映射表。
 /// 缓存里没这家（不支持签到的产品）就回 Null，界面据此不画角标。
 pub fn for_app(app_id: &str) -> Value {
-    for_instance(app_id, "")
+    for_instance(&snapshot(), app_id, "")
 }
 
-pub fn for_instance(app_id: &str, name: &str) -> Value {
+pub fn for_instance(snap: &Value, app_id: &str, name: &str) -> Value {
     let store = match crate::local_quota::store_for(app_id) {
         Some(s) => s,
         None => return Value::Null,
     };
-    // 走 snapshot()：缓存没建起来时它给的是"上次落盘那份"，所以卡片角标不用等后台
-    // 第一轮查完才出现（一次都没查过则是占位行，会被下面判成 unknown，不画角标）
-    let snap = snapshot();
     let items = match snap["items"].as_array() {
         Some(a) => a,
         None => return Value::Null,

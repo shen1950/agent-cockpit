@@ -23,6 +23,31 @@ pub(crate) fn readonly_cache_too_old(observed: f64, now: f64) -> bool {
     observed <= 0.0 || now - observed > crate::machine::xiaoai::SYNC_HINT_SEC
 }
 
+// 与界面 utxt 一致，旧卡片可能使用英文别名或中文单位。
+fn quota_unit(row: &Value) -> &str {
+    let raw = row["unit"].as_str().unwrap_or("").trim();
+    match raw.to_ascii_lowercase().as_str() {
+        "" | "credit" | "credits" | "point" | "points" | "积分" => "credits",
+        "cny" | "rmb" | "元" => "CNY",
+        _ => raw,
+    }
+}
+
+fn primary_totals(rows: &[Value], groups: &[Value]) -> (Option<f64>, Option<f64>) {
+    let primary = groups.first().or_else(|| rows.first()).map(quota_unit).unwrap_or("credits");
+    let mut left = None;
+    let mut total = None;
+    for row in rows.iter().filter(|row| quota_unit(row) == primary) {
+        if let Some(value) = row["left"].as_f64() {
+            *left.get_or_insert(0.0) += value;
+        }
+        if let Some(value) = row["total"].as_f64() {
+            *total.get_or_insert(0.0) += value;
+        }
+    }
+    (left, total)
+}
+
 fn fmt_date(ts: f64) -> String {
     chrono::DateTime::from_timestamp(ts as i64, 0)
         .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
@@ -182,6 +207,7 @@ pub fn build_state(proxy: &Proxy) -> Value {
 pub fn home_state(proxy: &Proxy) -> Value {
     let ledger = std::cell::OnceCell::new();
     crate::checkin::reconcile_card_hidden_once();
+    let checkin = crate::checkin::snapshot();
     crate::gateway::migrate_legacy_names();
     let snap = snapshot();
     let vis = windowed_pids();
@@ -459,24 +485,11 @@ pub fn home_state(proxy: &Proxy) -> Value {
             let cache_too_old = identity_only
                 && readonly_cache_too_old(m["quota_fetched_at"].as_f64().unwrap_or(0.0), now as f64);
             let mut portions: Vec<Value> = Vec::new();
-            let mut sum_left = 0.0f64;
-            let mut has_left = false;
-            let mut sum_total = 0.0f64;
-            let mut has_total = false;
-            // 这里只汇总数值，不算到期——到期判定统一放到下面 groups 之后那一处
             for (ci, c) in raw_credits.iter().enumerate() {
                 let l = c["left"].as_f64();
                 let t = c["total"].as_f64();
                 let e = c["expires_on"].as_str().unwrap_or("").trim().to_string();
                 let d = days_left(&e);
-                if let Some(x) = l {
-                    sum_left += x;
-                    has_left = true;
-                }
-                if let Some(x) = t {
-                    sum_total += x;
-                    has_total = true;
-                }
                 portions.push(json!({
                     "label": c["label"].as_str().unwrap_or("").to_string(),
                     "left": l,
@@ -751,9 +764,9 @@ pub fn home_state(proxy: &Proxy) -> Value {
                     }));
                 }
             } else {
-                // 只有厂商汇总桶的产品：临期按"到期日"合并成一条——一天一笔地弹
+                // 只有厂商汇总桶的产品：临期按到期日和单位合并——一天一笔地弹
                 // 会把真正要看的号埋掉，合并后仍说清"几包、共剩多少"。
-                let mut soon: std::collections::BTreeMap<String, (i64, Option<f64>, usize)> =
+                let mut soon: std::collections::BTreeMap<(String, &str), (i64, Option<f64>, usize)> =
                     Default::default();
                 for p in &portions {
                     let e = p["expires_on"].as_str().unwrap_or("").trim().to_string();
@@ -771,17 +784,17 @@ pub fn home_state(proxy: &Proxy) -> Value {
                     if quota_stale || cache_too_old || d > warn_days {
                         continue;
                     }
-                    let en = soon.entry(e).or_insert((d, None, 0));
+                    let en = soon.entry((e, quota_unit(p))).or_insert((d, None, 0));
                     en.0 = en.0.min(d);
                     if let Some(x) = l {
                         en.1 = Some(en.1.unwrap_or(0.0) + x);
                     }
                     en.2 += 1;
                 }
-                for (exp, (dd, left, n)) in soon {
+                for ((exp, unit), (dd, left, n)) in soon {
                     alerts.push(json!({
                         "app": app.name, "app_id": app.id,
-                        "name": m["name"], "days": dd, "left": left,
+                        "name": m["name"], "days": dd, "left": left, "unit": unit,
                         // 这一档没有逐笔明细，按"到期日"合并出来的那几包本身就是当天会作废的量
                         "expires": exp.clone(),
                         "exp_left": left,
@@ -799,23 +812,10 @@ pub fn home_state(proxy: &Proxy) -> Value {
                 (top_left, m["credits_total"].as_f64(), earliest_exp, earliest_dl)
             } else if !groups_out.is_empty() && groups_out.iter().all(|g| g["all_expired"] == true) {
                 (Some(0.0), Some(0.0), earliest_exp, earliest_dl)
-            } else if has_portions {
-                (
-                    if has_left { Some(sum_left) } else { None },
-                    if has_total { Some(sum_total) } else { None },
-                    earliest_exp,
-                    earliest_dl,
-                )
-            } else if !groups_out.is_empty() {
-                // 只给了分组、没给逐桶明细的产品：合计按组加，
-                // 到期日直接沿用上面那一处（不再第三次算一遍，否则又会出现两个答案）
-                let mut gl = 0.0f64;
-                let mut gt = 0.0f64;
-                for g in &groups_out {
-                    gl += g["left"].as_f64().unwrap_or(0.0);
-                    gt += g["total"].as_f64().unwrap_or(0.0);
-                }
-                (Some(gl), Some(gt), earliest_exp, earliest_dl)
+            } else if has_portions || !groups_out.is_empty() {
+                let rows = if has_portions { &portions } else { &groups_out };
+                let (left, total) = primary_totals(rows, &groups_out);
+                (left, total, earliest_exp, earliest_dl)
             } else {
                 // 连分组都没有、只有一个汇总数的店：界面会把它合成一档叫「积分」，
                 // 连分组都没有、只有一个汇总数的店：界面会把它合成一档叫「积分」，
@@ -900,7 +900,7 @@ pub fn home_state(proxy: &Proxy) -> Value {
                 "antigravity_auth": if app.id == crate::antigravity::APP { crate::antigravity::status(&m) } else { Value::Null },                "usage": m["usage"],
                 "usage_fetched_at": m["usage_fetched_at"],
                 // 今天签到状态：只读后台缓存，绝不在这里发网络请求（见 checkin::for_app）
-                "checkin": crate::checkin::for_instance(&app.id, m["name"].as_str().unwrap_or("")),
+                "checkin": crate::checkin::for_instance(&checkin, &app.id, m["name"].as_str().unwrap_or("")),
                 "quota": {
                     "total": total, "left": left,
                     "expires_on": expires_on, "days_left": dl,
@@ -1108,7 +1108,7 @@ pub fn home_state(proxy: &Proxy) -> Value {
         "alerts": alerts,
         "perks": perks,
         // 每日签到整份缓存（后台循环负责刷新，这里一律不发网络请求）
-        "checkin": crate::checkin::snapshot(),
+        "checkin": checkin,
         // 「一键刷新全部额度」的后台任务进度（没在跑时是 Null）
         "alljob": crate::commands::alljob(),
         "stats": {
@@ -1195,6 +1195,19 @@ fn pool_labels() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::exp_sort_key;
+
+    #[test]
+    fn mixed_quota_keeps_seat_money_out_of_credit_totals() {
+        let credits = serde_json::json!({"unit":"credits", "left":500, "total":500});
+        let seat = serde_json::json!({"unit":"CNY", "left":39.97, "total":40});
+        let groups = [credits.clone(), seat.clone()];
+        let expected = (Some(500.0), Some(500.0));
+        assert_eq!(super::primary_totals(&groups, &groups), expected);
+        assert_eq!(super::primary_totals(&[seat, credits], &groups), expected);
+        let legacy = [serde_json::json!({"total":10}), serde_json::json!({"unit":"积分","total":20})];
+        assert_eq!(super::quota_unit(&serde_json::json!({"unit":"rmb"})), "CNY");
+        assert_eq!(super::primary_totals(&legacy, &[]), (None, Some(30.0)));
+    }
 
     // I2：只读缓存（小爱）过旧时不许再催临期——旧数可能早已作废，催了就是假提醒。
     #[test]

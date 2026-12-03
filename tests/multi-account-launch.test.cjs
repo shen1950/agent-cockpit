@@ -48,7 +48,7 @@ test('saved WorkBuddy account has separate launch and native switch actions', ()
 test('native current, prior isolated instance and bound profile each reuse their own window', () => {
   for (const [app,i,action] of [
     [{id:'workbuddy'}, {logged_in:true}, 'openClient'],
-    [{id:'traework-cn',isolatable:true}, {}, 'launch'],
+    [{id:'raccoon',isolatable:true}, {}, 'launch'],
     [{id:'workbuddy', independent_windows:[{account:'B',running:false}]}, {logged_in:true}, 'profile_start_account'],
   ]) {
     const {buttons,calls} = actions(app,i);
@@ -71,4 +71,22 @@ test('switch respects manual login, missing and mismatched credentials', () => {
     buttons.change.click();
     assert.equal(calls[0][0],expected);
   }
+});
+
+test('Trae keeps daily history on the native entry and preserves each independent entry', () => {
+  for (const [app, action] of [
+    [{}, 'profile_start_account'],
+    [{isolatable:true}, 'launch'],
+    [{isolatable:true, independent_windows:[{account:'B'}]}, 'profile_start_account'],
+  ]) {
+    const {buttons, calls} = actions({id:'traework-cn', ...app});
+    buttons.start.click();
+    buttons.change.click();
+    assert.deepEqual(calls, [['launch_app','traework-cn','B'], [action,'traework-cn','B']]);
+  }
+  const {buttons, calls} = actions({id:'traework-cn', independent_windows:[{account:'B', running:true}]});
+  assert.equal(buttons.change.disabled, true);
+  assert.ok(!buttons.start.disabled);
+  buttons.start.click();
+  assert.deepEqual(calls, [['launch_app','traework-cn','B']]);
 });

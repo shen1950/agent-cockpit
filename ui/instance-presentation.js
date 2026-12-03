@@ -145,6 +145,17 @@ function accountWindowActions(i, app) {
   const existingInstance = app.isolatable && !app.shared_profile && !i.in_place;
   const native = !bound && current && !existingInstance;
   const payload = { app: i.app, name: i.name };
+  if (i.app === 'traework-cn') {
+    // 日常窗口始终使用客户端自己的历史。保留旧独立实例的原启动路径。
+    const start = btn('打开日常窗口', 'primary sm', () => run('launch_app', payload),
+      '继续使用 Trae 原客户端的本地对话。请在客户端内确认当前账号。');
+    const running = !!bound?.running || (!bound && existingInstance && !!i.running);
+    const change = btn(running ? '独立窗口运行中' : '打开独立窗口', 'sm',
+      () => run(!bound && existingInstance ? 'launch' : 'profile_start_account', payload),
+      '多开使用单独的本地历史。以前在独立窗口创建的对话仍在这里。');
+    change.disabled = running;
+    return { start, change, running };
+  }
   const start = btn('启动', 'primary sm', () => {
     if (native) return openClient(i.app, i.name);
     return run(!bound && existingInstance ? 'launch' : 'profile_start_account', payload);

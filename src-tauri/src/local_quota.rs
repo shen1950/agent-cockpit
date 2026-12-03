@@ -308,6 +308,10 @@ pub fn fetch_for_account(store: &str, data_dir: &str) -> Result<Quota, String> {
 /// WorkBuddy credentials live outside the shared profile. Always read the named
 /// card's saved envelope, and verify the response before exposing any balances.
 pub fn fetch_for_instance(store: &str, app_id: &str, meta: &Value) -> Result<Quota, String> {
+    if store == "trae-cn" && meta["quota_user_id"].as_str().unwrap_or("").trim().is_empty() {
+        let name = meta["name"].as_str().unwrap_or("");
+        return Err(format!("「{name}」尚未确认账号身份。请在添加账号时核对客户端读出的身份，再保存已确认的账号。"));
+    }
     if !matches!(store, "workbuddy" | "workbuddy-intl") {
         return fetch_for_account(store, meta["data_dir"].as_str().unwrap_or(""));
     }
@@ -1139,4 +1143,14 @@ mod tests {
         assert!(hint.contains("500"), "要把原因带出来：{hint}");
         assert!(!hint.contains("令牌已过期"));
     }
+
+    #[test]
+    fn unbound_trae_card_cannot_adopt_the_current_login() {
+        for uid in [Value::Null, json!(""), json!("  ")] {
+            let card = json!({"name":"unbound", "quota_user_id":uid});
+            let error = fetch_for_instance("trae-cn", "traework-cn", &card).err().unwrap();
+            assert!(error.contains("尚未确认账号身份"));
+        }
+    }
+
 }
