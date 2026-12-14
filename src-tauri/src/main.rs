@@ -49,6 +49,7 @@ mod pawbridge;
 // 订阅套餐（coding plan）的额度：和「Agent 实例」「密钥站点」并列的第三种实体，
 // 理由见 plans.rs 文件头
 mod plans;
+mod plans_session;
 mod procs;
 mod proxy;
 mod proxy_ledger;
@@ -66,6 +67,10 @@ mod shell_identity;
 mod space;
 mod state;
 mod storage;
+// 中转站（Sub2API / New API 系）的签到与额度：见 relay.rs 文件头
+mod relay;
+// 中转站「点一次就接上」的自动流程：见 relay_setup.rs 文件头
+mod relay_setup;
 mod swap;
 mod traeproxy;
 mod usage;
@@ -162,6 +167,8 @@ fn main() {
         .setup(|app| {
             // 官网额度要开一个自己的登录窗口，得先拿到 AppHandle
             webquota::set_app(app.handle().clone());
+            // 订阅套餐共享会话罐也要这份 handle：取数线程靠它免加载读 cookie
+            plans_session::set_handle(app.handle().clone());
             // Web 远程控制同理：/api/action 要从 HTTP 线程回到这份 AppState 上分发。
             // 注意这里**不启动监听**——同 8788 反代，开着端口这件事必须由用户显式点开
             remote::set_app(app.handle().clone());

@@ -611,6 +611,8 @@
         <select id="p-unit">
           <option value="tokens">Token（自动按万换算）</option>
           <option value="credits">积分</option>
+          <option value="usd">站内余额（$）</option>
+          <option value="quota">额度单位（New API）</option>
         </select>
         <label for="p-note">备注说明</label>
         <textarea id="p-note" rows="2" placeholder="可选，记录账号用途或核对说明" autocomplete="off"></textarea>
@@ -639,7 +641,42 @@
         <select id="p-kind">
           <option value="manual">手工登记（不联网，随时手动改）</option>
           <option value="web">联网自动读取（后台定时 + 打开页面自动同步）</option>
+          <option value="relay">中转站（Sub2API / New API，含每日签到）</option>
         </select>
+        <div id="p-relay-only" class="fieldgroup" hidden>
+          <label for="p-base">站点地址</label>
+          <input id="p-base" class="mono" spellcheck="false" autocomplete="off"
+            placeholder="例：https://sub.omniai.cc（站点根，不带 /api）">
+          <div class="fieldrow">
+            <button class="btn primary" id="p-relay-setup" type="button">登录</button>
+            <span class="kv" id="p-relay-hint">填好网址点这一下：窗口会打开，你登录一次，剩下的（认站点、读额度、每天签到）全自动。</span>
+          </div>
+          <div class="fieldrow">
+            <button class="btn sm linkbtn" id="p-relay-adv" type="button"
+              aria-expanded="false">登录不上？展开手动配置</button>
+          </div>
+          <div id="p-relay-adv-box" hidden>
+            <div class="fields relay-advanced-fields">
+              <label for="p-framework">站点类型</label>
+              <select id="p-framework">
+                <option value="">自动识别（推荐）</option>
+              </select>
+              <label for="p-token">访问令牌</label>
+              <div class="fieldexp">
+                <input id="p-token" type="password" autocomplete="off" class="grow"
+                  placeholder="一般不用填：登录后驾驶舱自行获取">
+                <button class="btn sm" id="p-token-capture" type="button" title="从共享会话窗的 localStorage 里取 auth_token">取令牌</button>
+              </div>
+              <div class="fieldrow">
+                <button class="btn sm" id="p-relay-login" type="button">打开登录页</button>
+                <button class="btn sm" id="p-relay-probe" type="button">试一下</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="p-web-only">
+      <div class="fields">
         <label for="p-url">接口地址</label>
         <input id="p-url" class="mono" spellcheck="false" autocomplete="off"
           placeholder="用量页 F12 → Network 里返回 JSON 的接口 URL">
@@ -664,6 +701,7 @@
       <div class="ctlrow" style="margin-top:6px">
         <button class="btn sm" id="p-map-sample" type="button">填入示例映射</button>
         <span class="kv">scale：接口返回最小单位时用于换算，默认 1</span>
+      </div>
       </div>
     </div>
 

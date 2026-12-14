@@ -440,7 +440,7 @@ pub async fn action(
     if crate::qoder_account::supports(payload["app"].as_str().unwrap_or("")) ||
         crate::antigravity::onboarding_action(&payload) || matches!(payload["action"].as_str().unwrap_or(""),
         "key_group_update" | "key_probe_once" | "key_catalog_check" | "group_models" | "key_probe_cancel"
-        | "discovery_view" | "discovery_decide" | "discovery_rules" | "rescan" | "plan_fetch" | "launch_and_sync" | "profile_open" | "profile_create" | "profile_start_account") {
+        | "discovery_view" | "discovery_decide" | "discovery_rules" | "rescan" | "plan_fetch" | "launch_and_sync" | "plans_login_open" | "plans_jar_park" | "relay_detect" | "relay_probe" | "relay_claim" | "relay_login_open" | "relay_capture_token" | "relay_setup" | "relay_setup_progress" | "profile_open" | "profile_create" | "profile_start_account") {
         // 网络/盘点等待不占用异步执行线程；窗口可继续响应。
         return tauri::async_runtime::spawn_blocking(move || service_action(&handle, &payload))
             .await
@@ -552,7 +552,11 @@ pub(crate) fn lock_free_action(act: &str, app_id: &str, payload: &Value) -> bool
                 // 不该再把整台驾驶舱压在 CMD_LOCK 后面
                 | "checkin_claim" | "checkin_refresh_one"
                 // 导出只写一个 CSV 文件（自带路径，不碰共享状态）；开文件夹就起个 explorer。
-                | "checkin_export" | "reveal_dir" | "plan_fetch"
+                | "checkin_export" | "reveal_dir" | "plan_fetch" | "plans_login_open" | "plans_jar_park"
+                // 中转站三件：认框架（三四个 HEAD 探测）、读状态、签一次，全要等网络
+                | "relay_detect" | "relay_probe" | "relay_claim" | "relay_login_open" | "relay_capture_token"
+                // 一键接上要开登录窗、等用户登录、等轮询，最坏等几分钟——放异步线程
+                | "relay_setup" | "relay_setup_progress"
                 // 「打开客户端并等它同步额度」最坏要等 90 秒：持着全局锁就是整个驾驶舱点不动
                 | "launch_and_sync"
         )
@@ -2065,6 +2069,123 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
         }
         // 抓一次。失败不动已有数字（见 plans.rs 文件头第 ① 条）
         "plan_fetch" => crate::plans::fetch(payload["id"].as_str().unwrap_or("")),
+        // 中转站：一键接上。点一次，驾驶舱自己认框架、开登录窗、等登录、
+        // 取令牌、读额度、领签到——她只要在弹出的窗口里登录一次。
+        // `manual` = 用户亲手点了「登录」。只有这一种情况才允许**导航**
+        // 共用登录窗；后台轮询一律 manual=false，只准读 localStorage。
+        // 否则三个站同时等待时，轮询会把窗口在三个站之间反复导航，
+        // 谁也登录不完（2026-12-14 用户"What 没完没了"就是这么来的）。
+        "relay_setup" => crate::relay_setup::advance(
+            payload["id"].as_str().unwrap_or(""),
+            payload["base"].as_str().unwrap_or(""),
+            payload["manual"].as_bool().unwrap_or(false),
+        ),
+        // 中转站：看某个站接上到哪一步了（界面轮询用）
+        "relay_setup_progress" => crate::relay_setup::progress(payload["base"].as_str().unwrap_or("")),
+        // 中转站：认框架（只认「路径在不在」，页面不会假装读得出状态）
+        "relay_detect" => crate::relay::detect(payload["base"].as_str().unwrap_or("")),
+        // 中转站：读一次签到状态（不写台账，纯查询，给编辑窗「测一下」用）
+        "relay_probe" => {
+            let item = payload["item"].clone();
+            let id = item["id"].as_str().unwrap_or("");
+            if !id.is_empty() {
+                // 已存过的条目：从**台账**读那一份（令牌指针只在台账里，
+                // 前端表单里没有 token_ref，拿表单直接 probe 会误报「还没填访问令牌」）。
+                // 但如果用户刚在表单里改了框架/地址还没保存，就按表单那份试。
+                let saved = crate::plans::get(id).unwrap_or_else(|| json!({}));
+                let form_token = item["token"].as_str().unwrap_or("").trim().to_string();
+                let form_base = item["source"]["url"].as_str().unwrap_or("").trim();
+                let saved_base = saved["source"]["url"].as_str().unwrap_or("").trim();
+                if form_token.is_empty() && form_base == saved_base {
+                    crate::plans::relay_status(&saved)
+                } else {
+                    // 表单里有新令牌或新地址：按表单那份直接打一次（不落盘）
+                    let fw_id = item["source"]["checkin"]["framework"].as_str()
+                        .or_else(|| item["source"]["framework"].as_str())
+                        .or_else(|| saved["source"]["framework"].as_str())
+                        .unwrap_or("");
+                    match crate::relay::framework(fw_id) {
+                        Some(fw) => {
+                            let base = if form_base.is_empty() { saved_base } else { form_base };
+                            let token = if form_token.is_empty() {
+                                // 表单没填就用台账里存的
+                                saved["source"]["token_ref"].as_str()
+                                    .and_then(|k| crate::secrets::get(k))
+                                    .unwrap_or_default()
+                            } else { form_token };
+                            let uid = item["source"]["checkin"]["user_id"].as_str().unwrap_or("");
+                            crate::relay::status(fw, base, &token, uid, "")
+                        }
+                        None => err("先选一个框架（Sub2API / New API）"),
+                    }
+                }
+            } else {
+                // 还没存的新条目：直接按表单里的框架/地址/token 试一次
+                let fw_id = item["source"]["checkin"]["framework"].as_str()
+                    .or_else(|| item["source"]["framework"].as_str())
+                    .unwrap_or("");
+                match crate::relay::framework(fw_id) {
+                    Some(fw) => {
+                        let base = item["source"]["url"].as_str().or_else(|| item["source"]["base"].as_str()).unwrap_or("");
+                        let token = item["token"].as_str().unwrap_or("");
+                        let uid = item["source"]["checkin"]["user_id"].as_str().unwrap_or("");
+                        crate::relay::status(fw, base, token, uid, "")
+                    }
+                    None => err("先选一个框架（Sub2API / New API）"),
+                }
+            }
+        }
+        // 中转站：立刻签一次（写操作，领完回读）
+        "relay_claim" => {
+            let id = payload["id"].as_str().unwrap_or("");
+            match crate::plans::get(id) {
+                Some(p) => {
+                    if p["source"]["kind"].as_str() != Some("relay") {
+                        return Some(err("这份不是中转站套餐"));
+                    }
+                    crate::plans::relay_claim(&p)
+                }
+                None => err("没找到这位套餐"),
+            }
+        }
+        // 共享会话罐：开登录窗 / 停回空白。登录窗要等人操作，不压全局锁。
+        "plans_login_open" => {
+            let id = payload["id"].as_str().unwrap_or("");
+            match crate::plans::get(id) {
+                Some(p) => {
+                    let target = crate::plans::login_url(&p);
+                    match crate::plans_session::handle().and_then(|h| crate::plans_session::open_login(h, &target)) {
+                        Ok(m) => ok(m),
+                        Err(e) => err(e),
+                    }
+                }
+                None => err("没找到这位套餐"),
+            }
+        }
+        "plans_jar_park" => match crate::plans_session::handle().and_then(crate::plans_session::park) {
+            Ok(()) => ok("共享会话窗已停回空白"),
+            Err(e) => err(e),
+        },
+        // 中转站登录：把共享会话窗导航到该站的签到/仪表页，登完点「取令牌」
+        "relay_login_open" => {
+            let id = payload["id"].as_str().unwrap_or("");
+            match crate::plans::get(id) {
+                Some(p) => {
+                    let target = crate::plans::relay_login_url(&p);
+                    if target.is_empty() {
+                        return Some(err("先填站点地址"));
+                    }
+                    match crate::plans_session::handle().and_then(|h| crate::plans_session::open_login(h, &target)) {
+                        Ok(m) => ok(m),
+                        Err(e) => err(e),
+                    }
+                }
+                None => err("没找到这位套餐"),
+            }
+        }
+        // 中转站取令牌：在会话窗的 localStorage 里读 auth_token 存进保管箱。
+        // token 不放 cookie，所以这是唯一能「登一次就自动接上」的路。
+        "relay_capture_token" => crate::plans::capture_relay_token(payload["id"].as_str().unwrap_or("")),
         // ===== Web 远程控制（手机扫码）=====
         // 这些动作只给桌面端用；手机端能碰的只有 remote.rs 里 WEB_ACTIONS 那张表
         "remote_view" => {
