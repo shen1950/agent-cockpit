@@ -80,13 +80,45 @@ fn store_path() -> PathBuf {
 /// 新套餐的预置：只放「怎么填」的提示，不放我猜的接口。
 /// 猜一个 URL 存进去比没有更糟——它会一直失败，而用户以为已经接好了。
 fn presets() -> Value {
-    json!([
+    // 中转站那一族：不是「猜的接口」，是 2026-12-12 实测三家站点的真实形态
+    // （见 relay.rs 的 FRAMEWORKS）。登记时选哪个框架，checkin 字段就按哪套填，
+    // 不用再手抄路径。
+    let relay_family: Vec<Value> = crate::relay::FRAMEWORKS
+        .iter()
+        .map(|f| {
+            json!({
+                "id": format!("relay-{}", f.id),
+                "product": f.label,
+                "name": "中转站余额",
+                "unit": f.unit,
+                "homepage": "",
+                "kind": "relay",
+                "framework": f.id,
+                "checkin": {
+                    "enabled": true,
+                    "framework": f.id,
+                    "status_path": f.status_path,
+                    "claim_path": f.claim_path,
+                    "status_method": f.status_method,
+                    "claim_method": f.claim_method,
+                    "user_header": f.user_header,
+                    "unit": f.unit,
+                    "page": f.page,
+                },
+                "hint": format!(
+                    "{}。填站点根地址 + 访问令牌（浏览器 localStorage 里的 auth_token）。{}",
+                    f.label, f.note
+                ),
+            })
+        })
+        .collect();
+    let mut all: Vec<Value> = vec![
         // 2026-11-23 抓通的真实接口（情报见
         // projects/01-agent-tooling/longcat-quota/LONGCAT_QUOTA_API.md）。
         // 三个坑都写进配置里了：① 请求是 POST 带 {}；② 资源包分 currentLot 与
         // otherLots 两处，要合并去重（只读 otherLots 会漏掉正在扣的主包）；
         // ③ expireTime 是北京时间字符串，不是毫秒。
-        { "id": "longcat", "product": "LongCat 龙猫", "name": "Token 资源包", "unit": "tokens",
+        json!({ "id": "longcat", "product": "LongCat 龙猫", "name": "Token 资源包", "unit": "tokens",
           "homepage": "https://longcat.chat/platform/usage",
           "hint": "Cookie 要含 passport_token_key；过期后重新从浏览器抄一次。",
           "source": {
@@ -102,16 +134,19 @@ fn presets() -> Value {
               "expires": "expireTime", "expires_unit": "text", "unit": "tokens",
               "code": "code", "msg": "msg"
             }
-          } },
+          } }),
         uplan::preset(),
-        { "id": "bailian", "product": "阿里云百炼", "name": "Token Plan", "unit": "tokens",
+        json!({ "id": "bailian", "product": "阿里云百炼", "name": "Token Plan", "unit": "tokens",
           "homepage": "https://bailian.console.aliyun.com/",
-          "hint": "百炼用量页同样走登录态；Plan Credits 的百分比与 Resets 时间取到期字段。" },
-        { "id": "manual", "product": "", "name": "", "unit": "tokens",
+          "hint": "百炼用量页同样走登录态；Plan Credits 的百分比与 Resets 时间取到期字段。" }),
+    ];
+    all.extend(relay_family);
+    all.push(json!({ "id": "manual", "product": "", "name": "", "unit": "tokens",
           "homepage": "",
-          "hint": "手工登记：随时可改，不联网。适合接口还没接通的套餐先看起来。" }
-    ])
+          "hint": "手工登记：随时可改，不联网。适合接口还没接通的套餐先看起来。" }));
+    json!(all)
 }
+
 
 fn read_list() -> Result<Vec<Value>, String> {
     let contents = match fs::read_to_string(store_path()) {
@@ -434,6 +469,19 @@ fn stats(plan: &Value) -> Value {
             "last_error": last_error,
             "map": src["map"].clone(),
             "period_end": src["period_end"].clone(),
+            // 这里是**白名单**：不在表里的字段界面上就是 undefined。
+            // 中转站那几个一直没加，导致前端 `!!src.token_ref` 永远为假 →
+            // 卡片永远显示「登录」、签到按钮从不出现（2026-12-14 用户：
+            // 「既然都显示了，至少应该有打开窗口和签到两个按钮吧，只有一个登录算什么」）。
+            // 令牌指针本身不外传，只给布尔值。
+            "has_token": !src["token_ref"].as_str().unwrap_or("").is_empty(),
+            "framework": src["framework"],
+            "checkin_user_id": src["checkin"]["user_id"],
+            "checkin_note": src["checkin_note"],
+            "checkin_signed_today": src["checkin_signed_today"],
+            "checkin_times": src["checkin_times"],
+            "checkin_awarded": src["checkin_awarded"],
+            "checkin_error": src["checkin_error"],
         },
         "uplan": plan.get("uplan"),
         "stale": stale,
@@ -442,9 +490,184 @@ fn stats(plan: &Value) -> Value {
     })
 }
 
+/// 登录该去哪个页面：presets 里登记了官网首页的用首页（登录态落在主域），
+/// 没登记的自定义产品回落到接口地址的同源根，让用户在窗里自己走到登录页。
+pub fn login_url(plan: &Value) -> String {
+    let product = plan["product"].as_str().unwrap_or("");
+    if let Some(pre) = presets().as_array().unwrap_or(&Vec::new()).iter().find(|p| p["product"].as_str() == Some(product)) {
+        let home = pre["homepage"].as_str().unwrap_or("");
+        if !home.is_empty() {
+            return home.to_string();
+        }
+    }
+    let url = plan["source"]["url"].as_str().unwrap_or("");
+    tauri::Url::parse(url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .filter(|o| o != "null")
+        .unwrap_or_else(|| url.to_string())
+}
+
 pub fn view() -> Value {
     let plans: Vec<Value> = all().iter().map(stats).collect();
-    json!({ "plans": plans, "presets": presets(), "now": now_ts() })
+    json!({
+        "plans": plans,
+        "presets": presets(),
+        // 中转站框架表（Sub2API 三套 + New API）：界面拿它画「框架」选择器，
+        // 也给签到页认出「这份套餐能不能签」
+        "frameworks": crate::relay::presets(),
+        "now": now_ts(),
+    })
+}
+
+/// 所有中转站套餐（供签到页/自动签到遍历）。按登记顺序返回原始记录。
+pub fn relay_plans() -> Vec<Value> {
+    all().into_iter()
+        .filter(|p| p["source"]["kind"].as_str() == Some("relay"))
+        .collect()
+}
+
+/// 中转站「登录会话」该落在哪个页面：框架登记的 page 优先，
+/// 没登记就回落到站点根。登录一次之后 token 就进了该站的 localStorage。
+/// 中转站「登录会话」该落在哪个页面。
+///
+/// 关键是 `/login`：token 只有在**登录表单提交后**才写进 localStorage。
+/// 直接导航到签到页（/checkin/）在未登录时只是个"请先登录"的空壳，
+/// 用户在里面找不到登录框——2026-12-12 她就是这样"登录进去了还读不到"。
+/// 所以：没有令牌 → 直接去 /login；已有令牌 → 去签到页方便看状态。
+pub fn relay_login_url(plan: &Value) -> String {
+    let base = plan["source"]["url"].as_str().unwrap_or("").trim_end_matches('/');
+    if base.is_empty() {
+        return String::new();
+    }
+    let has_token = !plan["source"]["token_ref"].as_str().unwrap_or("").is_empty();
+    if !has_token {
+        return format!("{base}/login");
+    }
+    let page = relay_framework(plan)
+        .ok()
+        .map(|f| f.page)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("/");
+    format!("{base}{page}")
+}
+
+/// 从共享会话窗把 token 取回来存进保管箱（用户在该站登录过一次之后）。
+/// 这是中转站唯一「自动」的凭据获取方式：token 在 localStorage，cookie 读不到。
+pub fn capture_relay_token(plan_id: &str) -> Value {
+    let Some(plan) = get(plan_id) else {
+        return json!({ "ok": false, "msg": "没找到这位套餐" });
+    };
+    if plan["source"]["kind"].as_str() != Some("relay") {
+        return json!({ "ok": false, "msg": "这份不是中转站套餐" });
+    }
+    let base = plan["source"]["url"].as_str().unwrap_or("");
+    if base.is_empty() {
+        return json!({ "ok": false, "msg": "先填站点地址" });
+    }
+    let app = match crate::plans_session::handle() {
+        Ok(h) => h,
+        Err(e) => return json!({ "ok": false, "msg": e }),
+    };
+    let token = match crate::plans_session::read_local_storage(app, base, "auth_token") {
+        Ok(t) => t,
+        Err(e) => return json!({ "ok": false, "msg": e }),
+    };
+    // access_token 时效很短（omniai 那份带 token_expires_at，几分钟到几小时就废）。
+    // 必须连 refresh_token 一起取，否则取到的是一次性令牌：登录成功、当场能读，
+    // 过一阵就 401——这就是 2026-12-12「登录进去了也读不了额度」的真正原因。
+    // refresh_token 缺失不算错（有的部署不用它），但要把话说清楚。
+    let refresh = crate::plans_session::read_local_storage(app, base, "refresh_token").unwrap_or_default();
+    let _guard = LEDGER.lock().unwrap_or_else(|p| p.into_inner());
+    let mut list = match read_list() { Ok(v) => v, Err(e) => return json!({ "ok": false, "msg": e }) };
+    let Some(idx) = list.iter().position(|p| p["id"].as_str() == Some(plan_id)) else {
+        return json!({ "ok": false, "msg": "套餐已删除" });
+    };
+    let old_ref = list[idx]["source"]["token_ref"].as_str().unwrap_or("").to_string();
+    let old_refresh = list[idx]["source"]["refresh_ref"].as_str().unwrap_or("").to_string();
+    let new_ref = match store_token(plan_id, &token) {
+        Ok(v) => v,
+        Err(e) => return json!({ "ok": false, "msg": e }),
+    };
+    let new_refresh = if refresh.trim().is_empty() {
+        String::new()
+    } else {
+        match store_token(plan_id, refresh.trim()) {
+            Ok(v) => v,
+            Err(e) => { let _ = forget_cookie(&new_ref); return json!({ "ok": false, "msg": e }); }
+        }
+    };
+    list[idx]["source"]["token_ref"] = json!(new_ref);
+    list[idx]["source"]["refresh_ref"] = json!(if new_refresh.is_empty() { old_refresh.clone() } else { new_refresh.clone() });
+    list[idx]["source"]["last_error"] = json!("");
+    list[idx]["updated"] = json!(now_ts());
+    if let Err(e) = write(&list) {
+        let _ = forget_cookie(&new_ref);
+        if !new_refresh.is_empty() { let _ = forget_cookie(&new_refresh); }
+        return json!({ "ok": false, "msg": e });
+    }
+    if !old_ref.is_empty() { let _ = forget_cookie(&old_ref); }
+    if !new_refresh.is_empty() && !old_refresh.is_empty() { let _ = forget_cookie(&old_refresh); }
+    json!({ "ok": true, "msg": if new_refresh.is_empty() {
+                "已取到访问令牌（这个站没给 refresh_token，过期后要重新取一次）"
+            } else {
+                "已取到访问令牌与刷新令牌"
+            },
+            "id": plan_id, "preview": mask(&token), "has_refresh": !new_refresh.is_empty() })
+}
+
+/// 用 refresh_token 换一把新的 access_token。
+///
+/// 只在 relay_status 拿到 401 时调用：转成新令牌写回保管箱，调用方重试一次。
+/// 失败就把原因原样带出去（「refresh 也过期了，重新登录取一次」），
+/// **不静默退回旧令牌再试**——那样只会多一次 401，把真正的原因埋掉。
+fn refresh_relay_token(plan: &Value) -> Result<String, String> {
+    let src = &plan["source"];
+    let refresh_key = src["refresh_ref"].as_str().unwrap_or("");
+    if refresh_key.is_empty() {
+        return Err("这个站没有提供刷新令牌，只能重新登录一次".into());
+    }
+    let refresh = crate::secrets::get(refresh_key)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "保管箱里找不到刷新令牌，请重新登录一次".to_string())?;
+    let base = src["url"].as_str().unwrap_or("");
+    let fw = relay_framework(plan)?;
+    // 协议细节统一交给 relay::refresh_token（它会把 404 和 401 分开报）
+    let (access, new_refresh) = crate::relay::refresh_token(fw, base, &refresh)?;
+
+    // 换新：写进保管箱，台账指针同步更新
+    let _guard = LEDGER.lock().unwrap_or_else(|p| p.into_inner());
+    let id = plan["id"].as_str().unwrap_or("");
+    let mut list = read_list()?;
+    let Some(idx) = list.iter().position(|p| p["id"].as_str() == Some(id)) else {
+        return Err("套餐已删除".into());
+    };
+    let old_token = list[idx]["source"]["token_ref"].as_str().unwrap_or("").to_string();
+    let old_refresh = list[idx]["source"]["refresh_ref"].as_str().unwrap_or("").to_string();
+    let new_token_ref = store_token(id, &access)?;
+    let new_refresh_ref = if new_refresh.trim().is_empty() {
+        old_refresh.clone()
+    } else {
+        store_token(id, new_refresh.trim())?
+    };
+    list[idx]["source"]["token_ref"] = json!(new_token_ref);
+    if !new_refresh_ref.is_empty() {
+        list[idx]["source"]["refresh_ref"] = json!(new_refresh_ref);
+    }
+    list[idx]["updated"] = json!(now_ts());
+    write(&list)?;
+    if !old_token.is_empty() && old_token != new_token_ref { let _ = forget_cookie(&old_token); }
+    if !old_refresh.is_empty() && old_refresh != new_refresh_ref { let _ = forget_cookie(&old_refresh); }
+    Ok(access)
+}
+
+/// 掩码预览：界面上确认「取到的是哪一把」，但不把明文送到前端。
+fn mask(s: &str) -> String {
+    let t = s.trim();
+    if t.len() <= 12 {
+        return "•".repeat(t.len());
+    }
+    format!("{}••••{}", &t[..6], &t[t.len() - 4..])
 }
 
 fn new_id() -> String {
@@ -499,7 +722,21 @@ fn forget_cookie(key: &str) -> Result<(), String> {
     crate::secrets::flush()
 }
 
-/// 存一位套餐。`cookie` 明文只进保管箱，不写进 plans.json。
+/// 中转站的访问令牌也进保管箱，键前缀和 cookie 分开：一个站可能同时有两样，
+/// 混用一个键会在「改 token」时把 cookie 覆盖掉。
+fn store_token(id: &str, value: &str) -> Result<String, String> {
+    let key = format!("relay-token:{id}:{}", new_id());
+    if !crate::secrets::put(&key, value) {
+        return Err("保管箱已锁定，请解锁后重试".into());
+    }
+    if let Err(e) = crate::secrets::flush() {
+        crate::secrets::remove(&key);
+        return Err(format!("保存访问令牌失败：{e}"));
+    }
+    Ok(key)
+}
+
+/// 存一位套餐。`cookie` / `token` 明文只进保管箱，不写进 plans.json。
 pub fn save(item: &Value) -> (bool, String, String) {
     let _guard = LEDGER.lock().unwrap_or_else(|p| p.into_inner());
     let mut list = match read_list() { Ok(v) => v, Err(e) => return (false, e, String::new()) };
@@ -524,22 +761,39 @@ pub fn save(item: &Value) -> (bool, String, String) {
         src = json!({ "kind": "manual" });
     }
     let kind = src["kind"].as_str().unwrap_or("manual").to_string();
+    let is_relay = kind == "relay";
     let before = &prev["source"];
     let old_ref = before["cookie_ref"].as_str().unwrap_or("");
+    let old_token_ref = before["token_ref"].as_str().unwrap_or("");
     let mut cookie_file = before["cookie_file"].as_str().unwrap_or("");
     let cookie = item["cookie"].as_str().unwrap_or("").trim();
-    let url = src["url"].as_str().unwrap_or("").trim();
+    let token = item["token"].as_str().unwrap_or("").trim();
+    // 中转站没有「额度接口地址」这一说：它只有一个站点根地址，具体路径由框架决定。
+    //
+    // ⚠ base 和 url **两个名字都认**：界面那份表单一直传的是 `url`（`source.url`），
+    // 而这里原来只读 `base` —— 于是后端拿到空串，回一句"请填写站点地址"，
+    // 界面上明明填了也存不进去（2026-12-13 用户截图）。
+    // 两个都读、以非空的那个为准；存进台账时统一写进 `url`（老数据也读 url）。
+    let base_in = src["base"].as_str().unwrap_or("").trim();
+    let url_in = src["url"].as_str().unwrap_or("").trim();
+    let relay_base = if !base_in.is_empty() { base_in } else { url_in };
+    let url = if is_relay { relay_base } else { url_in };
     let headers = src["headers"].as_str().unwrap_or("").trim();
-    if let Err(e) = parse_headers(headers) { return (false, e, id); }
-    let protected = !old_ref.is_empty() || !cookie_file.is_empty() || !cookie.is_empty();
-    let new_origin = if kind == "web" || protected {
-        if url.is_empty() { return (false, "请填写套餐接口地址".into(), id); }
-        match origin(url, protected) { Ok(v) => v, Err(e) => return (false, e, id) }
+    if !is_relay {
+        if let Err(e) = parse_headers(headers) { return (false, e, id); }
+    }
+    let protected = !old_ref.is_empty() || !cookie_file.is_empty() || !cookie.is_empty()
+        || !old_token_ref.is_empty() || !token.is_empty();
+    let new_origin = if kind == "web" || protected || is_relay {
+        if url.is_empty() {
+            return (false, if is_relay { "请填写站点地址（例：https://your-site.com）" } else { "请填写套餐接口地址" }.into(), id);
+        }
+        match origin(url, protected || is_relay) { Ok(v) => v, Err(e) => return (false, e, id) }
     } else { String::new() };
     let old_origin = before["cookie_origin"].as_str().map(str::to_owned)
         .or_else(|| origin(before["url"].as_str().unwrap_or(""), true).ok());
-    if protected && cookie.is_empty() && old_origin.as_deref() != Some(new_origin.as_str()) {
-        return (false, "接口来源已改变，请重新填写新平台的 Cookie".into(), id);
+    if protected && cookie.is_empty() && token.is_empty() && old_origin.as_deref() != Some(new_origin.as_str()) {
+        return (false, "接口来源已改变，请重新填写新平台的凭据".into(), id);
     }
     let cookie_ref = if cookie.is_empty() {
         old_ref.to_owned()
@@ -547,6 +801,14 @@ pub fn save(item: &Value) -> (bool, String, String) {
         cookie_file = "";
         match store_cookie(&id, cookie) { Ok(v) => v, Err(e) => return (false, e, id) }
     };
+    let token_ref = if token.is_empty() {
+        old_token_ref.to_owned()
+    } else {
+        match store_token(&id, token) { Ok(v) => v, Err(e) => return (false, e, id) }
+    };
+    // 中转站不强制当场持有令牌：用户可能尚未执行「登录」，
+    // 存下站点地址后一键流程会自己把令牌补上。
+    // 硬拦在这里的后果是"填了地址也存不进去"（2026-12-13 她的原话就是这）。
     let unit = item["unit"].as_str().unwrap_or("tokens").trim().to_string();
     let mut packs = normalize_packs(item["packs"].as_array().cloned().unwrap_or_default().as_slice(), &unit);
     for pack in &mut packs {
@@ -557,11 +819,22 @@ pub fn save(item: &Value) -> (bool, String, String) {
         // 厂商后来返回同名笔时也不许把它顶掉。
         pack["manual"] = json!(true);
     }
-    let same_source = before["url"].as_str().unwrap_or("") == url && cookie.is_empty()
+    let mut checkin = if src["checkin"].is_object() { src["checkin"].clone() } else { json!({}) };
+    let same_relay = is_relay && before["kind"].as_str() == Some("relay") && before["url"].as_str() == Some(url);
+    if is_relay && checkin["user_id"].as_str().unwrap_or("").trim().is_empty() {
+        // 表单没带 user_id（旧前端/只改名字）时保留旧值：New API 系靠它带 New-Api-User 头
+        if let Some(uid) = before["checkin"]["user_id"].as_str() {
+            if !uid.is_empty() {
+                checkin["user_id"] = json!(uid);
+            }
+        }
+    }
+    let same_source = before["url"].as_str().unwrap_or("") == url && cookie.is_empty() && token.is_empty()
         && before["kind"].as_str() == Some(kind.as_str()) && before["map"] == src["map"]
         && before["headers"].as_str().unwrap_or("") == headers
         && before["method"].as_str().unwrap_or("get") == src["method"].as_str().unwrap_or("get")
-        && before["body"].as_str().unwrap_or("") == src["body"].as_str().unwrap_or("");
+        && before["body"].as_str().unwrap_or("") == src["body"].as_str().unwrap_or("")
+        && before["checkin"] == checkin;
     let plan = json!({
         "id": id,
         "product": product,
@@ -583,8 +856,19 @@ pub fn save(item: &Value) -> (bool, String, String) {
             "body": src["body"].as_str().unwrap_or("").trim().to_string(),
             // 引导用：一次性把别人的 DPAPI 密文转进保管箱，之后这行可以留空
             "cookie_file": cookie_file,
-            "cookie_origin": if protected { Some(new_origin) } else { None },
+            "cookie_origin": if protected || is_relay { Some(new_origin) } else { None },
             "cookie_ref": cookie_ref,
+            // 中转站的 Bearer 令牌（只存指针，明文在保管箱）
+            "token_ref": token_ref,
+            // 中转站框架 + 签到配置：登记时由预设填好，之后 fetch / 签到都按它走
+            "framework": if is_relay { src["framework"].clone() } else { Value::Null },
+            "checkin": checkin,
+            // 编辑/改名保存时不能把上一次读到的签到状态清空（来源没变才保留）
+            "checkin_note": if same_relay { before["checkin_note"].clone() } else { Value::Null },
+            "checkin_signed_today": if same_relay { before["checkin_signed_today"].clone() } else { Value::Null },
+            "checkin_times": if same_relay { before["checkin_times"].clone() } else { Value::Null },
+            "checkin_awarded": if same_relay { before["checkin_awarded"].clone() } else { Value::Null },
+            "checkin_error": if same_relay { before["checkin_error"].clone() } else { Value::Null },
             "map": if src["map"].is_object() { src["map"].clone() } else { json!({}) },
             "period_end": src["period_end"].as_str().unwrap_or("").trim().to_string(),
             "last_ok": if same_source { before["last_ok"].as_f64().unwrap_or(0.0) } else { 0.0 },
@@ -602,13 +886,97 @@ pub fn save(item: &Value) -> (bool, String, String) {
     match write(&list) {
         Ok(()) => {
             if !cookie.is_empty() { let _ = forget_cookie(old_ref); }
+            if !token.is_empty() { let _ = forget_cookie(old_token_ref); }
             (true, if exists.is_some() { "已更新" } else { "已登记" }.into(), id)
         }
         Err(e) => {
             if !cookie.is_empty() { let _ = forget_cookie(&cookie_ref); }
+            if !token.is_empty() { let _ = forget_cookie(&token_ref); }
             (false, e, id)
         }
     }
+}
+
+
+/// 「一键登录」流程完成后，把结果写入套餐台账。
+///
+/// 与 `save()` 的区别：这里的令牌**已经在保管箱里了**（键由 relay_setup 给），
+/// 所以只更新指针，不重新加密一遍；也不会动 base_updated 校验（这条路径
+/// 不是人在编辑，是后台流程在推进）。
+pub fn save_relay_setup(
+    plan_id: &str,
+    base: &str,
+    framework: &str,
+    token_ref: &str,
+    refresh_ref: &str,
+    user_id: &str,
+) -> (bool, String, String) {
+    let _guard = LEDGER.lock().unwrap_or_else(|p| p.into_inner());
+    let mut list = match read_list() { Ok(v) => v, Err(e) => return (false, e, String::new()) };
+    let Some(idx) = list.iter().position(|p| p["id"].as_str() == Some(plan_id)) else {
+        return (false, "套餐已删除".into(), String::new());
+    };
+    let old_token = list[idx]["source"]["token_ref"].as_str().unwrap_or("").to_string();
+    let old_refresh = list[idx]["source"]["refresh_ref"].as_str().unwrap_or("").to_string();
+    list[idx]["source"]["kind"] = json!("relay");
+    list[idx]["source"]["url"] = json!(base);
+    list[idx]["source"]["framework"] = json!(framework);
+    // user_id 对 New API / One API 系是**必需**的：它们要 New-Api-User 头，
+    // 不带就 401（而 Sub2API 系不需要，留空即可）。
+    list[idx]["source"]["checkin"] = json!({
+        "enabled": true, "framework": framework, "user_id": user_id,
+    });
+    if !token_ref.is_empty() {
+        list[idx]["source"]["token_ref"] = json!(token_ref);
+    }
+    if !refresh_ref.is_empty() {
+        list[idx]["source"]["refresh_ref"] = json!(refresh_ref);
+    } else if old_token != token_ref {
+        // 换了新令牌却没有新 refresh：旧 refresh 多半属于上一份会话，清掉免得拿它续期
+        list[idx]["source"]["refresh_ref"] = json!("");
+    }
+    list[idx]["source"]["last_error"] = json!("");
+    // ⚠ **不伪造 last_ok**：这个字段的含义是「上一次读数成功的时间」。
+    // 这里清回 0 而不是写当前时间——只有真正读到数据（fetch_relay 里写）才算读过；
+    // 曾经无条件写当前时间，卡片立刻显示"已登录"但其实一次都没读通过（2026-12-14）。
+    list[idx]["source"]["last_ok"] = json!(0.0);
+    list[idx]["updated"] = json!(now_ts());
+    if let Err(e) = write(&list) {
+        return (false, e, plan_id.to_string());
+    }
+    // 换了新令牌就把旧的清掉（同一个包里存两把没意义）
+    if !old_token.is_empty() && old_token != token_ref {
+        let _ = forget_cookie(&old_token);
+    }
+    if !old_refresh.is_empty() && old_refresh != refresh_ref && !refresh_ref.is_empty() {
+        let _ = forget_cookie(&old_refresh);
+    }
+    (true, "已更新".into(), plan_id.to_string())
+}
+
+/// 清掉某个中转站的访问令牌与刷新令牌（令牌失效、要重新登录时用）。
+///
+/// 为什么必须有这个：`advance` 判断「要不要登录」看的是 `token_ref` 有没有值。
+/// 令牌失效但指针还在 → 它认为"已登录"，跳过登录窗，然后每次读额度都失败，
+/// 永远卡在同一个错上（2026-12-14 用户三个站全是这个状态）。
+/// 所以一旦确认失效，**必须把指针也清掉**，流程才回得到登录那一步。
+pub fn clear_relay_token(plan_id: &str) -> Result<(), String> {
+    let _guard = LEDGER.lock().unwrap_or_else(|p| p.into_inner());
+    let mut list = read_list()?;
+    let Some(idx) = list.iter().position(|p| p["id"].as_str() == Some(plan_id)) else {
+        return Err("套餐已删除".into());
+    };
+    let t = list[idx]["source"]["token_ref"].as_str().unwrap_or("").to_string();
+    let r = list[idx]["source"]["refresh_ref"].as_str().unwrap_or("").to_string();
+    list[idx]["source"]["token_ref"] = json!("");
+    list[idx]["source"]["refresh_ref"] = json!("");
+    list[idx]["source"]["last_error"] = json!("");
+    list[idx]["source"]["last_ok"] = json!(0.0);
+    list[idx]["updated"] = json!(now_ts());
+    write(&list)?;
+    if !t.is_empty() { let _ = forget_cookie(&t); }
+    if !r.is_empty() { let _ = forget_cookie(&r); }
+    Ok(())
 }
 
 pub fn remove(id: &str) -> (bool, String) {
@@ -619,13 +987,19 @@ pub fn remove(id: &str) -> (bool, String) {
     };
     let removed = list.remove(index);
     let key = removed["source"]["cookie_ref"].as_str().unwrap_or("");
-    if !key.is_empty() && !crate::secrets::available() {
-        return (false, "请先解锁保管箱，以便同时删除套餐 Cookie".into());
+    let token_key = removed["source"]["token_ref"].as_str().unwrap_or("");
+    let has_secret = !key.is_empty() || !token_key.is_empty();
+    if has_secret && !crate::secrets::available() {
+        return (false, "请先解锁保管箱，以便同时删除套餐凭据".into());
     }
     if let Err(e) = write(&list) { return (false, e); }
-    match forget_cookie(key) {
-        Ok(()) => (true, "已删除".into()),
-        Err(e) => (false, format!("套餐已删除，清理保管箱失败：{e}")),
+    let mut problems: Vec<String> = Vec::new();
+    if let Err(e) = forget_cookie(key) { problems.push(e); }
+    if let Err(e) = forget_cookie(token_key) { problems.push(e); }
+    if problems.is_empty() {
+        (true, "已删除".into())
+    } else {
+        (false, format!("套餐已删除，清理保管箱失败：{}", problems.join("；")))
     }
 }
 
@@ -688,12 +1062,456 @@ fn resolve_cookie(plan: &mut Value) -> Result<Option<String>, String> {
     }
 }
 
+/// 中转站的凭据：token 只存指针，这里从保管箱取明文。
+fn relay_token(plan: &Value) -> Result<String, String> {
+    let src = &plan["source"];
+    let key = src["token_ref"].as_str().unwrap_or("");
+    if key.is_empty() {
+        return Err("还没填访问令牌".into());
+    }
+    if !crate::secrets::available() {
+        return Err("请先解锁保管箱".into());
+    }
+    crate::secrets::get(key)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "保管箱里找不到这份令牌，请重新填一次".to_string())
+}
+
+/// 中转站的框架对象。框架 id 存错（升级后改名）时按提示报错，不静默退回 manual。
+fn relay_framework(plan: &Value) -> Result<&'static crate::relay::Framework, String> {
+    let id = plan["source"]["checkin"]["framework"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| plan["source"]["framework"].as_str())
+        .unwrap_or("");
+    if id.is_empty() {
+        return Err("这份套餐没记框架（Sub2API / New API…），编辑时选一个".into());
+    }
+    crate::relay::framework(id)
+        .ok_or_else(|| format!("框架「{id}」不认识，请重新选一个"))
+}
+
+/// 中转站的余额读数 → 归一化状态。中转站「余额」和「签到奖励」是同一件事的两种口径：
+/// 站内余额是累计，签到是每天发的那一笔。所以这里把签到状态直接当额度读，
+/// 并给出一笔虚拟资源包（`signin`），让套餐卡也能显示「还剩多少 / 到期」。
+pub fn relay_status(plan: &Value) -> Value {
+    let base = plan["source"]["url"].as_str().unwrap_or("");
+    if base.is_empty() {
+        return json!({ "ok": false, "error": "还没填站点地址" });
+    }
+    // ⚠ 没记框架时**自动探测**，别让人去编辑框里手选（2026-12-14）。
+    //
+    // 框架探测失败会被写成占位、清理假令牌时也会被清空；这两种情况下
+    // 原来直接报「这份套餐没记框架，编辑时选一个」——用户根本不知道该选哪个，
+    // 而 detect() 明明能自己认出来。认不出才如实报错。
+    let fw = match relay_framework(plan) {
+        Ok(f) => f,
+        Err(_) => {
+            let d = crate::relay::detect(base);
+            if d["ok"] != true {
+                return json!({
+                    "ok": false,
+                    "error": d["error"].as_str().unwrap_or("认不出这个站的签到接口").to_string(),
+                });
+            }
+            let id = d["framework"].as_str().unwrap_or("");
+            match crate::relay::framework(id) {
+                Some(f) => {
+                    // 认出来就写回台账，下次不用再探
+                    let _ = commit_snapshot(plan, |entry| {
+                        entry["source"]["framework"] = json!(id);
+                        entry["source"]["checkin"]["framework"] = json!(id);
+                    });
+                    f
+                }
+                None => return json!({ "ok": false, "error": format!("框架「{id}」不认识") }),
+            }
+        }
+    };
+    let token = match relay_token(plan) {
+        Ok(t) => t,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let user_id = plan["source"]["checkin"]["user_id"].as_str().unwrap_or("");
+    let month = chrono::Local::now().format("%Y-%m").to_string();
+    let mut st = crate::relay::status(fw, base, &token, user_id, &month);
+    // access_token 过期是最常见的一种「登录着却读不到」：拿 refresh_token 换一把新的
+    // 重试一次。只有第一次确实是因为鉴权失败才走这条路——网络错误重试 refresh 没意义，
+    // 还会把真实原因（连不上）盖成「刷新令牌失效」。
+    if st["ok"] == false && is_auth_error(&st) {
+        if let Ok(fresh) = refresh_relay_token(plan) {
+            st = crate::relay::status(fw, base, &fresh, user_id, &month);
+            if let Some(o) = st.as_object_mut() {
+                o.insert("refreshed".into(), json!(true));
+            }
+        }
+    }
+    // ⚠ 记的框架在这个站**不存在**（404）时，重新探测一次。
+    //
+    // 套餐台账里的 framework 是登记时写死的；探测失败时会被写成 `newapi` 占位，
+    // 而那个站的 `/api/user/checkin` 根本不存在 → 每次刷新都 404（2026-12-14 openminds）。
+    // 上一轮只在 relay_setup（登录流程）里加了重探，这条「刷新额度」的路没加，
+    // 于是老师点了刷新还是同一句 404。这里补上，让它自愈。
+    if st["ok"] == false && st["error"].as_str().unwrap_or("").contains("404") {
+        let d = crate::relay::detect(base);
+        if d["ok"] == true {
+            let new_id = d["framework"].as_str().unwrap_or("");
+            if !new_id.is_empty() && new_id != fw.id {
+                if let Some(fw2) = crate::relay::framework(new_id) {
+                    let again = crate::relay::status(fw2, base, &token, user_id, &month);
+                    if again["ok"] == true {
+                        st = again;
+                        // 把认出来的框架写回台账，下次不用再探
+                        if let Some(pid) = plan["id"].as_str() {
+                            let _ = commit_snapshot(plan, |entry| {
+                                entry["source"]["framework"] = json!(new_id);
+                                entry["source"]["checkin"]["framework"] = json!(new_id);
+                            })
+                            .map(|_| pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(o) = st.as_object_mut() {
+        o.insert("base".into(), json!(base));
+        o.insert("user_id".into(), json!(user_id));
+    }
+    st
+}
+
+/// 这次刷新到底算不算失败：**签到和余额都读不到**才算。
+///
+/// 抽成纯函数是为了能单测（`fetch_relay` 会发真请求，测不了）。
+/// 这条规矩是 2026-12-14 老师提的：「能不能签到都应该可以被读取额度啊」——
+/// 签到接口 404 的站，余额照样要读出来、卡片照样要有数。
+fn relay_refresh_failed(checkin_ok: bool, balance_found: bool) -> bool {
+    !checkin_ok && !balance_found
+}
+
+/// 这次失败是不是「令牌不管用」这一类。只有这一类才值得换 refresh 重试。
+fn is_auth_error(st: &Value) -> bool {
+    let e = st["error"].as_str().unwrap_or("");
+    e.contains("401")
+        || e.contains("403")
+        || e.contains("登录态失效")
+        || e.contains("登录已过期")
+        || e.contains("Authorization")
+        || e.contains("INVALID_TOKEN")
+        || e.contains("UNAUTHORIZED")
+}
+
+/// 状态显示「当前不能领」时，动作层也要拦住（不只给界面看）。
+/// claim-page 等框架的 claimable 带了额外下限（如余额已满 available<0.01）。
+fn claim_block_reason(before: &Value) -> Option<&'static str> {
+    if before["claimable"].as_bool() != Some(false) {
+        return None;
+    }
+    Some(if before["enabled"].as_bool() == Some(false) {
+        "这个站的签到功能当前未开启"
+    } else {
+        "这个站当前不可领取（余额已满或暂未开放）"
+    })
+}
+
+/// 中转站签到。领完**必须回读**：厂商的领取响应各家不同、失败也常回 200，
+/// 只有状态接口改口说「今天有了」才算真领到（和 agenthub 的 `_ci_confirm` 同一条理由）。
+pub fn relay_claim(plan: &Value) -> Value {
+    let fw = match relay_framework(plan) {
+        Ok(f) => f,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let token = match relay_token(plan) {
+        Ok(t) => t,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let base = plan["source"]["url"].as_str().unwrap_or("");
+    if base.is_empty() {
+        return json!({ "ok": false, "error": "还没填站点地址" });
+    }
+    let user_id = plan["source"]["checkin"]["user_id"].as_str().unwrap_or("");
+    let before = crate::relay::status(fw, base, &token, user_id, "");
+    if before["ok"] == false {
+        return json!({ "ok": false, "error": before["error"] });
+    }
+    if before["signed_today"] == true {
+        return json!({
+            "ok": true, "claimed": false, "already": true,
+            "message": "今天这份已经领过了", "before": before,
+        });
+    }
+    // 状态接口已经算好了，动作层必须照它办，否则满额时还会 POST 一次。
+    if let Some(why) = claim_block_reason(&before) {
+        return json!({ "ok": false, "claimed": false, "error": why, "before": before });
+    }
+    let r = crate::relay::claim(fw, base, &token, user_id);
+    if r["ok"] == false {
+        return r;
+    }
+    // 回读：只有状态说「今天有了」才算成功
+    let after = crate::relay::status(fw, base, &token, user_id, "");
+    let confirmed = after["ok"] == true && after["signed_today"] == true;
+    json!({
+        "ok": confirmed,
+        "claimed": confirmed && r["claimed"] == true,
+        "already": confirmed && r["already"] == true,
+        "amount": r["amount"].clone(),
+        "unit": r["unit"].clone(),
+        "message": if confirmed {
+            r["message"].as_str().unwrap_or("已签到").to_string()
+        } else if r["already"] == true {
+            "服务端说今天已领过，但状态接口还没改口，稍后再刷新看看".to_string()
+        } else {
+            format!("领取请求已发出，但状态接口仍显示今天没签：{}",
+                after["error"].as_str().unwrap_or("请稍后刷新确认"))
+        },
+        "error": if confirmed { Value::Null } else { json!(r["error"].clone()) },
+        "before": before, "after": after,
+    })
+}
+
+/// 刷新中转站这一份套餐：读状态 → 落一行 `signin` 资源包。
+///
+/// 为什么造一行包而不是直接写 `left`：套餐台账的语义是「逐笔资源包」，
+/// 中转站的余额就是「每天签到来的那一笔笔」，拆成包才和 expiry / 逐笔明细对得上。
+/// 失败保留旧数并记 `last_error`（和 web 那条同一条规矩）。
+/// 这次状态读取所用的配置（url / 框架 / 令牌指针 / 刷新指针 / user_id）。
+/// fetch_relay 期间用户若编辑了站点配置，基于旧配置算出的 st 不能套到新快照上；
+/// 只改名字、备注、资源包等不影响读数的不算冲突。
+fn relay_config_key(p: &Value) -> (String, String, String, String, String) {
+    let src = &p["source"];
+    let fw = src["checkin"]["framework"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| src["framework"].as_str())
+        .unwrap_or("")
+        .to_string();
+    (
+        src["url"].as_str().unwrap_or("").trim().to_string(),
+        fw,
+        src["token_ref"].as_str().unwrap_or("").to_string(),
+        src["refresh_ref"].as_str().unwrap_or("").to_string(),
+        src["checkin"]["user_id"].as_str().unwrap_or("").to_string(),
+    )
+}
+
+fn relay_config_differs(a: &Value, b: &Value) -> bool {
+    relay_config_key(a) != relay_config_key(b)
+}
+
+fn fetch_relay(id: &str, plan: &Value) -> Value {
+    let _flight = {
+        let mut busy = IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+        if busy.iter().any(|x| x == id) {
+            return json!({ "ok": false, "msg": "这份套餐正在读取中，请稍候再试" });
+        }
+        busy.push(id.to_string());
+        FlightGuard(id.to_string())
+    };
+    let mut used = plan.clone();
+    let mut st = relay_status(&used);
+    // relay_status 可能刚把自愈结果写进台账（自动识别的框架、refresh 换到的新令牌）——
+    // 原快照已过期；但若状态请求期间用户编辑了站点配置（换地址/框架/令牌/user_id），
+    // 基于旧配置算出的 st 不能套到新快照上。按最新配置重算，最多重试两轮；
+    // 仍不一致就拒绝落库，避免把旧源的数据写进新配置。
+    let mut latest = get(id).unwrap_or_else(|| used.clone());
+    for _ in 0..2 {
+        if !relay_config_differs(&used, &latest) {
+            break;
+        }
+        used = latest.clone();
+        st = relay_status(&used);
+        latest = get(id).unwrap_or_else(|| used.clone());
+    }
+    if relay_config_differs(&used, &latest) {
+        return json!({ "ok": false, "msg": "套餐在读取期间被修改，请稍后重试" });
+    }
+    let unit = st["unit"].as_str().unwrap_or("usd").to_string();
+    let base = latest["source"]["url"].as_str().unwrap_or("");
+    let token = relay_token(&latest).unwrap_or_default();
+
+    // ⚠ **签到读不到 ≠ 这个站读不了额度**（2026-12-14 老师原话：
+    //   「能不能签到都应该可以被读取额度啊」）。
+    //
+    // 原来这里 `if st.ok == false { return ... }` 直接整条中断，而**读余额的代码在它后面**，
+    // 于是签到接口 404 的站永远连余额都读不到，卡片一直「— usd / 同步失败」。
+    // 上一轮只改了 relay_setup（登录流程），漏了这条 fetch_relay（卡片「刷新额度」走的就是它）。
+    //
+    // 正确分工：签到状态和账户余额是**两件事**，各自成败各自报。
+    // 余额能读就照样落包、卡片照样有数；签到失败只作为附注写在 last_error 里。
+    let checkin_ok = st["ok"] == true;
+    let checkin_err = st["error"].as_str().unwrap_or("").to_string();
+
+    // ── 主数字 = **账户余额**，不是签到所得 ──────────────────────────
+    //
+    // 曾经把签到接口回的 `amount` 当「剩余」、`total` 当「总额」，
+    // 卡片就成了「318 usd / 共 2,086 · 剩 15.24%」——用户 2026-12-14 的原话：
+    // 「前后的数字到底是什么意思，完全看不懂」。因为那本来就不是账户余额，
+    // 而是这个站签到活动累计发放的额度，两个数没有"已用/总共"的关系。
+    //
+    // 正确语义：中转站的额度就是账户余额（官网页面上那个「余额 $3,973.98」）。
+    // 余额只有一个数，没有"共多少"，所以 total 留空 → 界面不画进度条、不显示百分比。
+    let bal = if base.is_empty() || token.is_empty() {
+        None
+    } else {
+        crate::relay::account_balance(base, &token)
+    };
+
+    // 签到和余额**都**读不到，才算这次刷新失败。
+    // 只要余额读到了就照常落数（老师要的就是这个）。
+    if relay_refresh_failed(checkin_ok, bal.is_some()) {
+        let msg = if checkin_err.is_empty() { "读取失败".to_string() } else { checkin_err.clone() };
+        return match commit_snapshot(&latest, |entry| {
+            entry["source"]["last_error"] = json!(msg);
+        }) {
+            Ok(saved) => json!({ "ok": false, "msg": msg, "plan": stats(&saved) }),
+            Err(e) => json!({ "ok": false, "msg": format!("{msg}（{e}）") }),
+        };
+    }
+    // 顺手把真实返回结构脱敏写盘：字段名不能靠猜（见 relay::diagnose）。
+    // 把框架的签到状态路径也一起抓，用来校准「累计次数 / 累计发放」这类字段。
+    if !base.is_empty() && !token.is_empty() {
+        let probe = relay_framework(&latest).ok().map(|fw| {
+            if fw.status_path.is_empty() {
+                fw.claim_path.to_string()
+            } else {
+                fw.status_path.replace("{month}", &Local::now().format("%Y-%m").to_string())
+            }
+        });
+        crate::relay::diagnose(base, &token, probe);
+    }
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    // 说人话：只讲确定的。次数读不到（0）就不要写「累计 0 次」——
+    // 那是"没读到"，写成 0 就是在骗人（星驰官网 13 次，接口字段名不同读成 0，2026-12-14）。
+    let times = st["streak"].as_f64().unwrap_or(0.0) as i64;
+    // claim-page 是**补满制**：st.total 是每日目标额（$200），不是签到发放额；
+    // 今天实际到账的是 st.amount（claimed_amount，$3.00），必须分开当"实领"。
+    let is_claim_page = relay_framework(&latest).map(|f| f.id == "claim-page").unwrap_or(false);
+    let awarded = if is_claim_page {
+        st["amount"].as_f64()
+    } else {
+        st["total"].as_f64()
+    };
+    let checkin_note = if checkin_ok {
+        format!(
+            "{}{}{}",
+            if st["signed_today"] == true { "今日已签到" } else { "今日未签" },
+            if times > 0 { format!(" · 累计 {times} 次") } else { String::new() },
+            match awarded {
+                Some(t) if t > 0.0 => format!(
+                    " · {} {}",
+                    if is_claim_page { "今日实领" } else { "签到累计发放" },
+                    round4(t)
+                ),
+                _ => String::new(),
+            }
+        )
+    } else {
+        // ⚠ 签到没读到就说「没读到」，**不能**写「今日未签」——
+        // 那是把"不知道"说成"没签"，会让人以为今天还能领（和 missing_signed_flag 同一条规矩）。
+        format!("签到状态未读到：{checkin_err}")
+    };
+    let pack = match &bal {
+        Some((amount, from)) => json!({
+            // 固定 resource_id：余额是"一个数"，每次刷新覆盖，不能越刷越多笔
+            "resource_id": format!("{id}-balance"),
+            "label": "账户余额",
+            "total": Value::Null,   // 余额没有"总共"，界面因此不画比例条
+            "used": Value::Null,
+            "left": round4(*amount),
+            "unit": unit,
+            "expires_on": "",
+            "note": format!("实时余额（{from}）"),
+            "vendor_seen": true,
+        }),
+        None => json!({
+            "resource_id": format!("{id}-balance"),
+            "label": "账户余额",
+            "total": Value::Null,
+            "used": Value::Null,
+            "left": Value::Null,
+            "unit": unit,
+            "expires_on": "",
+            "note": "这个站没有余额接口，只读到签到状态".to_string(),
+            "vendor_seen": true,
+        }),
+    };
+    // 中转站只保留这一笔余额（旧版本按天累积的"签到额度"笔要清掉，
+    // 否则那些看不懂的数字会一直挂在「资源包明细」里）
+    let mut packs: Vec<Value> = latest["packs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| {
+            p["resource_id"]
+                .as_str()
+                .map(|r| !r.starts_with(&format!("{id}-")) || r.ends_with("-balance"))
+                .unwrap_or(true)
+        })
+        .collect();
+    let rid = pack["resource_id"].as_str().unwrap_or("").to_string();
+    match packs.iter().position(|p| p["resource_id"].as_str() == Some(rid.as_str())) {
+        Some(i) => packs[i] = pack,
+        None => packs.push(pack),
+    }
+    if packs.len() > 30 {
+        let drop = packs.len() - 30;
+        packs.drain(0..drop);
+    }
+    let signed_today = st["signed_today"] == true;
+    match commit_snapshot(&latest, |entry| {
+        entry["unit"] = json!(unit);
+        entry["packs"] = json!(normalize_packs(&packs, &unit));
+        entry["source"]["last_ok"] = json!(now_ts());
+        // 走到这里说明至少签到或余额有一边读到了：last_error 清空（不再把卡片标成「同步失败」），
+        // 签到没读到单独记在 checkin_error / checkin_note 里，不污染「已连接」状态。
+        entry["source"]["last_error"] = json!("");
+        entry["source"]["checkin_error"] = json!(if checkin_ok { String::new() } else { checkin_err.clone() });
+        // 签到状态单独存：它和"余额"是两件事，界面上分开说。
+        // 没读到时写 null（未知），**不写 false**——false 会被当成「今天还没签」去重复领。
+        entry["source"]["checkin_signed_today"] = if checkin_ok { json!(signed_today) } else { Value::Null };
+        entry["source"]["checkin_times"] = json!(st["streak"].as_f64().unwrap_or(0.0) as i64);
+        entry["source"]["checkin_awarded"] = json!(awarded);
+        entry["source"]["checkin_note"] = json!(checkin_note);
+    }) {
+        Ok(saved) => {
+            // 报的话要带上余额：她要的是"还剩多少钱"，不是"签没签"
+            let bal_txt = match &bal {
+                Some((a, _)) => format!("余额 ${a:.2}"),
+                None => "没读到余额".to_string(),
+            };
+            let ci_txt = if checkin_ok {
+                if st["signed_today"] == true { "今日已签" } else { "今日未签" }
+            } else {
+                "签到状态未读到"
+            };
+            json!({
+                "ok": true,
+                "msg": format!(
+                    "读到「{}」：{} · {}",
+                    saved["product"].as_str().unwrap_or("站点"),
+                    bal_txt,
+                    ci_txt
+                ),
+                "plan": stats(&saved),
+                "status": st,
+            })
+        }
+        Err(e) => json!({ "ok": false, "msg": e }),
+    }
+}
+
 /// 抓一次。成功才覆盖数字；失败保留上一份并记原因（见文件头第 ① 条）。
 pub fn fetch(id: &str) -> Value {
     let Some(mut plan) = get(id) else {
         return json!({ "ok": false, "msg": "没找到这位套餐" });
     };
     let kind = plan["source"]["kind"].as_str().unwrap_or("manual");
+    if kind == "relay" {
+        return fetch_relay(id, &plan);
+    }
     if kind != "web" {
         return json!({ "ok": false, "msg": "这位是手工登记的，没有可读的接口" });
     }
@@ -718,9 +1536,13 @@ pub fn fetch(id: &str) -> Value {
     let headers = match parse_headers(plan["source"]["headers"].as_str().unwrap_or("")) {
         Ok(h) => h, Err(e) => return fail(&plan, e),
     };
-    let cookie = match resolve_cookie(&mut plan) {
-        Ok(c) => c, Err(e) => return fail(&plan, e),
+    let stored = match resolve_cookie(&mut plan) {
+        Ok(c) => c.unwrap_or_default(), Err(e) => return fail(&plan, e),
     };
+    // 共享会话罐优先：登录一次留在驾驶舱自己的会话里；罐空/没登录才回退手抄/保管箱那份。
+    let jar = crate::plans_session::jar_cookie_for(&url);
+    let (cookie_src, cookie) = crate::plans_session::choose_cookie(&jar, &stored);
+    let cookie = if cookie.is_empty() { None } else { Some(cookie.to_string()) };
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(crate::httpclient::CONNECT_TIMEOUT)
         .resolver(crate::httpclient::resolve_ipv4_first)
@@ -759,7 +1581,7 @@ pub fn fetch(id: &str) -> Value {
                 if url == uplan::URL { return Err(format!("云知声订阅读取失败（HTTP {code}），请检查控制台登录状态")); }
                 Err(match code {
                     401 | 403 => format!(
-                        "HTTP {code}：{msg}（登录态过期，重新从浏览器抄一次 Cookie）"
+                        "HTTP {code}：{msg}（登录态过期，点「登录会话」在驾驶舱里重登一次）"
                     ),
                     _ => format!("HTTP {code}：{msg}"),
                 })
@@ -799,10 +1621,14 @@ pub fn fetch(id: &str) -> Value {
             entry["unit"] = json!("credits");
             entry["packs"] = json!(normalize_packs(&kept, "credits"));
             entry["uplan"] = windows;
+            entry["source"]["cookie_source"] = json!(cookie_src);
             entry["source"]["last_ok"] = json!(now_ts());
             entry["source"]["last_error"] = json!("");
         }) {
-            Ok(saved) => json!({"ok": true, "msg": "已读取 U Plan 本周积分", "plan": stats(&saved)}),
+            Ok(saved) => {
+                park_shared_jar(cookie_src);
+                json!({"ok": true, "msg": "已读取 U Plan 本周积分", "plan": stats(&saved)})
+            }
             Err(msg) => json!({"ok": false, "msg": msg}),
         };
     }
@@ -819,7 +1645,7 @@ pub fn fetch(id: &str) -> Value {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let hint = if got == Some(401) {
-                "（登录态过期，重新从浏览器抄一次 Cookie）"
+                "（登录态过期，点「登录会话」在驾驶舱里重登一次）"
             } else {
                 ""
             };
@@ -963,11 +1789,15 @@ pub fn fetch(id: &str) -> Value {
             }
         }
         entry["packs"] = json!(list);
+        entry["source"]["cookie_source"] = json!(cookie_src);
         entry["source"]["last_ok"] = json!(now_ts());
         entry["source"]["last_error"] = json!("");
         entry["source"]["period_end"] = json!(period);
     }) {
-        Ok(saved) => json!({ "ok": true, "msg": format!("读到 {} 笔资源包", packs.len()), "plan": stats(&saved) }),
+        Ok(saved) => {
+            park_shared_jar(cookie_src);
+            json!({ "ok": true, "msg": format!("读到 {} 笔资源包", packs.len()), "plan": stats(&saved) })
+        }
         Err(e) => json!({ "ok": false, "msg": e }),
     }
 }
@@ -1021,6 +1851,16 @@ fn dropped_ids(plan: &Value) -> std::collections::HashSet<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 用共享罐取数成功后把窗口停回空白：既不跑官网 JS，也不丢会话（cookie 在 profile 里）。
+fn park_shared_jar(cookie_src: &str) {
+    if cookie_src != "shared" {
+        return;
+    }
+    if let Ok(h) = crate::plans_session::handle() {
+        let _ = crate::plans_session::park(h);
+    }
 }
 
 fn fail(plan: &Value, msg: String) -> Value {
@@ -1145,6 +1985,47 @@ mod tests {
         let (_p, _g) = temp_store("fetch");
         let (_, _, id) = save(&json!({"product": "X", "source": {"kind": "manual"}}));
         assert_eq!(fetch(&id)["ok"], json!(false));
+    }
+
+    #[test]
+    fn login_url_uses_preset_homepage_else_origin() {
+        let longcat = json!({"product":"LongCat 龙猫","source":{"url":"https://longcat.chat/api/pay/x"}});
+        assert_eq!(login_url(&longcat), "https://longcat.chat/platform/usage");
+        let custom = json!({"product":"某自定义","source":{"url":"https://example.com/api/quota"}});
+        assert_eq!(login_url(&custom), "https://example.com");
+    }
+
+    /// 共享会话罐优先：罐里有该域 cookie 时，取数必须带罐里那份，而不是手抄/保管箱那份。
+    #[test]
+    fn fetch_prefers_shared_jar_cookie() {
+        let (_path, _guard) = temp_store("jar");
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/quota", server.server_addr());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen2 = seen.clone();
+        let responder = std::thread::spawn(move || {
+            while let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_secs(2)) {
+                let cookie = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Cookie"))
+                    .map(|h| h.value.as_str().to_string())
+                    .unwrap_or_default();
+                seen2.lock().unwrap().push(cookie);
+                let _ = req.respond(tiny_http::Response::from_string(
+                    json!({"data":{"packs":[{"id":"a","balance":5}]}}).to_string()));
+            }
+        });
+        let (ok, msg, id) = save(&json!({"product":"fixture","source":{"kind":"web","url":url,
+            "map":{"list":"data.packs","left":"balance","dedup":"id"}}}));
+        assert!(ok, "{msg}");
+        crate::plans_session::set_jar_override(Some("jar=1".to_string()));
+        let out = fetch(&id);
+        crate::plans_session::set_jar_override(None);
+        assert_eq!(out["ok"], json!(true), "{}", out["msg"]);
+        responder.join().unwrap();
+        let got = seen.lock().unwrap();
+        assert!(got.iter().any(|c| c == "jar=1"), "应当带共享罐 cookie，实际 {:?}", got);
     }
 
     /// 同一份套餐被两路同时抓（手动刷新撞上自动同步/后台定时）时，后到的那路
@@ -1448,5 +2329,272 @@ mod tests {
         assert_eq!(out["ok"], json!(true), "抓取失败：{}", out["msg"]);
         let got = get(id).unwrap_or_default();
         assert!(!got["packs"].as_array().map(|a| a.is_empty()).unwrap_or(true), "一笔资源包都没读到");
+    }
+
+    /// 真机用例：**签到读不到的站，余额照样要读出来**（老师 2026-12-14）。
+    ///
+    /// 默认不跑：`cargo test --bin agent-cockpit live_relay -- --ignored --nocapture`
+    /// 它会真发请求并写本机台账，所以只在人工核对时跑。
+    #[test]
+    #[ignore]
+    fn live_relay_balance_readable_even_when_checkin_404() {
+        crate::secrets::load();
+        let list = all();
+        let relays: Vec<&Value> = list
+            .iter()
+            .filter(|p| p["source"]["kind"].as_str() == Some("relay"))
+            .collect();
+        if relays.is_empty() {
+            println!("本机没有中转站套餐，跳过");
+            return;
+        }
+        for plan in relays {
+            let id = plan["id"].as_str().unwrap_or("");
+            let base = plan["source"]["url"].as_str().unwrap_or("");
+            let out = fetch(id);
+            let got = get(id).unwrap_or_default();
+            let packs = got["packs"].as_array().cloned().unwrap_or_default();
+            let bal = packs
+                .iter()
+                .find(|p| p["resource_id"].as_str().unwrap_or("").ends_with("-balance"))
+                .and_then(|p| p["left"].as_f64());
+            println!(
+                "[{base}] ok={} msg={} 余额={:?} 签到附注={:?}",
+                out["ok"],
+                out["msg"].as_str().unwrap_or(""),
+                bal,
+                got["source"]["checkin_note"].as_str().unwrap_or("")
+            );
+            // 核心断言：只要这个站有余额接口，就必须读到数（哪怕签到 404）
+            if out["ok"] == json!(true) {
+                assert!(bal.is_some(), "{base} 报成功却没落余额包");
+            }
+        }
+    }
+
+    /// 中转站的套餐记录要能原样读回来：框架 + 签到配置都在 source 里。
+    ///
+    /// 这里直接写台账文件，而不是走 `save()`：`save()` 会把令牌存进**保管箱**，
+    /// 而测试进程里保管箱是锁着的（没解锁就不可能写过，这是对的）。
+    /// 要验的是「读回来的形状对不对」，不是「保管箱能不能写」。
+    #[test]
+    fn relay_plan_round_trips_framework_and_checkin() {
+        let (p, _g) = temp_store("relay-roundtrip");
+        let body = json!({ "version": 1, "plans": [
+            { "id": "p-relay-x", "product": "OmniAi", "account": "", "name": "中转站余额",
+              "unit": "usd",
+              "owner": { "kind": "site", "id": "site-1" },
+              "packs": [],
+              "source": { "kind": "relay", "url": "https://sub.omniai.cc",
+                          "framework": "sub2api-plugin",
+                          "checkin": { "enabled": true, "framework": "sub2api-plugin" },
+                          "token_ref": "relay-token:p-relay-x:abc" },
+              "note": "", "created": 1.0, "updated": 1.0 }
+        ]});
+        fs::write(&p, body.to_string()).unwrap();
+        let got = get("p-relay-x").expect("应当读回这一份");
+        assert_eq!(got["source"]["kind"], json!("relay"));
+        assert_eq!(got["source"]["framework"], json!("sub2api-plugin"));
+        assert_eq!(got["source"]["checkin"]["framework"], json!("sub2api-plugin"));
+        assert_eq!(got["source"]["url"], json!("https://sub.omniai.cc"));
+        // 框架能对上后端那张表，才谈得上"按框架定死签到路径"
+        assert!(crate::relay::framework("sub2api-plugin").is_some());
+    }
+
+    /// 没有令牌的中转站条目**允许**落盘：用户可能尚未执行「登录」，
+    /// 存下站点地址后一键流程会自己把令牌补上。
+    /// （2026-12-13 她的原话：「这不填着呢吗，为什么不能保存」——原来这里硬拦了。）
+    #[test]
+    fn relay_plan_without_token_is_allowed() {
+        let (p, _g) = temp_store("relay-no-token");
+        let (ok, msg, id) = save(&json!({
+            "product": "X", "unit": "usd",
+            "source": { "kind": "relay", "base": "https://x.com", "framework": "sub2api-user" },
+        }));
+        assert!(ok, "没令牌也该存得进去：{msg}");
+        let got = get(&id).expect("应当读得回来");
+        assert_eq!(got["source"]["kind"], json!("relay"));
+        assert_eq!(got["source"]["url"], json!("https://x.com"));
+        let _ = fs::remove_file(&p);
+    }
+
+    /// 站点地址两个名字都认：界面传 `url`，早期版本读 `base`——
+    /// 对不上就会出现「明明填了却报请填写站点地址」（2026-12-13 实测）。
+    #[test]
+    fn relay_accepts_address_from_either_field_name() {
+        let (_p, _g) = temp_store("relay-both-names");
+        for (field, label) in [("base", "base"), ("url", "url")] {
+            let (ok, msg, id) = save(&json!({
+                "product": "X", "unit": "usd",
+                "source": { "kind": "relay", field: "https://site.example" },
+            }));
+            assert!(ok, "{field} 字段也该存得进去：{msg}");
+            assert_eq!(get(&id).unwrap()["source"]["url"], json!("https://site.example"), "走 {label} 字段");
+        }
+    }
+
+    /// 只有「令牌不管用」这一类才值得换 refresh 重试。
+    /// 把网络错误也认成鉴权失败，会把「连不上」写成「刷新令牌失效」，
+    /// 用户照着提示重登一次还是连不上，问题被埋掉。
+    #[test]
+    fn auth_error_classification_is_narrow() {
+        let auth = [
+            "HTTP 401：登录已过期，请重新登录",
+            "HTTP 403：forbidden",
+            "登录态失效（token 过期或没填）",
+            "接口回 code=UNAUTHORIZED",
+            "{\"code\":\"INVALID_TOKEN\"}",
+            "Authorization header is required",
+        ];
+        for e in auth {
+            assert!(is_auth_error(&json!({ "ok": false, "error": e })), "应认成鉴权失败：{e}");
+        }
+        let other = [
+            "连不上：连接超时",
+            "HTTP 500：服务器内部错误",
+            "响应不是 JSON：<html>",
+            "还没填访问令牌",
+            "接口里没找到资源包列表",
+        ];
+        for e in other {
+            assert!(!is_auth_error(&json!({ "ok": false, "error": e })), "不该认成鉴权失败：{e}");
+        }
+        // 成功时不可能是鉴权失败
+        assert!(!is_auth_error(&json!({ "ok": true })));
+    }
+
+    /// 没令牌时登录页要落在 /login：token 只在登录表单提交后才写进 localStorage，
+    /// 直接开签到页是个"请先登录"的空壳，用户找不到登录框。
+    #[test]
+    fn relay_login_url_goes_to_login_when_no_token() {
+        let no_token = json!({
+            "source": { "kind": "relay", "url": "https://sub.omniai.cc/",
+                        "framework": "sub2api-plugin", "token_ref": "" }
+        });
+        assert_eq!(relay_login_url(&no_token), "https://sub.omniai.cc/login");
+        let with_token = json!({
+            "source": { "kind": "relay", "url": "https://sub.omniai.cc",
+                        "framework": "sub2api-plugin", "token_ref": "relay-token:x" }
+        });
+        // 有令牌时去框架登记的签到页，方便直接看状态
+        assert_eq!(relay_login_url(&with_token), "https://sub.omniai.cc/checkin/");
+        let empty = json!({ "source": { "kind": "relay", "url": "" } });
+        assert_eq!(relay_login_url(&empty), "");
+    }
+
+    #[test]
+    fn relay_plans_filters_by_kind() {
+        let (p, _g) = temp_store("relay-filter");
+        let body = json!({ "version": 1, "plans": [
+            { "id": "p-manual", "product": "手工", "unit": "tokens", "packs": [],
+              "source": { "kind": "manual" } },
+            { "id": "p-relay-1", "product": "中转", "unit": "usd", "packs": [],
+              "source": { "kind": "relay", "url": "https://a.com", "framework": "sub2api-user" } }
+        ]});
+        fs::write(&p, body.to_string()).unwrap();
+        let relays = relay_plans();
+        assert_eq!(relays.len(), 1, "只该返回 relay 来源的那一份");
+        assert_eq!(relays[0]["product"], json!("中转"));
+    }
+
+    /// 「能不能签到都应该可以被读取额度」（老师 2026-12-14 原话）。
+    ///
+    /// openminds 的签到接口 404，但 `/api/v1/auth/me` 能读到余额 $400。
+    /// 原来 fetch_relay 在签到失败时直接 return，读余额的代码在它后面，
+    /// 于是卡片永远「— usd / 同步失败」。签到与余额必须各自成败各自报。
+    #[test]
+    fn relay_refresh_succeeds_when_only_balance_is_readable() {
+        // 签到失败 + 余额读到了 → 不算失败（这是 openminds 的情形）
+        assert!(!relay_refresh_failed(false, true), "签到读不到但余额读到了，必须算成功");
+        // 两者都读不到 → 才算失败
+        assert!(relay_refresh_failed(false, false));
+        // 签到成功但没余额接口 → 也不算失败（有的站只有签到）
+        assert!(!relay_refresh_failed(true, false));
+        // 都成功
+        assert!(!relay_refresh_failed(true, true));
+    }
+
+    /// 动作层必须吃 claimable 的结论（不能自己用 enabled 重算），
+    /// 否则 claim-page 余额已满（available<0.01）时仍会发 POST。
+    #[test]
+    fn claim_is_blocked_when_status_says_not_claimable() {
+        // 未签、功能开着，但余额已满 → 不可领
+        let full = json!({"ok": true, "signed_today": false, "enabled": true, "claimable": false});
+        assert!(claim_block_reason(&full).unwrap().contains("不可领取"));
+        // 功能关闭
+        let off = json!({"ok": true, "signed_today": false, "enabled": false, "claimable": false});
+        assert!(claim_block_reason(&off).unwrap().contains("未开启"));
+        // 可领时放行
+        let ok = json!({"ok": true, "signed_today": false, "enabled": true, "claimable": true});
+        assert!(claim_block_reason(&ok).is_none());
+    }
+
+    /// fetch_relay 用它判断「状态请求期间配置有没有被改」：
+    /// url / 框架 / 令牌指针 / 刷新指针 / user_id 变了算冲突；
+    /// 改名、改备注、改资源包等不影响读数的不算。
+    #[test]
+    fn relay_config_differs_only_on_reading_config() {
+        let base = json!({
+            "product": "x", "packs": [],
+            "source": { "kind": "relay", "url": "https://a.com",
+                        "framework": "sub2api-user",
+                        "checkin": { "framework": "sub2api-user", "user_id": "1" },
+                        "token_ref": "t1", "refresh_ref": "r1" }
+        });
+        let mut cosmetic = base.clone();
+        cosmetic["product"] = json!("改名");
+        cosmetic["packs"] = json!([{"label": "账户余额", "left": 1.0}]);
+        cosmetic["source"]["last_ok"] = json!(99.0);
+        assert!(!relay_config_differs(&base, &cosmetic), "改名/改包不该算配置冲突");
+
+        for key in ["url", "token_ref", "refresh_ref"] {
+            let mut changed = base.clone();
+            changed["source"][key] = json!("changed");
+            assert!(relay_config_differs(&base, &changed), "{key} 变了要重算");
+        }
+        let mut uid = base.clone();
+        uid["source"]["checkin"]["user_id"] = json!("2");
+        assert!(relay_config_differs(&base, &uid), "user_id 变了要重算");
+        let mut cfw = base.clone();
+        cfw["source"]["framework"] = json!("claim-page");
+        cfw["source"]["checkin"]["framework"] = json!("claim-page");
+        assert!(relay_config_differs(&base, &cfw), "框架变了要重算");
+    }
+
+    /// 编辑/改名保存不能清空中转站已读到的签到元数据，也不能丢 New API 的 user_id。
+    #[test]
+    fn editing_relay_plan_preserves_checkin_metadata_and_user_id() {
+        let (p, _g) = temp_store("relay-edit-meta");
+        let body = json!({ "version": 1, "plans": [
+            { "id": "p-relay-meta", "product": "旧名", "unit": "usd",
+              "packs": [{ "resource_id": "p-relay-meta-balance", "label": "账户余额",
+                          "left": 399.9963, "total": null, "vendor_seen": true }],
+              "source": { "kind": "relay", "url": "https://openminds.one",
+                          "framework": "claim-page",
+                          "checkin": { "enabled": true, "framework": "claim-page", "user_id": "42" },
+                          "checkin_note": "今日已签到 · 今日实领 3.03",
+                          "checkin_signed_today": true, "checkin_times": 2,
+                          "checkin_awarded": 3.03, "checkin_error": "",
+                          "last_ok": 123.0, "last_error": "", "token_ref": "relay-token:x" },
+              "created": 1.0, "updated": 1.0 }
+        ]});
+        fs::write(&p, body.to_string()).unwrap();
+        let (ok, msg, _) = save(&json!({
+            "id": "p-relay-meta", "product": "新名", "unit": "usd",
+            "packs": [{ "resource_id": "p-relay-meta-balance", "label": "账户余额",
+                        "left": 400.0, "total": null }],
+            "source": { "kind": "relay", "url": "https://openminds.one",
+                        "framework": "claim-page",
+                        "checkin": { "enabled": true, "framework": "claim-page", "user_id": "" } },
+        }));
+        assert!(ok, "{msg}");
+        let got = get("p-relay-meta").unwrap();
+        let src = &got["source"];
+        assert_eq!(src["checkin"]["user_id"], json!("42"), "表单没带 user_id 时必须保留旧值");
+        assert_eq!(src["checkin_note"], json!("今日已签到 · 今日实领 3.03"));
+        assert_eq!(src["checkin_signed_today"], json!(true));
+        assert_eq!(src["checkin_times"], json!(2));
+        assert_eq!(src["checkin_awarded"], json!(3.03));
+        assert_eq!(src["last_ok"], json!(123.0), "来源没变时 last_ok 不能被清掉");
     }
 }
