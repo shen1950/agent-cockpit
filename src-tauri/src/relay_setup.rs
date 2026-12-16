@@ -137,6 +137,73 @@ fn put(base: &str, p: Progress) {
     save_all(&map);
 }
 
+/// 某个站点当前存的**刷新令牌**指针（读登录流程那边的那份记录）。
+///
+/// 为什么需要它（2026-12-15 openminds 实测）：刷新令牌是跟访问令牌**同一次登录**
+/// 一起从 localStorage 读出来的，只存在这里；而套餐台账（`plans.json`）里的
+/// `refresh_ref` 是「登记时抄过去的」，两边不同步。
+///
+/// 台账那份一旦空了（比如换令牌时没带新的 refresh），令牌过期后就**永远续不上**，
+/// 只能让用户重新登录——报出来的是「登录态失效，重新粘一次 token」，用户完全看不懂。
+/// 这里提供回落，让「明明有刷新令牌可用」的情况能续上。
+pub fn refresh_ref_for(base: &str) -> String {
+    load_all()
+        .get(&key(base))
+        .map(|p| p.refresh_ref.clone())
+        .unwrap_or_default()
+}
+
+/// 某个站点当前存的**访问令牌**指针（读登录流程那边的那份记录）。
+///
+/// 同一个道理（2026-12-15 openminds）：台账的 `token_ref` 可能**悬空**
+/// （指针在、保管箱里查无此键），而登录流程那份一直存着一把可用的。
+pub fn token_ref_for(base: &str) -> String {
+    load_all()
+        .get(&key(base))
+        .map(|p| p.token_ref.clone())
+        .unwrap_or_default()
+}
+
+/// 续期成功后把新的令牌指针**同步**到登录流程那份记录。
+///
+/// 为什么必须同步（2026-12-15 openminds 实测）：台账（`plans.json`）和登录流程
+/// （`relay-setup.json`）各存一份指针。续期只写台账的话，登录流程那份还指着
+/// **旧令牌**——而旧令牌已经被删（`forget_cookie`）→ 那份指针悬空 →
+/// 下次过期时回落逻辑找的正是它 → 续期又失败。两边必须指向同一把新的。
+pub fn update_token_refs(base: &str, token_ref: &str, refresh_ref: &str) {
+    let k = key(base);
+    let mut map = load_all();
+    if let Some(p) = map.get_mut(&k) {
+        if !token_ref.is_empty() {
+            p.token_ref = token_ref.to_string();
+        }
+        if !refresh_ref.is_empty() {
+            p.refresh_ref = refresh_ref.to_string();
+        }
+    } else {
+        // 还没有记录就建一条：至少把令牌指针记下来，回落逻辑才有东西可用
+        map.insert(
+            k.clone(),
+            Progress {
+                base: base.trim().trim_end_matches('/').to_string(),
+                framework: String::new(),
+                label: String::new(),
+                unit: "usd".into(),
+                token_ref: token_ref.to_string(),
+                refresh_ref: refresh_ref.to_string(),
+                user_id: String::new(),
+                step: 4,
+                done: false,
+                error: String::new(),
+                message: "令牌已自动续期".into(),
+                amount: None,
+                signed: false,
+            },
+        );
+    }
+    save_all(&map);
+}
+
 /// 推进一个站点的登录流程。**能自动做的都自动做**，需要人操作的那步（登录）
 /// 会把窗口打开并把进度停在那里，等她登完再点一次「继续」或等后台轮询推进。
 ///
@@ -196,15 +263,25 @@ pub fn advance(plan_id: &str, base: &str, manual: bool) -> Value {
             Err(e) => return json!({ "ok": false, "error": e }),
         };
         // 先看看会话窗是不是已经停在这个站、并且已经登好了（用户可能刚登完）
-        if let Ok(tok) = crate::plans_session::read_local_storage(app, &base, "auth_token") {
-            let refresh = crate::plans_session::read_local_storage(app, &base, "refresh_token")
-                .unwrap_or_default();
+        //
+        // ⚠ **三个键一次读回来**（2026-12-15 老师：「点了我已登录之后，反应非常慢」）。
+        // 原来连着调三次 `read_local_storage`，每次最坏等 6 秒 → 最坏 18 秒。
+        // `read_local_storage_many` 一次 eval 往返就够。
+        let bag = crate::plans_session::read_local_storage_many(
+            app,
+            &base,
+            &["auth_token", "refresh_token", "auth_user"],
+        )
+        .unwrap_or_default();
+        let tok = bag.get("auth_token").cloned().unwrap_or_default();
+        let refresh = bag.get("refresh_token").cloned().unwrap_or_default();
+        if !tok.is_empty() {
             // New API / One API 系签到要 New-Api-User 头（数字用户 ID）。
             // 站点把它存在 localStorage.auth_user 里（JSON，含 id），顺带取出来。
             // 取不到不算错：Sub2API 系根本不需要这个头。
             if p.user_id.is_empty() {
-                if let Ok(raw) = crate::plans_session::read_local_storage(app, &base, "auth_user") {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(raw) = bag.get("auth_user") {
+                    if let Ok(v) = serde_json::from_str::<Value>(raw) {
                         let id = v["id"].as_i64().map(|n| n.to_string())
                             .or_else(|| v["id"].as_str().map(str::to_string))
                             .unwrap_or_default();
@@ -277,6 +354,36 @@ pub fn advance(plan_id: &str, base: &str, manual: bool) -> Value {
                 "ok": true, "need_login": true, "progress": p.to_json(),
                 "msg": p.message,
             });
+        }
+    } else if p.refresh_ref.is_empty() {
+        // ── 补读刷新令牌 ────────────────────────────────────────────
+        //
+        // ⚠ **有访问令牌但没有刷新令牌 = 埋雷**（2026-12-15 openminds 实测）。
+        //
+        // 访问令牌会过期（openminds 报 `Token has expired`）。过期后要靠
+        // refresh_token 换一把新的 —— 台账里没有 refresh_ref 就**永远续不上**，
+        // 只能让用户重新登录。而台账的 refresh_ref 为什么会空？
+        //   `save_relay_setup` 里：换了新令牌却没带新 refresh → 把旧的清空；
+        //   而 refresh 是跟令牌**同一次登录**一起读出来的，
+        //   令牌已有时（`p.token_ref` 非空）这段代码根本不走 → refresh 压根没读过。
+        // 结果：令牌过期 → 401 → 「登录态失效，重新粘一次 token」→ 用户一脸懵。
+        //
+        // 这里补上：会话窗正好停在这个站的话，把 refresh_token 读出来存进保管箱。
+        // 读不到不算错（有些站没有刷新令牌），跳过即可。
+        if let Ok(app) = crate::plans_session::handle() {
+            let host = crate::plans_session::current_host(app);
+            if !host.is_empty() && host == crate::plans_session::domain_of(&base) {
+                if let Ok(refresh) =
+                    crate::plans_session::read_local_storage(app, &base, "refresh_token")
+                {
+                    if !refresh.trim().is_empty() {
+                        if let Ok(k) = store_secret(&base, refresh.trim()) {
+                            p.refresh_ref = k;
+                            put(&base, p.clone());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -555,6 +662,49 @@ fn attach_to_plan(plan_id: &str, base: &str, p: &Progress, user_id: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **台账的 refresh_ref 空了，要能回落到登录流程存的那份**（2026-12-15 openminds）。
+    ///
+    /// 实测事故：openminds 台账 refresh_ref=None（换令牌时被 `save_relay_setup` 清空），
+    /// 而登录流程那边一直存着 → 访问令牌一过期（`Token has expired`）就**续不上**，
+    /// 只能让用户重新登录，报的还是「登录态失效，重新粘一次 token」这种看不懂的话。
+    #[test]
+    fn refresh_ref_falls_back_to_setup_record() {
+        // 构造：登录流程那边有 refresh_ref
+        let p = Progress {
+            base: "https://fallback-test.example".into(),
+            framework: "claim-page".into(),
+            label: "自建领取页（/claim/）".into(),
+            unit: "usd".into(),
+            token_ref: "relay-setup:tok".into(),
+            refresh_ref: "relay-setup:refresh-from-setup".into(),
+            user_id: String::new(),
+            step: 4,
+            done: false,
+            error: String::new(),
+            message: String::new(),
+            amount: None,
+            signed: false,
+        };
+        let base = "https://fallback-test.example";
+        put(base, p);
+        // 这个站点的 refresh_ref 能从登录流程那份里取到
+        assert_eq!(
+            refresh_ref_for(base),
+            "relay-setup:refresh-from-setup",
+            "台账没写 refresh_ref 时应能回落到登录流程存的那份"
+        );
+        // 别的站不该串味
+        assert_eq!(
+            refresh_ref_for("https://never-registered.example"),
+            "",
+            "没登记过的站点必须返回空串"
+        );
+        // 清理：别把测试数据留在真实台账里
+        let mut map = load_all();
+        map.remove(&key(base));
+        save_all(&map);
+    }
 
     #[test]
     fn progress_round_trips_through_json() {

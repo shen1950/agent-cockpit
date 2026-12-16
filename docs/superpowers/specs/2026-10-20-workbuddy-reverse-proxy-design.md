@@ -1,4 +1,4 @@
-# WorkBuddy 国内版 / 国际版免费模型反代 · 设计文档
+# WorkBuddy 国内版 / WorkBuddy AI 免费模型反代 · 设计文档
 
 日期：2026-10-20 · 状态：已批准方案，待写实现计划
 适用范围：`AgentCockpit`（Tauri 2 + Rust，公开 MIT 仓库 github.com/shen1950/agent-cockpit）
@@ -12,7 +12,7 @@
 
 ### 1.1 目标
 
-把本机已登录的 WorkBuddy 国内版（`workbuddy`）与国际版（`workbuddy-intl`）账号，变成
+把本机已登录的 WorkBuddy 国内版（`workbuddy`）与 WorkBuddy AI（`workbuddy-intl`）账号，变成
 一个本机 OpenAI 兼容端点 `http://127.0.0.1:<port>/v1`，在驾驶舱界面上一键开启，
 产出一把可分发的 Key 交给其他 Agent 使用。四条硬要求（用户原话）：
 
@@ -44,7 +44,7 @@
 | 区域 | 推理端点 | 实测 | 网关 |
 |---|---|---|---|
 | 国内版 | `POST https://www.workbuddy.cn/v2/chat/completions` | **200**，2567ms（全头族）/ 2186ms（最小头族） | APISIX/3.9.1 |
-| 国际版 | `POST https://www.workbuddy.ai/v2/chat/completions` | **200**，1687ms（全头族） | APISIX/3.12.0 |
+| WorkBuddy AI | `POST https://www.workbuddy.ai/v2/chat/completions` | **200**，1687ms（全头族） | APISIX/3.12.0 |
 
 日志佐证：`~/.workbuddy/logs/2026-10-19/*.log` 里国内端点出现 1878 次，
 `~/.workbuddy-ai/logs/` 里国际端点出现 7804 次。
@@ -64,7 +64,7 @@ asar 内唯一的 HMAC-SHA256 是 `VlmContextEnvelope`，用进程内随机 32 �
 | 区域 | 文件 | uid | nickname | `auth.domain` | `auth.expiresAt` |
 |---|---|---|---|---|---|
 | 国内版 | `workbuddy-desktop.info` | `00000000-0000-4000-8000-000000000001` | demo_account_cn | `www.codebuddy.cn` | 示例到期时间 |
-| 国际版 | `workbuddy-desktop-ai.info` | `00000000-0000-4000-8000-000000000002` | demo_account_intl | `www.workbuddy.ai` | 示例到期时间 |
+| WorkBuddy AI | `workbuddy-desktop-ai.info` | `00000000-0000-4000-8000-000000000002` | demo_account_intl | `www.workbuddy.ai` | 示例到期时间 |
 
 文件是 JSON，顶层四键 `account` / `auth` / `accounts` / `allAccounts`。
 `auth.accessToken`、`auth.refreshToken`、`account.nickname`、`account.phoneNumber`
@@ -88,7 +88,7 @@ AAD = "WB-AAD\0" + 0x01
 ```
 
 `atRestSecretKey` 是硬编码在 `WorkBuddy.exe` 里的常量（TEA-18 加密，RVA 0xA0F5798），
-**对所有安装通用**，且国内版与国际版**共用同一把**。
+**对所有安装通用**，且国内版与 WorkBuddy AI**共用同一把**。
 
 两个账号的 accessToken 解出来都是 `eyJhb…` 开头的 JWT 形态（长度 1327 / 1398）。
 
@@ -128,10 +128,10 @@ X-B3-TraceId / X-B3-SpanId / X-B3-ParentSpanId / X-B3-Sampled: 1 / X-Trace-ID
 | 区域 | 11 头最小族 | 28 头全族 |
 |---|---|---|
 | 国内版 | **200 通过** | 200 通过 |
-| 国际版 | **400 `11128 "request illegal"`**，`displayTips` 明说「这次调用没通过渠道校验，可能不是官方客户端发出的」 | 200 通过 |
+| WorkBuddy AI | **400 `11128 "request illegal"`**，`displayTips` 明说「这次调用没通过渠道校验，可能不是官方客户端发出的」 | 200 通过 |
 
 ⇒ **设计决定：一律发全头族，不做最小化。** 理由不是为了通过，而是为了让流量与官方客户端
-不可区分（这正是「可持续」的要求）；把头发少只会让流量更容易被识别。国际版的渠道校验
+不可区分（这正是「可持续」的要求）；把头发少只会让流量更容易被识别。WorkBuddy AI 的渠道校验
 证明这条边界真实存在，不是理论担忧。
 
 关于 `X-Domain`：OFM 的实现注释主张「必须与端点 host 一致」，而官方客户端 asar 取的是
@@ -195,12 +195,12 @@ OFM〔源，`buddy-adapter.ts:1354-1410`〕另证两个字段有价值：
 ### 2.6 0 倍率模型〔测，本机 `/v3/config` 缓存〕
 
 缓存位置 `~/.workbuddy{,-ai}/cache/acc-product-config-v3.json`（国内版 411 KB / mtime 2026-10-19 21:33；
-国际版 378 KB / mtime 2026-10-18）。国内版 73 个模型、国际版 30 个。
+WorkBuddy AI 378 KB / mtime 2026-10-18）。国内版 73 个模型、WorkBuddy AI 30 个。
 
 | 区域 | `credits == "x0.00"` 的模型 |
 |---|---|
 | 国内版 | `hy3`、`hy3-b`、`hy3-c`、`step-5-preview` |
-| 国际版 | `deepseek-v4.1-flash`、`hy4-preview-f`、`hy3`、`step-5-preview` |
+| WorkBuddy AI | `deepseek-v4.1-flash`、`hy4-preview-f`、`hy3`、`step-5-preview` |
 
 ⚠️ **这份清单会过期。** 缓存里还有按月编号的促销徽章（`hy4-night-discount-daytime-badge-202609`、
 `step-5-discount-daytime-badge-202610`），说明限免是运营行为。
@@ -437,7 +437,7 @@ Cargo 依赖树是钉死的（`Cargo.toml:22-27` 有 `indexmap` 那条构建修�
 
 ### 5.2 到期
 
-`auth.expiresAt` 是毫秒时间戳。国内版实测 ≈2026-11-16（约 27 天后），国际版 ≈2027-10。
+`auth.expiresAt` 是毫秒时间戳。国内版实测 ≈2026-11-16（约 27 天后），WorkBuddy AI ≈2027-10。
 界面显示剩余天数（复用 `quota::days_left`）。**到期不是错误状态**，因为客户端会自己续。
 
 ### 5.3 绝不碰 refreshToken（硬规则）
@@ -472,7 +472,7 @@ magpie `logins.go:3-10`（凭据只能有一个持有者）、channel-pack 的 Q
 3. **注入 system 首条**（幂等）：`messages[0].role != "system"` 时 unshift 一条最小 system。
    已有 system → 一个字节都不动。默认内容取 `wproxy.system_fallback`（可编辑，
    默认 `"You are a helpful assistant."`）。
-   ⚠️ 这条对国际版是硬要求（§2.7），对国内版是保险 —— 判据不依赖「另一个区域碰巧不校验」，
+   ⚠️ 这条对 WorkBuddy AI 是硬要求（§2.7），对国内版是保险 —— 判据不依赖「另一个区域碰巧不校验」，
    照 OFM `account-probe.ts` 的注释理由办。
 4. **注入 `prompt_cache_key`**（幂等：调用方已给就不覆盖）：
    稳定派生 = `sha256("<account_uid>|<dist_key_id>|<caller_conversation_hint>")` 取前 32 hex。
@@ -679,7 +679,7 @@ HANDOFF `:213` 记录这是「本机自用方便」有意为之。
 ⚠️ **`inject.rs` 的 WorkBuddy 目标对本期是循环的，不要选它。**
 `inject.rs` 写的是 `~/.workbuddy/models.json`（把自定义模型注入 WorkBuddy 客户端），
 而本期是把 WorkBuddy 变成上游 —— 把 WorkBuddy 的免费模型注回 WorkBuddy 自己没有意义，
-而且国内版与国际版共用那一份 `models.json`（`inject.rs:14`），写错会同时影响两个产品。
+而且国内版与 WorkBuddy AI 共用那一份 `models.json`（`inject.rs:14`），写错会同时影响两个产品。
 本期真正有意义的注入目标是 **Qoder CN / Qoder**（它们能接 OpenAI 兼容自定义 provider）。
 其余产品按用户决定走「复制地址 + 复制 key」手动粘。
 
@@ -716,7 +716,7 @@ HANDOFF `:213` 记录这是「本机自用方便」有意为之。
 | `prompt_cache_key` 省 17 倍 | workbuddy2api-hub 血缘（OFM vendored，iJetLi 上游） | **纯 MIT** | 采纳，改成稳定派生 |
 | `reasoning_effort` 才是思考真开关 | 同上 | MIT | 采纳 |
 | 11140 = 账号级、必须换号 | 同上 | MIT | 采纳 |
-| 国际版强制 system 首条 → 11128 | 同上 `account-probe.ts:98-112` | MIT | 采纳，且无条件对所有区域注入 |
+| WorkBuddy AI 强制 system 首条 → 11128 | 同上 `account-probe.ts:98-112` | MIT | 采纳，且无条件对所有区域注入 |
 | `derive_id` 稳定派生会话标识 | workbuddy2api-hub〔读〕 | **纯 MIT** | 采纳思路，自己实现 |
 | 四条账号级护栏 | workbuddy2api-hub〔读〕 | 纯 MIT | 采纳，默认改成开 |
 | 三维拒判（账号/模型/内容） | OFM + magpie LESSONS 双源收敛 | MIT | 采纳，落成 `Outcome` 枚举 |

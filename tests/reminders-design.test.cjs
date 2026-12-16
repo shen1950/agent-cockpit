@@ -1,10 +1,11 @@
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
+const launchChromium = require('./chromium-guard.cjs');
 const { pathToFileURL } = require('node:url');
 const path = require('node:path');
 const fs = require('node:fs');
 (async () => {
-  const browser = await chromium.launch({channel:'chrome',headless:true});
+  const browser = await launchChromium(chromium, 'reminders-design', { headless: true });
   try {
     const page = await browser.newPage({viewport:{width:1440,height:1080}});
     const errors=[]; page.on('pageerror',e=>errors.push(e.message));
@@ -19,11 +20,12 @@ const fs = require('node:fs');
     }
     // Real continuous pointer movement (not synthetic dispatch): regression for native image dragging.
     await dragTo('pet',700,80);
-    assert.equal(Math.round(await page.locator('#pet').evaluate(e=>e.offsetLeft)),700);
+    // 拖动落点允许 ±1px：不同引擎的鼠标坐标舍入不一样（Chromium 700 / Firefox 701）
+    assert.ok(Math.abs(Math.round(await page.locator('#pet').evaluate(e=>e.offsetLeft)) - 700) <= 1);
     await dragTo('pet',100,300);
-    assert.equal(Math.round(await page.locator('#pet').evaluate(e=>e.offsetLeft)),100);
+    assert.ok(Math.abs(Math.round(await page.locator('#pet').evaluate(e=>e.offsetLeft)) - 100) <= 1);
     await dragTo('panel',400,100);
-    assert.equal(Math.round(await page.locator('#panel').evaluate(e=>e.offsetLeft)),400);
+    assert.ok(Math.abs(Math.round(await page.locator('#panel').evaluate(e=>e.offsetLeft)) - 400) <= 1);
     await page.mouse.move(1000,300);
     assert.notEqual(await page.locator('#pet').evaluate(e=>e.style.getPropertyValue('--tilt-x')),'0deg');
     for(const [id,tab,mode] of [['panel','edge','panelOnly'],['pet','petEdge','petOnly']]) {

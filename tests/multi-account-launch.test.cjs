@@ -73,20 +73,39 @@ test('switch respects manual login, missing and mismatched credentials', () => {
   }
 });
 
-test('Trae keeps daily history on the native entry and preserves each independent entry', () => {
-  for (const [app, action] of [
-    [{}, 'profile_start_account'],
-    [{isolatable:true}, 'launch'],
-    [{isolatable:true, independent_windows:[{account:'B'}]}, 'profile_start_account'],
-  ]) {
-    const {buttons, calls} = actions({id:'traework-cn', ...app});
+test('Trae 多开：每个号一个窗口，默认窗口的号复用登录，其余号走独立档案', () => {
+  // 2026-12-06 语义变了：Trae CN 多开成立后没有「切换账号」，
+  // 「打开日常窗口 / 打开独立窗口」合并成一个「打开窗口」：
+  //   · 本机默认窗口此刻登的就是这个号（logged_in）→ launch_app，复用登录
+  //   · 其余号 → profile_start_account，开它自己的独立档案窗口
+  // 「独立窗口运行中」时按钮变「已启动」且不可点。
+  {
+    // 默认窗口登的就是这个号 → 直接开默认窗口
+    const {buttons, calls} = actions({id:'traework-cn'}, {logged_in:true});
+    assert.equal(buttons.start.textContent, '打开窗口');
+    assert.equal(buttons.change, null, '多开后不再有第二个入口');
     buttons.start.click();
-    buttons.change.click();
-    assert.deepEqual(calls, [['launch_app','traework-cn','B'], [action,'traework-cn','B']]);
+    assert.deepEqual(calls, [['launch_app','traework-cn','B']]);
   }
-  const {buttons, calls} = actions({id:'traework-cn', independent_windows:[{account:'B', running:true}]});
-  assert.equal(buttons.change.disabled, true);
-  assert.ok(!buttons.start.disabled);
-  buttons.start.click();
-  assert.deepEqual(calls, [['launch_app','traework-cn','B']]);
+  {
+    // 不是默认窗口那个号 → 开自己的独立档案窗口
+    const {buttons, calls} = actions({id:'traework-cn'});
+    assert.equal(buttons.start.textContent, '打开窗口');
+    buttons.start.click();
+    assert.deepEqual(calls, [['profile_start_account','traework-cn','B']]);
+  }
+  {
+    // 独立窗口已经开着 → 按钮锁定，不重复开
+    const {buttons, calls} = actions({id:'traework-cn', independent_windows:[{account:'B', running:true}]});
+    assert.equal(buttons.start.textContent, '已启动');
+    assert.equal(buttons.start.disabled, true);
+    assert.deepEqual(calls, []);
+  }
+  {
+    // 默认窗口那个号本来就在跑 → 也锁定
+    const {buttons, calls} = actions({id:'traework-cn'}, {logged_in:true, running:true});
+    assert.equal(buttons.start.textContent, '已启动');
+    assert.equal(buttons.start.disabled, true);
+    assert.deepEqual(calls, []);
+  }
 });

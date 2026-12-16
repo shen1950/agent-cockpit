@@ -426,25 +426,33 @@ NAMED_CLAUDE = [
 ]
 
 # 本机装了但记录格式还没解析的：页面上要如实告诉用户，免得以为没聊过
-UNCOVERED = ["Cursor（正文存服务器端，本机只有空壳）", "Qoder IDE 侧边栏对话"]
+# 豆包 2026-12-12 实测：**网页版**对话正文在服务端，本机只有加密的空壳；
+# 但**本地 Agent 模式**（agent_mode）是对话明文，已经能索引到（见 parse_doubao_trajectory）。
+# 所以这里说的是「网页版聊天」这一半。
+UNCOVERED = ["Cursor（正文存服务器端，本机只有空壳）",
+             "豆包网页版聊天（正文存服务器端，本机只有空壳）",
+             "Qoder IDE 侧边栏对话"]
 
 # 已确认不是 Agent 对话记录的目录：Chromium 浏览器 profile / 控制台数据，没有可检索的
 # 对话正文。列出来不是为了提示「没解析器」，而是让用户知道这些目录已经被看过并确认无对话。
 KNOWN_NO_CHAT_DIRS = ["ClientSettings", "agent-browser", "agent-cockpit", "ichat"]
 KNOWN_NO_CHAT = {"clientsettings", "agentbrowser", "agentcockpit", "ichat"}
 
-# AgentCockpit src-tauri/src/registry.rs 里 curated 的全部 Agent（2026-10-31 对齐，共 32 个）。
+# AgentCockpit src-tauri/src/registry.rs 里 curated 的全部 Agent（2026-12-13 对齐，共 35 个）。
 # ① discover_sources() 拿它给有数据的 Agent 挂数据根目录；② overview() 拿它把
 # 没装/没聊过的产品也列出来（显示 0 场）——用户一眼能分辨「装了但没记录」和「没装」。
+# 这份清单是**手工快照**，不会自动跟 registry.rs 同步；改 registry.rs 时要一起改这里
+# （tests/agentfind-registry-sync.py 会比对差集，漏掉就报错）。
 AGENT_REGISTRY = [
     ("qoder", "Qoder"), ("qoder-cn", "Qoder CN"), ("qoder-cn-ide", "Qoder CN IDE"),
-    ("workbuddy", "WorkBuddy"), ("workbuddy-intl", "WorkBuddy 国际版"),
+    ("workbuddy", "WorkBuddy"), ("workbuddy-intl", "WorkBuddy AI"),
     ("astudio", "AStudio"), ("minimax", "MiniMax Code"), ("traework-cn", "TRAE CN"),
     ("zcode", "ZCode"), ("qwenwork", "千问办公"), ("catpaw", "妙手"),
     ("dsh", "DeepSeek Harness"), ("marvis", "Marvis"), ("xiaomi-mimo", "Xiaomi MiMo"),
     ("opencode", "OpenCode"), ("codex", "Codex CLI"), ("codex-desktop", "ChatGPT"),
     ("claude", "Claude Code CLI"), ("claude-desktop", "Claude 桌面版"),
-    ("antigravity", "Antigravity"), ("coze", "Coze"), ("cursor", "Cursor"),
+    ("antigravity", "Antigravity"), ("antigravity-ide", "Antigravity IDE"),
+    ("coze", "Coze"), ("cursor", "Cursor"), ("doubao", "豆包"),
     ("kiro", "Kiro"), ("windsurf", "Windsurf"), ("github-copilot", "GitHub Copilot"),
     ("zed", "Zed"), ("grok", "Grok Bot"), ("codebuddy", "CodeBuddy"),
     ("codebuddy-cn", "CodeBuddy CN"), ("trae", "Trae"), ("trae-solo", "TRAE SOLO"),
@@ -461,7 +469,8 @@ REGISTRY_MAP = {
     "dsh": "dsh", "marvis": "marvis", "xiaomi-mimo": "xiaomi-mimo",
     "opencode": "opencode", "codex": "codex", "codex-desktop": "codex-desktop",
     "claude": ".claude", "claude-desktop": "claude-desktop",
-    "antigravity": "antigravity", "coze": "coze", "cursor": "cursor",
+    "antigravity": "antigravity", "antigravity-ide": "antigravity-ide",
+    "coze": "coze", "cursor": "cursor", "doubao": "doubao",
     "kiro": "kiro", "windsurf": "windsurf", "github-copilot": "vscode-copilot",
     "zed": "zed", "grok": "grok", "codebuddy": ".codebuddy",
     "codebuddy-cn": "codebuddy-cn", "trae": "trae", "trae-solo": "trae-solo",
@@ -504,6 +513,19 @@ def _raccoon_databases():
     candidates = (HOME / ".office-raccoon/user-data/local-chat.sqlite3",
                   roaming / "user-data/local-chat.sqlite3", roaming / "local-chat.sqlite3")
     return next(([db] for db in candidates if db.is_file()), [])
+
+
+def _doubao_sessions_root():
+    """豆包本地 Agent 模式的会话根目录。
+
+    装在 %LOCALAPPDATA%\\Doubao（Chromium 档案），Agent 模式在
+    User Data\\Default\\.doubao\\agent_mode\\workspace\\.sessions\\<会话id>\\。
+    路径变了（换版本、换安装目录）就返回空，来源照样列出来，只是 0 场。
+    """
+    local = os.environ.get("LOCALAPPDATA", "")
+    if not local:
+        return Path(os.environ.get("TEMP", "")) / "__no_doubao__"
+    return (Path(local) / "Doubao/User Data/Default/.doubao/agent_mode/workspace/.sessions")
 
 
 def discover_sources():
@@ -584,8 +606,24 @@ def discover_sources():
         "claude": [HOME / ".claude/projects"],
         "claude-desktop": [],
         "antigravity": [HOME / ".gemini/antigravity/conversation_summaries.db"],
+        "antigravity-ide": [],
         "coze": [HOME / ".coze/sessions", APPDATA / "Coze"],
         "cursor": [HOME / ".cursor/projects", APPDATA / "Cursor"],
+        # 豆包（doubao.com）：对话分两处，性质完全不同。
+        # ① 网页版对话正文在服务端，本机拿不到明文：
+        #    ~/Doubao/chats 是空壳（7 个日期目录、0 个文件）；
+        #    %LOCALAPPDATA%\Doubao\User Data\sdk_storage\*\messages.db 462KB 但不是 SQLite
+        #    （无文件头，加密的）；IndexedDB 的 leveldb 里 "content"/"role" 命中 0 次。
+        #    这部分只能显示 0 场，界面上按 UNCOVERED 如实标注。
+        # ② 本地「Agent 模式」（computer-use / 编程 agent）的对话是**明文**：
+        #    %LOCALAPPDATA%\Doubao\User Data\Default\.doubao\agent_mode\workspace\.sessions\
+        #      <会话id>\agents\<agentid>\system\trajectory.jsonl
+        #    记录是 OpenAI 风格（顶层 role / content / tool_calls），没有 sessionId，
+        #    也没有时间戳字段（时间只能取文件 mtime）。19 个会话、1559 行、3.7MB。
+        #    这部分用 parse_doubao_trajectory 单独解析，不能走通用 claude_jsonl：
+        #    通用解析器靠 sessionId 或文件名取会话 id，豆包的文件名都叫 trajectory，
+        #    19 个会话会全部撞成一场。
+        "doubao": [_doubao_sessions_root()],
         "kiro": [APPDATA / "Kiro"],
         "windsurf": [APPDATA / "Windsurf"],
         "github-copilot": [HOME / "AppData/Roaming/Code/User/globalStorage/github.copilot-chat"],
@@ -605,6 +643,7 @@ def discover_sources():
         "zcode": "opencode_db", "opencode": "opencode_db",
         "codex": "codex_jsonl", "dsh": "dsh_jsonl_zst",
         "traework-cn": "trae_memory", "github-copilot": "copilot_db",
+        "doubao": "doubao_trajectory",
     }
     for rid, rlabel in AGENT_REGISTRY:
         add(REGISTRY_MAP.get(rid, rid), rlabel, agent_kind.get(rid, "claude_jsonl"),
@@ -613,7 +652,8 @@ def discover_sources():
     known = set()
     for s, label, _k, _rs in out:
         known.update(w.lower() for w in re.split(r"[^A-Za-z0-9]+", s + " " + label) if len(w) >= 4)
-    anchors = (HOME, Path(os.environ.get("APPDATA", "")))
+    anchors = (HOME, Path(os.environ.get("APPDATA", "")),
+               Path(os.environ.get("LOCALAPPDATA", "")))
     for rp in root_paths:
         for anc in anchors:
             try:
@@ -631,6 +671,7 @@ def discover_sources():
 KIND_PATTERN = {"opencode_db": "*.db", "copilot_db": "session-store.db",
                 "dsh_jsonl_zst": "*", "trae_memory": "*",
                 "astudio_rollout": "*.jsonl", "gemini_db": "*.db",
+                "doubao_trajectory": "trajectory.jsonl",
                 "raccoon_sqlite": "local-chat.sqlite3"}
 
 # 像 Agent 数据目录的名字特征；命中才去嗅探，避免把 Adobe/Ansys 那些也扫一遍
@@ -699,7 +740,13 @@ def _autodiscover(known_paths, known_tokens):
     found, unknown = [], []
     deadline = time.time() + AUTO_BUDGET
     sniffed, timed_out = 0, False
-    for base in (HOME, Path(os.environ.get("APPDATA", ""))):
+    # 锚点：HOME（~/.xxx/projects 这类）、APPDATA（Roaming）、LOCALAPPDATA（Local）。
+    # 2026-12-13 补 LOCALAPPDATA：Electron 产品的档案目录都在
+    # %LOCALAPPDATA%\<产品>\User Data\，之前根本没被看过（豆包、AStudio、Cursor 这类）。
+    # LOCALAPPDATA 下面有 300+ 个目录，绝大多数被 known_tokens 过滤掉；
+    # 实测 328 个目录 → 38 个候选 → 只嗅探到 1 个库、0.15s，代价可接受。
+    for base in (HOME, Path(os.environ.get("APPDATA", "")),
+                 Path(os.environ.get("LOCALAPPDATA", ""))):
         try:
             entries = sorted(e for e in base.iterdir() if e.is_dir())
         except OSError:
@@ -1009,6 +1056,87 @@ def parse_astudio_rollout(path: Path, sid="astudio", label="AStudio"):
                 sc.add(ts, "tool", f"[调用 {name}] {cmd}".strip())
 
     return [sc.finish() for sc in ([s] if s else []) if sc.messages]
+
+
+def parse_doubao_trajectory(path: Path, sid="doubao", label="豆包"):
+    """豆包本地 Agent 模式的 trajectory.jsonl。
+
+    路径：%LOCALAPPDATA%\\Doubao\\User Data\\Default\\.doubao\\agent_mode\\workspace\\
+          .sessions\\<会话id>\\agents\\<agentid>\\system\\trajectory.jsonl
+
+    格式（OpenAI 风格，**不是** Claude Code 的 type/message 嵌套式）：
+      {"role": "user"|"assistant"|"tool", "content": "正文",
+       "tool_calls": [...], "tool_call_id": "...", "image_link_list": [...]}
+    - 没有 sessionId、没有 timestamp 字段 → 会话 id 取**上级会话目录名**（数字 id），
+      时间戳取文件 mtime。文件名都叫 trajectory.jsonl，不能用文件名当会话 id。
+    - role=tool 的 content 是命令执行结果，信息量很大但不是用户/助手对话，
+      按 tool 收录（看板里算工具调用，不算对话轮次）。
+    - 顶层 role=assistant 且带 tool_calls 的记录：正文在 content，调用在 tool_calls。
+    """
+    # 会话 id = 会话目录名（.../.sessions/<会话id>/agents/<agentid>/system/trajectory.jsonl）
+    # trajectory.jsonl 的 parent 是 system，依次往上：system → <agentid> → agents → <会话id>
+    try:
+        session_id = path.parent.parent.parent.parent.name
+    except (AttributeError, IndexError):
+        session_id = path.stem
+    if not session_id:
+        session_id = path.stem
+    s = Parsed(sid=session_id, source=sid, label=label, src_file=str(path))
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = None
+
+    for raw in read_lines(path):
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        role = rec.get("role")
+        content = rec.get("content")
+        if role == "user" and isinstance(content, str) and content:
+            paths_in_text(content, s.artifacts)
+            s.add(mtime, "user", content)
+        elif role == "assistant":
+            if isinstance(content, str) and content:
+                paths_in_text(content, s.artifacts)
+                s.add(mtime, "assistant", content)
+            calls = rec.get("tool_calls")
+            if isinstance(calls, list):
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function")
+                    fn = fn if isinstance(fn, dict) else {}
+                    name = str(fn.get("name") or call.get("name") or "tool")
+                    args = fn.get("arguments") if fn else call.get("arguments")
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except json.JSONDecodeError:
+                            args = {"cmd": args}
+                    if isinstance(args, dict):
+                        collect_paths(args, s.artifacts)
+                    bits = []
+                    if isinstance(args, dict):
+                        bits = [str(args[k]).strip()[:500] for k in
+                                ("command", "cmd", "pattern", "query", "prompt", "description", "url")
+                                if isinstance(args.get(k), str) and args.get(k, "").strip()]
+                    s.add(mtime, "tool", f"[调用 {name}] " + " | ".join(bits))
+        elif role == "tool" and isinstance(content, str) and content:
+            paths_in_text(content, s.artifacts)
+            s.add(mtime, "tool", content)
+
+    # 没有时间戳的会话（豆包 trajectory 不写 timestamp），用 mtime 兜底，
+    # 否则 started/ended 全是 None，看板按时间排序和「最近」都会失效。
+    if s.messages and mtime:
+        if s.started is None:
+            s.started = mtime
+        if s.ended is None:
+            s.ended = mtime
+    return [s.finish()] if s.messages else []
 
 
 def _gemini_project(workspace_uris):
@@ -1740,6 +1868,8 @@ def refresh(con, sources, force=False, log=None):
                             handle(f, parse_astudio_rollout(f, sid, label), sid, sig)
                         elif kind == "gemini_db":
                             handle(f, parse_gemini_antigravity(f, sid, label), sid, sig)
+                        elif kind == "doubao_trajectory":
+                            handle(f, parse_doubao_trajectory(f, sid, label), sid, sig)
                         elif kind == "raccoon_sqlite":
                             # 记录读取前的签名；快照之后提交的写入留给下一轮。
                             parsed = parse_raccoon_db(f, sid, label)

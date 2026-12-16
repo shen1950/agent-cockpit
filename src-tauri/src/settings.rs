@@ -10,7 +10,13 @@ pub fn defaults() -> Value {
             "close_action": "tray",      // tray | exit
             "notify_alerts": true,
             "refresh_sec": 4,
-            "auto_scan": true
+            "auto_scan": true,
+            // 「临期提醒今天已经弹过」的日期，形如 2026-12-03。以前只记在浏览器的
+            // localStorage 里，可 WebView2 那份 Local Storage 是个 LevelDB，进程被强杀时
+            // 最后一批写入只落半条，下次启动恢复报 "checksum mismatch" 把尾部整段丢掉——
+            // 标记正好在尾部，于是每次启动都被当成"今天还没提醒过"（2026-12-03 实测：
+            // 一天被重写 7 次，一天弹了 7 次）。跨启动的依据放这里，浏览器那份只当缓存。
+            "expiry_warned_on": ""
         },
         // mgmt_h / mgmt_ratio：左下角「管理」那一截的历史定高键，**已废弃**（2026-10-18）。
         // 那一截现在是固定高度（正好装下 首页/更多/设置 三行，不随窗口变化、也不能拖），没有任何代码读它们。

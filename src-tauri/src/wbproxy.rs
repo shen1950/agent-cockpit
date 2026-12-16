@@ -1,4 +1,4 @@
-// WorkBuddy 国内版 / 国际版的免费模型反代：把「登录态文件里的 accessToken」变成 OpenAI 兼容上游。
+// WorkBuddy 国内版 / WorkBuddy AI 的免费模型反代：把「登录态文件里的 accessToken」变成 OpenAI 兼容上游。
 //
 // 两个区域走同一条路径，只差 origin 与归属常量。与 Qoder 国内版不同，这里**没有签名墙**：
 // 2026-10-20 本机实测 https://www.workbuddy.cn 与 https://www.workbuddy.ai 的
@@ -12,10 +12,10 @@
 //      而 `11140` + msg="request illegal" 才是**账号级**拦截，换号是唯一出路（这三条 msg 长得几乎一样）。
 //      把 11128 当账号故障去冷却，会白锁整池 —— magpie 为此让全池休息过 5 天。
 //
-//   ② 国际版**强制 messages[0] 是 system**，缺了就是 400/11128，而 displayMsg 会把它
+//   ② WorkBuddy AI**强制 messages[0] 是 system**，缺了就是 400/11128，而 displayMsg 会把它
 //      伪装成「请求被拦截 / 没通过渠道校验」，照那个文案去重试是白费。所以幂等注入 system。
 //
-//   ③ 头族**一律发全 28 个**，不做最小化。国内版 11 个头也能过，但国际版会 400/11128；
+//   ③ 头族**一律发全 28 个**，不做最小化。国内版 11 个头也能过，但 WorkBuddy AI 会 400/11128；
 //      更重要的是：把头发少只会让流量更像非官方客户端。可持续的前提是不可区分。
 //
 // 凭据：`$wbEncrypted` 信封（AES-256-GCM + 自定义 AAD）。WorkBuddy 5.6 起根密钥不再
@@ -441,8 +441,20 @@ fn scan_bytes_for_secret(bytes: &[u8], blobs: &[KeyBlob]) -> Option<String> {
     None
 }
 
-#[cfg(test)]
-fn seal_for_test(
+/// 把一个明文串封成 `$wbEncrypted` 字段（与 `decrypt_field` 严格对称，AES-256-GCM
+/// + 自定义 AAD，field framing）。官方登录（浏览器）拿回来的 accessToken 要写进
+/// `.info` 登录态文件，客户端与 agenthub 都只认这个信封，所以必须有加密方向。
+pub fn seal_field(key: &[u8; 32], plaintext: &[u8]) -> Result<Value, String> {
+    let hexs = crate::remote::random_hex(12)?;
+    let mut nonce = [0u8; 12];
+    for i in 0..12 {
+        nonce[i] = u8::from_str_radix(&hexs[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    let sealed = seal_envelope(key, plaintext, &nonce, b"WBEV1", 2);
+    Ok(json!({ "$wbEncrypted": 1, "envelope": sealed }))
+}
+
+fn seal_envelope(
     key: &[u8; 32],
     plaintext: &[u8],
     nonce: &[u8; 12],
@@ -501,6 +513,17 @@ fn seal_for_test(
     Value::String(crate::secrets::b64_encode(
         serde_json::to_string(&envelope).unwrap().as_bytes(),
     ))
+}
+
+#[cfg(test)]
+fn seal_for_test(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    nonce: &[u8; 12],
+    tag_magic: &[u8],
+    framing: u8,
+) -> Value {
+    seal_envelope(key, plaintext, nonce, tag_magic, framing)
 }
 
 #[cfg(windows)]
@@ -930,7 +953,7 @@ pub fn is_free(credits: &str) -> bool {
 // ───────────────────────── 线上模型目录 ─────────────────────────
 // `~/.workbuddy*/cache/acc-product-config-v3.json` 是**客户端自己**缓存的，实测会和线上对不上，
 // 而且两个方向都会错（2026-10-25 实测）：
-//   · 国际版缓存 30 个，缺了 MiniMax-M3.1-Flash / Kimi-K3.1-Pro / step-5-preview ——
+//   · WorkBuddy AI 缓存 30 个，缺了 MiniMax-M3.1-Flash / Kimi-K3.1-Pro / step-5-preview ——
 //     官方选择器里有、反代里没有（她原话：「模型一点都不全」）。
 //   · 国内版缓存 58 个，比线上 37 个还多 22 个（glm-5.3 / hy4-preview / kimi-k3-2 …），
 //     那些线上已经没了，列出来点了必错（「调用不了的旧模型」）。
@@ -1522,7 +1545,7 @@ pub fn prepare(
     let (model_used, note) = resolve_model(app_id, &asked)?;
     v["model"] = json!(model_used);
 
-    // 2) 幂等注入 system 首条：国际版硬要求，国内版是保险。
+    // 2) 幂等注入 system 首条：WorkBuddy AI 硬要求，国内版是保险。
     //    判据不依赖「另一个区域碰巧不校验」——那样将来加区域必踩。
     let sys_fallback = flag_s("system_fallback", "You are a helpful assistant.");
     let mut injected_system = false;
@@ -2951,7 +2974,7 @@ mod tests {
                 assert!(!is_non_chat(&m.id), "{app} 把非聊天模型 {} 也列出来了", m.id);
             }
             // 付费模型必须列出来（她明确要「所有付费模型也要」）。
-            // 国际版的 cli 名单就是全部 27 个，所以「白名单外」只在国内版有意义。
+            // WorkBuddy AI 的 cli 名单就是全部 27 个，所以「白名单外」只在国内版有意义。
             let paid_outside = cat.models.iter().filter(|m| !m.free && !m.in_cli).count();
             eprintln!("  {app}: {} 个模型，其中付费且不在白名单 {paid_outside} 个", cat.models.len());
             assert!(cat.models.len() >= 10, "{app} 只列了 {} 个模型，太少", cat.models.len());

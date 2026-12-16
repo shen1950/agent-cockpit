@@ -560,3 +560,33 @@ test('绑定补上或丢失 user_id 后，已隐藏的那笔不会复活（altKe
   const noId = mod.collect(state([item('b', '2026-11-24')], { user_id: undefined }), now);
   assert.equal(h2.has(noId[0].key) || (noId[0].altKey != null && h2.has(noId[0].altKey)), true);
 });
+
+test('ChatGPT 5 小时 / 每周额度窗口与订阅到期进入临期提醒，重置窗口不误报过期与空转弹窗', () => {
+  const mod = api();
+  const fiveHourReset = Math.floor(new Date(2026, 10, 22, 23, 30, 0).getTime() / 1000);
+  const weeklyReset = Math.floor(new Date(2026, 10, 25, 10, 0, 0).getTime() / 1000);
+  const subUntil = new Date(2026, 11, 5, 12, 0, 0).toISOString();
+  const data = {
+    apps: [{ id: 'codex-desktop', name: 'ChatGPT' }],
+    settings: { quota: { warn_days: 30 } },
+    instances: [{
+      app: 'codex-desktop', name: '主力号',
+      chatgpt_auth: { mode: 'chatgpt', has_auth: true, account_id: 'acct-1', subscription_active_until: subUntil },
+      chatgpt_quota: {
+        state: 'live', mode: 'chatgpt',
+        windows: [
+          { id: '5h', label: '5 小时', used_percent: 0, remaining_percent: 100, reset_at: fiveHourReset },
+          { id: 'weekly', label: '每周', used_percent: 45, remaining_percent: 55, reset_at: weeklyReset },
+        ],
+      },
+    }],
+  };
+  const rows = mod.collect(data, now);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(plain(rows.map(r => [r.app, r.type, r.status, r.amount, r.unit, r.resettable || false, mod.shouldNotify(r)])), [
+    ['ChatGPT', '5 小时限额', '今天将重置', 100, '%', true, false],
+    ['ChatGPT', '每周限额', '3 天后重置', 55, '%', true, true],
+    ['ChatGPT', '本期订阅', '13 天后过期', null, '', false, false],
+  ]);
+  assert.match(mod.countdownText(rows[0].expiresTime, now.getTime(), rows[0].resettable), /后重置$/);
+});

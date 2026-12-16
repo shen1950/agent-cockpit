@@ -37,6 +37,9 @@ mod icons;
 mod identity;
 mod ingress;
 mod inject;
+mod software_probe;
+mod agent_capabilities;
+mod installation_watch;
 mod inventory;
 mod keys;
 mod local_quota;
@@ -72,6 +75,9 @@ mod relay;
 // 中转站「点一次就接上」的自动流程：见 relay_setup.rs 文件头
 mod relay_setup;
 mod swap;
+// Trae CN 浏览器授权登录（脱离客户端登录态）：见 trae_auth.rs 文件头
+mod trae_auth;
+mod weblogin;
 mod traeproxy;
 mod usage;
 mod usage_dashboard;
@@ -134,6 +140,16 @@ fn main() {
         lifecycle::exit();
         std::process::exit(code);
     }
+    // 客户端升级后，账号 config.toml 里指向旧 cua_node 目录的绝对路径会失效，
+    // 客户端找不到 node_repl.exe 就重新解压 232 MB（3 分钟未响应）。
+    // 启动前会自动修；这个命令行入口用于升级后手动修一次。
+    if std::env::args().any(|a| a == "--fix-runtime-paths") {
+        let result = procs::repair_all_runtime_paths();
+        lifecycle::why(&format!("命令行 --fix-runtime-paths：{}", result));
+        println!("{}", result);
+        lifecycle::exit();
+        std::process::exit(if result["ok"].as_bool() == Some(true) { 0 } else { 1 });
+    }
     // Explicit repair action; do not recreate a deliberately deleted desktop link on every launch.
     if std::env::args().any(|a| a == "--create-desktop-shortcut") {
         storage::ensure_first_run();
@@ -155,6 +171,16 @@ fn main() {
         ))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // `--quit`：部署换 exe 前请正在跑的这个实例自己走正常退出路径。
+            // 以前部署脚本直接 Stop-Process，WebView2 的 Local Storage（LevelDB）尾部
+            // 只落半条记录，下次启动恢复报 checksum mismatch 把尾部丢掉，于是"今天已提醒"
+            // 之类的标记每次都被当成没写过（2026-12-03 每天弹 7 次的根子）。
+            if argv.iter().any(|a| a == "--quit") {
+                lifecycle::why("命令行 --quit");
+                lifecycle::note("收到 --quit，按正常退出路径收尾");
+                app.exit(0);
+                return;
+            }
             // 已在运行：把窗口唤到前台；开机自启的静默实例不打扰
             if argv.iter().any(|a| a == "--minimized") {
                 return;
@@ -165,6 +191,14 @@ fn main() {
             proxy: proxy::Proxy::shared(),
         })
         .setup(|app| {
+            // `--quit` 是发给"已经在跑的那个实例"的信号，真正处理它的是上面
+            // single-instance 回调。能走到这里说明本机根本没有别的实例，
+            // 别为一句退出指令去开窗口、解锁保管箱、起托盘。
+            if std::env::args().any(|a| a == "--quit") {
+                lifecycle::why("命令行 --quit，但没有运行中的实例");
+                lifecycle::exit();
+                std::process::exit(0);
+            }
             // 官网额度要开一个自己的登录窗口，得先拿到 AppHandle
             webquota::set_app(app.handle().clone());
             // 订阅套餐共享会话罐也要这份 handle：取数线程靠它免加载读 cookie
@@ -204,6 +238,7 @@ fn main() {
             }
             brand::restore(app.handle());
             let handle = app.handle().clone();
+            std::thread::spawn(installation_watch::run);
             std::thread::spawn(move || quota_watch_loop(handle));
             // 积分到账监测单独一条线程：30 积分那种服务端按天结算的，几十分钟一轮的
             // 自动取数根本追不上（2026-10-15 她报的正是"昨天 3:50 才到账"）
@@ -319,7 +354,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let desktop = MenuItem::with_id(app, "desktop_companion", "桌面助手", true, None::<&str>)?;
     let clients = Submenu::with_id(app, "chatgpt_windows", "打开 ChatGPT 窗口", true)?;
     refresh_chatgpt_tray(app, &clients)?;
-    let rescan = MenuItem::with_id(app, "rescan", "重新扫描本机程序", true, None::<&str>)?;
+    let rescan = MenuItem::with_id(app, "rescan", "扫描 Agent", true, None::<&str>)?;
     let refresh = MenuItem::with_id(app, "refresh_quota", "立即刷新额度", true, None::<&str>)?;
     let proxy = CheckMenuItem::with_id(app, "proxy", "本地反代", true, false, None::<&str>)?;
     let data_dir = MenuItem::with_id(app, "data_dir", "打开数据目录", true, None::<&str>)?;
@@ -491,11 +526,8 @@ fn refresh_chatgpt_tray(app: &tauri::AppHandle, submenu: &Submenu<tauri::Wry>) -
     }
 }
 
-/// 后台循环：启动先扫一遍本机新装程序，再提醒临期额度，之后按设置里的间隔抓取 + 复查
+/// 额度刷新与本机程序发现独立运行。
 fn quota_watch_loop(app: tauri::AppHandle) {
-    if settings::get()["general"]["auto_scan"].as_bool().unwrap_or(true) {
-        commands::do_rescan();
-    }
     std::thread::sleep(Duration::from_secs(20));
     loop {
         let st = settings::get();
@@ -582,13 +614,17 @@ fn autofetch_once() {
         // 能本机直读的产品优先走本机：不联网、拿到的就是客户端里那个真数
         if let Some(store) = local_quota::store_for(&app_def.id) {
             for meta in registry::load_instances(&app_def.id) {
+                // 隐藏的号不自动查（她 2026-11-12：隐藏＝先灰掉、别再查也别再自动签；
+                // 2026-12-05 首页全量刷新已同一口径，后台循环这里原来漏了）。
+                if meta["hidden"].as_bool() == Some(true) {
+                    continue;
+                }
                 // 只有"累计已用"的产品不进后台自动刷：它是全机共享的，自动写会把
                 // 同一个累计数灌进每个账号档案，多账号用户会被误导。要点就点。
                 if qoder_account::supports(&app_def.id) {
                     let _ = qoder_account::refresh(&app_def.id, &meta);
                     continue;
                 }
-                let data_dir = meta["data_dir"].as_str().unwrap_or("");
                 let bound = auto_quota_bound(&app_def.id, &meta);
                 // 没绑定过的档案不自动写：否则本机当前登录的那个号会被灌进所有空档案，
                 // 看起来像"每个账号余额都一样"。首次绑定必须由用户手动点「从本机读取」。
@@ -630,9 +666,10 @@ fn autofetch_once() {
                         registry::save_instance(&app_def.id, &m);
                     }
                 }
-                // 实例目录里没有它自己的登录数据时读本机当前登录（Qoder 的登录态在 %APPDATA%），
+                // 实例目录里没有它自己的登录数据时读本机当前登录（Qoder 的登录态在 %APPDATA%）；
+                // 有独立窗口的卡读它自己的独立档案（多开时默认档案登着别的号）。
                 // 能不能写给这张卡由下面的 userId 校验把关——对不上号就 continue，不会串号
-                let q = match local_quota::fetch_for_account(store, data_dir) {
+                let q = match local_quota::fetch_for_instance(store, &app_def.id, &meta) {
                     Ok(q) => q,
                     Err(_) => continue,   // 这台机器上一个号都没登过 → 不写
                 };
@@ -648,6 +685,10 @@ fn autofetch_once() {
             continue;
         }
         for meta in registry::load_instances(&app_def.id) {
+            // 隐藏的号同一口径：别再查（上面本机直读那段同一条规矩）
+            if meta["hidden"].as_bool() == Some(true) {
+                continue;
+            }
             let mut m = meta.clone();
             let mut changed = false;
             let has_source = !meta["quota_adapter"].as_str().unwrap_or("").trim().is_empty()

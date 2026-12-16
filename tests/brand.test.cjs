@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { chromium } = require('playwright');
+const { firefox } = require('playwright');
 const root = path.resolve(__dirname, '../ui');
 const artifacts = path.resolve(__dirname, '../.agent-sync/brand-evidence');
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
@@ -23,9 +23,13 @@ const server = http.createServer((req, res) => {
  await new Promise(r=>server.listen(0,'127.0.0.1',r)); fs.mkdirSync(artifacts,{recursive:true});
  let browser;
  try {
-  browser=await chromium.launch({channel:'chrome',headless:true}); const page=await browser.newPage({viewport:{width:1440,height:1000}});
+  browser=await firefox.launch({ headless: true }); const page=await browser.newPage({viewport:{width:1440,height:1000}});
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.addInitScript(()=>localStorage.setItem('cockpit-toured','1'));
+  await page.addInitScript(() => {
+    localStorage.setItem('cockpit-toured', '1');
+    const d = new Date(), p = n => String(n).padStart(2, '0');
+    localStorage.setItem('ac.expiringWarnedOn', [d.getFullYear(), p(d.getMonth() + 1), p(d.getDate())].join('-'));
+  });
   await page.goto(`http://127.0.0.1:${server.address().port}/`);await page.waitForFunction(()=>typeof S!=='undefined' && S.data && !S.busy);
   await page.evaluate(()=>{clearInterval(pollTimer);S.view='settings';setSection='appearance';render();});
   for(const theme of ['light','dark']){

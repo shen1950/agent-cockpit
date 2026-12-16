@@ -106,7 +106,16 @@ test('app.js 编辑密钥时挂载分组选择，保存时把分组写入密钥�
   ], {
     keyEditing: { site: { id: 'site-a' }, key: maskedKey('target', '旧分组') },
     $: (id) => ({ value: values[id] }),
-    run: async (action, args) => { calls.push(plain({ action, ...args })); return { ok: true }; },
+    // 保存现在走 invoke（不再经 run 的包装），并带自己的忙闲锁
+    invoke: async (_command, { payload }) => { calls.push(plain(payload)); return { ok: true, msg: '已保存' }; },
+    keySaving: false,
+    setKeySaveBusy: () => {},
+    lastKeysWrite: 0,
+    applySiteLocally: () => {},
+    renderKeys: () => {},
+    toast: () => {},
+    load: () => {},
+    S: { data: { keys: [] } },
     closeKeyModal: () => { closed += 1; },
   });
   await vm.runInContext('saveKeyModal()', ctx);

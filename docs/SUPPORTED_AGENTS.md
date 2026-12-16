@@ -17,7 +17,7 @@
 | Qoder CN | Electron | 换号 | ✅ | ✅ |
 | Qoder CN IDE | Electron | 多开 | — | — |
 | WorkBuddy | Electron | 换号 | ✅ | ✅ |
-| WorkBuddy 国际版 | Electron | 换号 | ✅ | ✅ |
+| WorkBuddy AI | Electron | 换号 | ✅ | ✅ |
 | TRAE CN | Electron | 多开 | ✅ | ✅ |
 | TRAE SOLO CN | Electron | 多开 | — | — |
 | 千问办公 | Electron | 换号 | ✅ | ✅ |
@@ -32,6 +32,7 @@
 | 商汤小浣熊 | Electron | 换号 | ✅ | — |
 | CodeBuddy | Electron | 多开 | — | — |
 | CodeBuddy CN | Electron | 多开 | — | — |
+| 玻尔·科学空间（Bohrium / SciX） | plain（WebView2） | 换号 | ✅（光子） | — |
 
 ## 国际产品
 

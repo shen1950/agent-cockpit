@@ -2,17 +2,14 @@
    跑法（两条要在同一个 shell 里，服务是前台进程，别指望它跨命令活着）：
      python -m http.server 8899 --directory ui > /tmp/h.log 2>&1 & sleep 2; \
        node tests/expiry-ui-live.cjs
-   （mock.js 在没有 window.__TAURI__ 时会被 app.js 自动加载，所以这条不碰真后端；
-     本机只装了 playwright 的 node 包、没下 chromium，所以直接用系统 Chrome/Edge） */
-const { chromium } = require('playwright');
+   （mock.js 在没有 window.__TAURI__ 时会被 app.js 自动加载，所以这条不碰真后端。
+     2026-12-10 改：原来用系统 Chrome/Edge 跑，每跑一次就给 Windows 记一条 4625 登录失败，
+     10 分钟内满 10 条会锁账户（见 ~/.agents/rules/windows-chromium-account-lockout.md）。
+     这个用例只验 DOM，换成 Firefox） */
+const { firefox } = require('playwright');
 
 (async () => {
-  // 本机没装 playwright 自带的那份 chromium（只装了 node 包）：直接用系统 Chrome，
-  // 免得为一个一次性的渲染检查去下 100MB。没有 Chrome 就退回 Edge。
-  const exe = ['C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe']
-    .find((p) => require('node:fs').existsSync(p));
-  const browser = await chromium.launch(exe ? { executablePath: exe } : {});
+  const browser = await firefox.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));

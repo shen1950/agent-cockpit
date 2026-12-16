@@ -6,7 +6,7 @@
   let clientHost = null;
   const sources = [
     ['qoder-cn', 'Qoder CN'], ['qoder', 'Qoder'], ['workbuddy', 'WorkBuddy'],
-    ['workbuddy-intl', 'WorkBuddy 国际版'], ['traework-cn', 'TRAE CN'],
+    ['workbuddy-intl', 'WorkBuddy AI'], ['traework-cn', 'TRAE CN'],
     ['opencode', 'OpenCode'], ['astudio', 'AStudio'], ['minimax', 'MiniMax Code'],
     ['qwenwork', '千问办公'], ['catpaw', '妙手'], ['doubao', '豆包'],
   ];

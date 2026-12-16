@@ -47,35 +47,22 @@ pub fn scan_stamp() -> String {
         return String::new();
     }
     chrono::DateTime::from_timestamp(t as i64, 0)
-        .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .map(|d| d.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
         .unwrap_or_default()
 }
 
-/// 扫一遍开始菜单/桌面，把新装的 AI 程序并入列表；手工适配过的不覆盖。
-/// 命中一个本机还没装上的内置产品时，写成该产品的本机路径覆盖，不再造重复卡。
-pub fn do_rescan() -> usize {
-    let _guard = cmd_guard();
-    do_rescan_locked()
-}
-
-fn do_rescan_locked() -> usize {
-    // 启动/重新扫描与盘点共用注册表、PATH 和安装根探测，不能只有手动盘点才找得到。
-    let skip = reg::local_claimed_names();
-    let list = crate::discover::discover(&skip);
-    let mut kept = Vec::new();
-    let mut adopted = 0usize;
-    for d in list {
-        if reg::adopt_discovered(&d).is_some() {
-            adopted += 1;
-        } else {
-            kept.push(d);
-        }
-    }
-    let n = kept.len() + adopted;
-    if let Err(e) = reg::set_discovered_checked(kept) {
-        crate::inventory::record_commit_error(&e);
-        return 0;
-    }
+// 启动、托盘、旧 action 与扫描按钮走同一条提交路径。慢探测不持有全局命令锁。
+pub fn do_rescan() -> Value {
+    static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _scan = match SCAN.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return err("正在扫描 Agent，请稍候查看结果"),
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+    };
+    let before = crate::installation_watch::fingerprint();
+    let result = crate::inventory::scan();
+    if result["ok"] != true { return result; }
+    crate::installation_watch::completed(before);
     // 顺手抽出各程序真实图标，侧栏要用
     let pairs: Vec<(String, String)> = reg::all_apps()
         .iter()
@@ -89,9 +76,7 @@ fn do_rescan_locked() -> usize {
             .unwrap_or(0),
         std::sync::atomic::Ordering::Relaxed,
     );
-    // 重扫会改写各产品的档案目录判定，档案入口可能因此和换号记录对不上，再对一遍
-    swap::self_check();
-    n
+    result
 }
 
 fn ok(msg: impl Into<String>) -> Value {
@@ -166,8 +151,8 @@ pub async fn add_app(exe: String, name: Option<String>) -> Value {
     let _g = cmd_guard();
     let exe = exe.trim().trim_matches('"').replace('/', "\\");
     let p = Path::new(&exe);
-    if !p.is_file() {
-        return json!({ "ok": false, "msg": format!("找不到这个文件：{}", exe) });
+    if !p.is_absolute() || !p.is_file() || !p.extension().is_some_and(|e| ["exe","cmd","bat"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
+        return err("请选择本机已有的 .exe、.cmd 或 .bat 程序文件");
     }
     let name = name
         .map(|s| s.trim().to_string())
@@ -177,9 +162,16 @@ pub async fn add_app(exe: String, name: Option<String>) -> Value {
     if name.is_empty() {
         return json!({ "ok": false, "msg": "给这个程序起个名字" });
     }
+    if crate::inventory::classifier::maintenance_entry(&name, &exe) {
+        return err("这是安装、卸载或维护程序，请选择应用的主程序");
+    }
     // 这个 exe 属于某个内置产品、但本机原登记路径失效：直接修内置条目，
     // 不再新增一张同名卡（以前会被下面的同名检查挡成“已经在列表里了”）。
-    if let Some(app_id) = reg::adopt_exe_for_candidate(&name, &exe) {
+    reg::invalidate_app_paths();
+    let target = match reg::adopt_exe_for_candidate(&name, &exe) {
+        Ok(id) => id, Err(e) => return err(format!("路径未保存。{e}")),
+    };
+    if let Some(app_id) = target {
         let shown = reg::app_def(&app_id).map(|a| a.name).unwrap_or(app_id.clone());
         return json!({
             "ok": true, "app": app_id,
@@ -193,32 +185,31 @@ pub async fn add_app(exe: String, name: Option<String>) -> Value {
     if let Some(dup) = reg::all_apps_raw()
         .into_iter()
         .find(|a| {
-            reg::exe_name(a).to_lowercase() == base
-                && reg::resolve_exe(a).is_some()
+            reg::resolve_exe(a).is_some_and(|path|
+                crate::discover::norm_path(&path.to_string_lossy()) == crate::discover::norm_path(&exe)
+                || (!crate::discover::generic_exe(&base) && reg::exe_name(a).to_lowercase() == base))
         })
     {
-        return json!({ "ok": false, "msg": format!("「{}」已经在列表里了（{}）", dup.name, dup.id) });
+        let hint = if reg::hidden().contains(&dup.id) { "已隐藏，可在设置 → 高级中恢复" } else { "已在列表中" };
+        return err(format!("「{}」{hint}", dup.name));
+    }
+    if reg::all_apps_raw().iter().any(|a| a.id == reg::custom_id(&name)
+        || crate::discover::norm(&a.name) == crate::discover::norm(&name)) {
+        return err("已有同名程序，但启动文件不同。请确认文件或改用不同的显示名");
     }
     let def = reg::make_custom(&name, &exe);
-    reg::save_custom(&def);
+    if let Err(e) = reg::save_custom(&def) { return err(e); }
     json!({
         "ok": true,
         "app": def.id,
-        "msg": format!(
-            "已加入「{}」——{}",
-            def.name,
-            if def.isolatable { "识别为 Chromium 内核，可以多开隔离" } else { "没认出 Chromium 内核，只能整目录换号" }
-        ),
+        "msg": format!("已将「{}」添加到 Agent 列表", def.name),
     })
 }
 
-/// 一键盘点本机 Agent：三路查安装痕迹 + 与上次快照比对，报新装/卸载/内置路径失效
+/// 兼容旧 IPC 名称，返回统一的产品报告和可审核线索。
 #[tauri::command]
 pub async fn scan_inventory() -> Value {
-    tauri::async_runtime::spawn_blocking(|| {
-        let _guard = cmd_guard();
-        crate::inventory::scan()
-    }).await
+    tauri::async_runtime::spawn_blocking(do_rescan).await
         .unwrap_or_else(|_| json!({"ok":false,"msg":"程序盘点任务异常结束，上次记录未删除"}))
 }
 
@@ -296,11 +287,17 @@ pub fn get_key_plain(site: String, id: String) -> String {
 /// 逐账号数档案文件（identity::inspect，实测 250-300ms）、EnumWindows——以前是同步命令，
 /// 全部跑在主线程上，前端每 4 秒 invoke 一次，滚动/缩放正好撞上就被卡住几百毫秒。
 #[tauri::command]
-pub async fn get_state(state_ref: tauri::State<'_, AppState>, home_only: Option<bool>) -> Result<Value, String> {
+pub async fn get_state(state_ref: tauri::State<'_, AppState>, home_only: Option<bool>, with_icons: Option<bool>) -> Result<Value, String> {
+    // 这一条只在窗口可见时每 4 秒来一次，正好当"界面还活着"的心跳：
+    // 用量采集靠它决定是 3 分钟一轮（可见）还是 10 分钟一轮（收托盘）。
+    crate::usage_dashboard::note_ui_activity();
     let proxy = state_ref.proxy.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if home_only == Some(true) { state::home_state(&proxy) } else { state::build_state(&proxy) }
-    }).await.map_err(|e| e.to_string())
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        if home_only == Some(true) { state::home_state_with(&proxy, with_icons.unwrap_or(false)) }
+        else { state::build_state(&proxy) }
+    }).await.map_err(|e| e.to_string());
+    if let Ok(value) = &out { state::note_payload_size(value); }
+    out
 }
 
 #[tauri::command]
@@ -322,6 +319,8 @@ pub fn startup_painted(elapsed_ms: u32) {
 
 #[tauri::command]
 pub async fn usage_dashboard(force: Option<bool>) -> Result<Value, String> {
+    // 用量页开着时它每 30 秒来要一次：这时才值得回到 60 秒一轮的采集节奏。
+    crate::usage_dashboard::note_dashboard_asked();
     tauri::async_runtime::spawn_blocking(move || crate::usage_dashboard::snapshot(force.unwrap_or(false)))
         .await.map_err(|_| "本地用量采集未完成，请重新刷新".to_string())
 }
@@ -358,7 +357,9 @@ pub fn spawn_refresh_all(app: &tauri::AppHandle) -> bool {
             return false;
         }
     }
-    // 清单先摊平：只有"有账号卡、而且这个产品有读数通道"的才排进去
+    // 清单先摊平：只有"有账号卡、而且这个产品有读数通道"的才排进去。
+    // 账号卡隐藏是总开关（她 2026-12-05）：隐藏的号连读都别读——首页那一轮全量刷新
+    // 不该去碰被藏起来的账号，读到失败还会把红字挂在首页日志里。
     let mut jobs: Vec<(String, String, String)> = Vec::new();
     for a in reg::all_apps() {
         if reg::resolve_exe(&a).is_none() {
@@ -368,6 +369,9 @@ pub fn spawn_refresh_all(app: &tauri::AppHandle) -> bool {
             continue;
         }
         for m in reg::load_instances(&a.id) {
+            if m["hidden"].as_bool() == Some(true) {
+                continue;
+            }
             let n = m["name"].as_str().unwrap_or("").to_string();
             if !n.is_empty() {
                 jobs.push((a.id.clone(), a.name.clone(), n));
@@ -440,7 +444,10 @@ pub async fn action(
     if crate::qoder_account::supports(payload["app"].as_str().unwrap_or("")) ||
         crate::antigravity::onboarding_action(&payload) || matches!(payload["action"].as_str().unwrap_or(""),
         "key_group_update" | "key_probe_once" | "key_catalog_check" | "group_models" | "key_probe_cancel"
-        | "discovery_view" | "discovery_decide" | "discovery_rules" | "rescan" | "plan_fetch" | "launch_and_sync" | "plans_login_open" | "plans_jar_park" | "relay_detect" | "relay_probe" | "relay_claim" | "relay_login_open" | "relay_capture_token" | "relay_setup" | "relay_setup_progress" | "profile_open" | "profile_create" | "profile_start_account") {
+        | "discovery_view" | "discovery_decide" | "discovery_rules" | "discovery_roots" | "rescan" | "plan_fetch" | "launch_and_sync" | "plans_login_open" | "plans_jar_park" | "relay_detect" | "relay_probe" | "relay_claim" | "relay_login_open" | "relay_capture_token" | "relay_setup" | "relay_setup_progress" | "profile_open" | "profile_create" | "profile_start_account"
+        // 登录后的那条轮询现在会真到官网认一次人（妙手：认不出 userId 就不算登进来），
+        // 最坏等一个连接超时。4 秒一轮压在异步执行线程上会把别的 action 一起拖住。
+        | "web_session") {
         // 网络/盘点等待不占用异步执行线程；窗口可继续响应。
         return tauri::async_runtime::spawn_blocking(move || service_action(&handle, &payload))
             .await
@@ -455,7 +462,8 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
     use tauri::Manager;
     let state_ref = handle.state::<AppState>();
     let act = payload["action"].as_str().unwrap_or("").to_string();
-    if matches!(act.as_str(), "discovery_view" | "discovery_decide" | "discovery_rules") {
+    if act == "rescan" { return Ok(do_rescan()); }
+    if matches!(act.as_str(), "discovery_view" | "discovery_decide" | "discovery_rules" | "discovery_roots") {
         let _guard = cmd_guard();
         return Ok(crate::inventory::handle_action(payload).unwrap_or_else(|| err("未知程序审核动作")));
     }
@@ -529,6 +537,13 @@ pub(crate) fn lock_free_action(act: &str, app_id: &str, payload: &Value) -> bool
     let xiaoai_read = crate::machine::xiaoai::supports(app_id) && xiaoai_read_action(act);
     xiaoai_read
         || matches!(act, "profile_open" | "profile_create" | "profile_start_account")
+        // Trae 浏览器授权：要等用户到浏览器里登录（最长 10 分钟），持着全局锁整台驾驶舱就点不动。
+        // apply 也要在这条路上——它内部走 profile_windows::card_dir，而那里会再拿一次 cmd_guard。
+        || act.starts_with("trae_oauth_")
+        // 官方登录（浏览器）：要开 WebView2 窗口、等用户到官网登录、联网读账号与额度，
+        // 一条都可能等十几秒；apply 里还会走 authpack::restore（写客户端登录文件），
+        // 持着全局锁就是整台驾驶舱点不动。
+        || act.starts_with("browser_login_")
         || crate::antigravity::onboarding_action(payload)
         || act.starts_with("chatgpt_") || act.starts_with("zcproxy_")
         || app_id == "zcode"
@@ -559,6 +574,10 @@ pub(crate) fn lock_free_action(act: &str, app_id: &str, payload: &Value) -> bool
                 | "relay_setup" | "relay_setup_progress"
                 // 「打开客户端并等它同步额度」最坏要等 90 秒：持着全局锁就是整个驾驶舱点不动
                 | "launch_and_sync"
+                // 问一句「官网上登录上了没有」现在要真到官网认一次人（妙手：认不出 userId
+                // 就不算登进来），最坏等一个连接超时。它只读、不落盘任何状态，别压着全局锁
+                // ——4 秒一轮的轮询压住锁，界面就整片点不动。
+                | "web_session"
         )
 }
 
@@ -568,6 +587,45 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
         return match procs::profile_windows::open(app_id, name, act) {
             Ok(msg) => ok(msg), Err(msg) => err(msg),
         };
+    }
+    // Trae CN 浏览器授权登录：起本地回环、把浏览器送到授权页，回调带回 token。
+    // 不走客户端登录态，所以不会把默认档案里原来那个号踢下线（2026-12-14 用户要求）。
+    if crate::trae_auth::is_action(act) {
+        let mut v = match act {
+            "trae_oauth_start" => match crate::trae_auth::start(
+                payload["enterprise"].as_bool().unwrap_or(false),
+            ) {
+                Ok(v) => v,
+                Err(msg) => return err(msg),
+            },
+            "trae_oauth_status" | "trae_oauth_cancel" => crate::trae_auth::status(
+                payload["flow_id"].as_str().unwrap_or(""),
+                act == "trae_oauth_cancel",
+            ),
+            "trae_oauth_apply" => match crate::trae_auth::apply(
+                payload["flow_id"].as_str().unwrap_or(""),
+                name,
+            ) {
+                Ok(v) => v,
+                Err(msg) => return err(msg),
+            },
+            _ => return err("未知的 Trae 登录动作"),
+        };
+        if let Some(o) = v.as_object_mut() {
+            o.insert("ok".into(), json!(true));
+        }
+        return v;
+    }
+    // 官方登录（浏览器）：驾驶舱自己的 WebView2 窗口登官网，从 cookie 罐里取回登录态。
+    if crate::weblogin::is_action(act) {
+        let mut v = match crate::weblogin::handle(act, payload, name) {
+            Ok(v) => v,
+            Err(msg) => return err(msg),
+        };
+        if let Some(o) = v.as_object_mut() {
+            o.insert("ok".into(), json!(true));
+        }
+        return v;
     }
     if app_id == crate::zcode::APP {
         let mut request = payload.clone(); request["app"] = json!(app_id); request["name"] = json!(name);
@@ -586,6 +644,9 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
         Some(a) => a,
         None => return err("未选择 Agent：这一步是针对某个 Agent 的账号的，先在左边选中它"),
     };
+    if !crate::agent_capabilities::allows_action(&app,act) {
+        return err("此程序目前仅支持启动，账号和登录请在原程序内管理");
+    }
     let meta = reg::find_instance(app_id, name);
 
     match act {
@@ -1045,7 +1106,7 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
                     .and_then(|s| s["instance"].as_str())
                     == Some(name);
             if program_level {
-                pids = procs::program_pids(&reg::exe_name(&app).to_lowercase(), &snap);
+                pids = procs::program_pids_app(&app, &snap);
             }
             if pids.is_empty() {
                 return err("该实例没有运行中的窗口（整个程序级结束请用进程表「结束全部」）");
@@ -1446,12 +1507,29 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             // Qoder 系例外：登录态存在 %APPDATA%\QoderCN，实例目录空着时按目录读只会报"没登录过"，
             // 这时回落读本机当前登录，由下面的 userId 校验决定能不能写进这张卡。
             let data_dir = meta["data_dir"].as_str().unwrap_or("").to_string();
-            let from_default = !matches!(store, "workbuddy" | "workbuddy-intl")
+            let from_default = !matches!(store, "workbuddy" | "workbuddy-intl" | "trae-cn")
                 && crate::local_quota::falls_back_to_default(store, &data_dir);
             let q = match crate::local_quota::fetch_for_instance(store, app_id, &meta) {
                 Ok(q) => q,
                 Err(e) => return err(e),
             };
+            // Trae CN 按卡读（独立窗口/卡存登录态/默认档案仅 uid 匹配），读回来的
+            // 一定是这张卡自己的号——不走下面那套"本机登着谁"的串号改绑弹窗。
+            if store == "trae-cn" {
+                let fresh = crate::local_quota::apply(&meta, &q);
+                reg::save_instance(app_id, &fresh);
+                let seat_note = q.groups.iter()
+                    .find(|g| g["unit"].as_str() == Some("CNY"))
+                    .map(|g| format!("\n席位额度：剩 ¥{} / ¥{}（{}重置）",
+                        gfmt_opt(g["left"].as_f64()), gfmt_opt(g["total"].as_f64()),
+                        g["items"][0]["expires_on"].as_str().unwrap_or("")))
+                    .unwrap_or_default();
+                return ok(format!(
+                    "读到「{}」：剩 {} / {} {}，到期 {}{}\n来源：这张卡自己的登录态（与本机此刻登着谁无关）",
+                    q.account, gfmt_opt(q.left), gfmt_opt(q.total), q.unit(),
+                    if q.expires_on.is_empty() { "未给出" } else { &q.expires_on },
+                    seat_note));
+            }
             // 只统计"已用"的产品：读的是这个账号自己档案目录里的那份库（换号产品各账号各一份），
             // 记累计消耗，不动手填的剩余额度
             if q.is_usage_only() {
@@ -1789,11 +1867,23 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             // 结束客户端（整个程序树：这类产品本来就不能多开）。
             // Electron 退出是异步的，进程树常常还要驻留一两秒，不等干净就写会被它覆盖回去，
             // 所以这里轮询到真没了指信号再去写文件（restore 自己还会再确认一遍）。
-            let exe_lower = reg::exe_name(&app).to_lowercase();
+            //
+            // Trae CN 例外（2026-12-14）：它能多开，各号在自己的 `--user-data-dir` 窗口里跑。
+            // 换号只该动**默认窗口**（不带 --user-data-dir 的那批进程）——把独立窗口一起杀了，
+            // 用户正开着的别的号就全断了。
+            let targets = |snap: &std::collections::HashMap<u32, procs::ProcInfo>| -> Vec<u32> {
+                let all = procs::program_pids_app(&app, snap);
+                if app_id != "traework-cn" {
+                    return all;
+                }
+                all.into_iter()
+                    .filter(|pid| snap.get(pid).is_some_and(|p| p.profile.is_none()))
+                    .collect()
+            };
             let mut killed = 0usize;
             let mut left: Vec<u32> = Vec::new();
             for i in 0..12 {
-                left = procs::program_pids(&exe_lower, &procs::snapshot_fresh());
+                left = targets(&procs::snapshot_fresh());
                 killed = killed.max(left.len());
                 if left.is_empty() {
                     break;
@@ -2354,20 +2444,6 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
             json!({ "ok": good, "msg": msg, "models": ids })
         }
 
-        "rescan" => {
-            let n = do_rescan_locked();
-            let discovery = crate::inventory::discovery_view();
-            let pending = discovery["counts"]["pending"].as_u64().unwrap_or(0);
-            let warning = if discovery["ok"].as_bool() == Some(false) {
-                discovery["msg"].as_str().unwrap_or("发现记录不可用")
-            } else { discovery["probe_error"].as_str().unwrap_or("") };
-            let rules_warning = discovery["rules_error"].as_str().unwrap_or("");
-            json!({"ok":warning.is_empty() && rules_warning.is_empty(),"discovery":discovery,
-                "msg":if warning.is_empty() && rules_warning.is_empty() {
-                    format!("已重新扫描：识别/收录 {n} 个 AI 程序；{pending} 个待确认，可在设置 → 高级 → 程序发现与审核查看")
-                } else { format!("扫描保留了上次记录：{warning} {rules_warning}") }})
-        }
-
         // ===== 每日签到 =====
         // view 用缓存（界面 4 秒一轮不能每次都打六家接口），refresh 才真去查
         "checkin_view" => crate::checkin::view(),
@@ -2393,9 +2469,6 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
         // 同步等会把整条命令锁占住，界面上别的按钮全得排队。
         "checkin_login_claim" => {
             let store = payload["store"].as_str().unwrap_or("");
-            if store == "workbuddy-intl" {
-                return Some(err(crate::checkin::INTL_REMINDER));
-            }
             let acct = payload["account"].as_str().unwrap_or("");
             // 这一组动作不挂某个"当前选中产品"（app_free 里没有 app_id），
             // 所以 app id 必须由界面显式带上：store 名与 app id 不是一回事
@@ -2417,7 +2490,7 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
             };
             // 已经在跑就不重复起（重复起会把已有窗口抢到前台，看着像"点了好几次才开"）
             let snap = crate::procs::snapshot_fresh();
-            let live = crate::procs::program_pids(&reg::exe_name(&app).to_lowercase(), &snap);
+            let live = crate::procs::program_pids_app(&app, &snap);
             let launched = if live.is_empty() {
                 let r = crate::procs::launch_default_app(&app, &exe).map(|_| ());
                 match r {
@@ -2803,7 +2876,7 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
             }
         }
 
-        // ── WorkBuddy 国内版 / 国际版（见 wbproxy.rs）──
+        // ── WorkBuddy 国内版 / WorkBuddy AI（见 wbproxy.rs）──
         "wproxy_status" => ok(crate::wbproxy::view().to_string()),
 
         // 首次：从本机 agenthub 读一次解密密钥，存进保管箱（DPAPI）
@@ -3133,23 +3206,32 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
         }
 
         "key_upsert" => {
+            let started = std::time::Instant::now();
             let (o, m, sid) = keys::upsert_site(&payload["item"]);
-            if o {
-                // 带上最终站点 id：同名站会被并进来，前端只有拿到它才能确定往哪个站里加 key
-                json!({ "ok": true, "msg": m, "site": sid })
+            let out = if o {
+                // 带上最终站点 id 与落盘后的站点对象：同名站/同地址站会被并进来，
+                // 前端拿它立刻重画，不必等下一趟整页状态刷新（保存关窗慢的直接原因）
+                json!({ "ok": true, "msg": m, "site": sid,
+                        "site_obj": keys::site_view(&sid) })
             } else {
                 err(m)
-            }
+            };
+            crate::lifecycle::note_slow("保存站点", started.elapsed().as_millis());
+            out
         }
 
         "key_upsert_key" => {
+            let started = std::time::Instant::now();
             let site = payload["site"].as_str().unwrap_or("").to_string();
             let (o, m, kid) = keys::upsert_key(&site, &payload["item"]);
-            if o {
-                json!({ "ok": true, "msg": m, "id": kid })
+            let out = if o {
+                json!({ "ok": true, "msg": m, "id": kid,
+                        "site_obj": keys::site_view(&site) })
             } else {
                 err(m)
-            }
+            };
+            crate::lifecycle::note_slow("保存密钥", started.elapsed().as_millis());
+            out
         }
 
         "key_delete" => {
@@ -3695,9 +3777,13 @@ fn app_free(act: &str, payload: &Value, st: &AppState) -> Option<Value> {
         // 积分/用量/时间就该都在"。
         "web_session" => {
             let aid = payload["app"].as_str().unwrap_or("").to_string();
+            let meta = slot_meta_for(&aid, payload);
+            // 窗口已经被她关掉：不再问官网，直接告诉她"这扇窗没了"，前端轮询当场收尾
+            let open = crate::webquota::login_window_open(&aid, &meta);
             json!({
                 "ok": true,
-                "signed_in": crate::webquota::has_session(&aid, &slot_meta_for(&aid, payload)),
+                "signed_in": open && crate::webquota::has_session(&aid, &meta),
+                "closed": !open,
             })
         }
 
@@ -3832,7 +3918,7 @@ fn profile_facts(app_id: &str, dir: &Path, name: Option<&str>) -> Value {
 ///   * **迁移联接**（整个家目录搬去 D 盘，C 侧留个 junction 当入口，见 2026-11-22 的
 ///     搬迁）：它指的就是原始档案本身，程序也一直从这个路径打开，接管完全成立。
 /// 早先一律按"是 junction 就等于被换号接管"处理，D 盘迁移之后新增这类产品的账号
-/// 全被挡在门外（WorkBuddy 国际版就是这么报「没有可接管的目录」的）。
+/// 全被挡在门外（WorkBuddy AI就是这么报「没有可接管的目录」的）。
 fn seedable_archive(p: &Path) -> bool {
     p.is_dir()
         && (!crate::registry::is_reparse_point(p) || crate::registry::is_relocation_link(p))
@@ -4055,7 +4141,7 @@ mod tests {
     }
 
     /// 迁移联接（C 盘家目录 → D 盘真实目录）指的是原始档案本身，必须还能被接管；
-    /// 只有「换号入口」那种指向 instances/ 的联接才该被挡。WorkBuddy 国际版 12-01
+    /// 只有「换号入口」那种指向 instances/ 的联接才该被挡。WorkBuddy AI 12-01
     /// 报「没有可接管的目录」就是这条判据把迁移联接一起判死了。
     #[test]
     fn seedable_archive_accepts_relocation_link() {

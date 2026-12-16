@@ -2,7 +2,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const http=require('node:http');
-const {chromium}=require('playwright');
+const {firefox}=require('playwright');
 const root=path.resolve(__dirname,'..');
 
 /* The supplier page keeps UI state in localStorage, so the harness needs a real
@@ -14,11 +14,17 @@ const server=http.createServer((req,res)=>{res.setHeader('Content-Type','text/ht
    (模型反代 → 供应商 → 详情). The Agent page panel only points there. */
 
 (async()=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});
+  const browser=await firefox.launch({ headless: true });
   try{
     const page=await browser.newPage({viewport:{width:1280,height:1000}});
     const errors=[];page.on('pageerror',e=>errors.push(e.message));
     await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+    // 引导遮罩和到期提醒弹窗都会盖住整页、吃掉点击：这个用例验网关页，两者都不验
+    await page.addInitScript(() => {
+      localStorage.setItem('cockpit-toured', '1');
+      const d = new Date(), p = n => String(n).padStart(2, '0');
+      localStorage.setItem('ac.expiringWarnedOn', [d.getFullYear(), p(d.getMonth() + 1), p(d.getDate())].join('-'));
+    });
     await page.goto('http://127.0.0.1:'+server.address().port+'/',{waitUntil:'domcontentloaded'});
     for(const file of ['styles.css','client-connect.css','gateway-provider.css','gateway-suppliers.css'])
       await page.addStyleTag({path:path.join(root,'ui',file)});
@@ -81,64 +87,69 @@ const server=http.createServer((req,res)=>{res.setHeader('Content-Type','text/ht
     });
     const panel=page.locator('#suppliers');
     await panel.locator('.gateway-supplier-row').click();
-    await panel.getByLabel('设置模型',{exact:true}).waitFor();
-    await panel.getByLabel('接入密钥',{exact:true}).selectOption({index:1});
-    await panel.getByLabel('设置模型',{exact:true}).waitFor();
+    await page.getByLabel('设置模型',{exact:true}).waitFor();
+    await page.getByLabel('接入密钥',{exact:true}).selectOption({index:1});
+    await page.getByLabel('设置模型',{exact:true}).waitFor();
 
     for(const label of ['图片输入','上下文窗口','最大输出','压缩阈值','推理思考','每个账号的并发上限','价格倍率'])
-      assert.ok(await panel.getByLabel(label,{exact:true}).isVisible(),label+' must be present');
+      assert.ok(await page.getByLabel(label,{exact:true}).isVisible(),label+' must be present');
 
-    await panel.getByLabel('上下文窗口',{exact:true}).fill('1M');
-    await panel.getByLabel('最大输出',{exact:true}).fill('128K');
-    await panel.getByLabel('压缩阈值',{exact:true}).fill('500k');
-    await panel.getByRole('button',{name:'保存模型设置',exact:true}).click();
+    await page.getByLabel('上下文窗口',{exact:true}).fill('1M');
+    await page.getByLabel('最大输出',{exact:true}).fill('128K');
+    await page.getByLabel('压缩阈值',{exact:true}).fill('500k');
+    await page.getByRole('button',{name:'保存模型设置',exact:true}).click();
     await page.waitForFunction(()=>calls.some(c=>c.op==='save_policy'));
     assert.deepEqual(await page.evaluate(()=>calls.find(c=>c.op==='save_policy').policy),
       {context_window:1000000,max_output_tokens:128000,auto_compact_token_limit:500000});
 
-    await panel.getByLabel('上下文窗口',{exact:true}).fill('n/a');
-    await panel.getByRole('button',{name:'保存模型设置',exact:true}).click();
+    await page.getByLabel('上下文窗口',{exact:true}).fill('n/a');
+    await page.getByRole('button',{name:'保存模型设置',exact:true}).click();
     assert.equal(await page.evaluate(()=>calls.filter(c=>c.op==='save_policy').length),1,'invalid tokens must never be submitted');
 
-    await panel.getByLabel('上下文窗口',{exact:true}).fill('400K');
+    await page.getByLabel('上下文窗口',{exact:true}).fill('400K');
     await page.evaluate(()=>window.page.paint());
-    assert.equal(await panel.getByLabel('上下文窗口',{exact:true}).inputValue(),'400K','polling must preserve model draft');
+    assert.equal(await page.getByLabel('上下文窗口',{exact:true}).inputValue(),'400K','polling must preserve model draft');
 
-    await panel.getByLabel('推理思考',{exact:true}).selectOption('high');
-    await panel.getByRole('button',{name:'保存模型设置',exact:true}).click();
+    await page.getByLabel('推理思考',{exact:true}).selectOption('high');
+    await page.getByRole('button',{name:'保存模型设置',exact:true}).click();
     await page.waitForFunction(()=>calls.some(c=>c.op==='save_policy'&&c.policy.reasoning==='high'));
-    await panel.getByLabel('推理思考',{exact:true}).selectOption('off');
-    await panel.getByRole('button',{name:'保存模型设置',exact:true}).click();
+    await page.getByLabel('推理思考',{exact:true}).selectOption('off');
+    await page.getByRole('button',{name:'保存模型设置',exact:true}).click();
     await page.waitForFunction(()=>calls.some(c=>c.op==='save_policy'&&c.policy.reasoning==='off'));
 
-    await panel.getByLabel('设置模型',{exact:true}).selectOption('opencode/text');
-    assert.equal(await panel.getByLabel('图片输入',{exact:true}).locator('option[value="native"]').count(),0,'text bridges cannot advertise native images');
-    await panel.getByLabel('图片输入',{exact:true}).selectOption('describe');
-    assert.equal(await panel.getByLabel('视觉模型',{exact:true}).inputValue(),'trae/eye');
-    await panel.getByRole('button',{name:'保存模型设置',exact:true}).click();
+    await page.getByLabel('设置模型',{exact:true}).selectOption('opencode/text');
+    assert.equal(await page.getByLabel('图片输入',{exact:true}).locator('option[value="native"]').count(),0,'text bridges cannot advertise native images');
+    await page.getByLabel('图片输入',{exact:true}).selectOption('describe');
+    assert.equal(await page.getByLabel('视觉模型',{exact:true}).inputValue(),'trae/eye');
+    await page.getByRole('button',{name:'保存模型设置',exact:true}).click();
     await page.waitForFunction(()=>calls.some(c=>c.op==='save_policy'&&c.model==='opencode/text'));
     assert.deepEqual(await page.evaluate(()=>calls.find(c=>c.op==='save_policy'&&c.model==='opencode/text').policy.image),{mode:'describe',model:'trae/eye'});
 
-    await panel.getByLabel('设置模型',{exact:true}).selectOption('trae/eye');
-    await panel.getByLabel('每个账号的并发上限',{exact:true}).fill('2');
-    await panel.getByLabel('同时使用的账号数',{exact:true}).fill('1');
-    await panel.getByLabel('每个账号每分钟请求数',{exact:true}).fill('30');
-    await panel.getByLabel('每个账号的排队上限',{exact:true}).fill('8');
-    await panel.getByLabel('排队等待（秒）',{exact:true}).fill('20');
-    await panel.getByLabel('添加备用',{exact:true}).selectOption('opencode/text');
-    await panel.getByLabel('添加备用',{exact:true}).selectOption('pool:backup');
-    await panel.getByRole('button',{name:'上移',exact:true}).nth(1).click();
-    await panel.getByLabel('备用优先级',{exact:true}).selectOption('cheapest');
-    await panel.getByLabel('价格倍率',{exact:true}).fill('0.8');
-    await panel.getByLabel('把此来源的模型视为对我免费',{exact:true}).check();
-    await panel.getByRole('button',{name:'添加时段',exact:true}).click();
-    await panel.getByLabel('时段倍率',{exact:true}).fill('1.5');
-    await panel.getByLabel('周日',{exact:true}).check();
-    await panel.getByRole('button',{name:'保存供应商设置',exact:true}).click();
+    await page.getByLabel('设置模型',{exact:true}).selectOption('trae/eye');
+    await page.getByLabel('每个账号的并发上限',{exact:true}).fill('2');
+    await page.getByLabel('同时使用的账号数',{exact:true}).fill('1');
+    await page.getByLabel('每个账号每分钟请求数',{exact:true}).fill('30');
+    await page.getByLabel('每个账号的排队上限',{exact:true}).fill('8');
+    await page.getByLabel('排队等待（秒）',{exact:true}).fill('20');
+    await page.getByLabel('添加备用',{exact:true}).selectOption('opencode/text');
+    await page.getByLabel('添加备用',{exact:true}).selectOption('pool:backup');
+    await page.getByRole('button',{name:'上移',exact:true}).nth(1).click();
+    await page.getByLabel('备用优先级',{exact:true}).selectOption('cheapest');
+    await page.getByLabel('价格倍率',{exact:true}).fill('0.8');
+    await page.getByLabel('把此来源的模型视为对我免费',{exact:true}).check();
+    await page.getByRole('button',{name:'添加时段',exact:true}).click();
+    await page.getByLabel('时段倍率',{exact:true}).fill('1.5');
+    await page.getByLabel('周日',{exact:true}).check();
+    await page.getByRole('button',{name:'保存供应商设置',exact:true}).click();
     await page.waitForFunction(()=>calls.some(c=>c.op==='save_provider'&&c.scope==='provider'));
     const rule=await page.evaluate(()=>calls.find(c=>c.op==='save_provider'&&c.scope==='provider').settings);
     assert.deepEqual(rule,{concurrency:2,accounts:1,rpm:30,queue_limit:8,queue_wait:20,fallbacks:['pool:backup','opencode/text'],
       order:'cheapest',multiplier:0.8,free:true,periods:[{start:'22:00',end:'06:00',factor:1.5,days:[7]}]});
+
+    // v2.5.0 把供应商设置改成了 <dialog>：不关掉它，后面的 #pricing 全被它挡住。
+    // 这段从 v2.5.0 起就没跟上（测试最后更新在 v2.4.0），跟换浏览器无关。
+    await page.locator('dialog.gateway-supplier-settings').getByRole('button',{name:'关闭',exact:true}).click();
+    await page.waitForFunction(()=>!document.querySelector('dialog.gateway-supplier-settings[open]'));
 
     await page.evaluate(()=>{
       window.pricing=gatewayProvider.create((op,fields)=>window.__TAURI__.core.invoke('client_gateway',{op,...fields}));

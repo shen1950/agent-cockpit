@@ -742,13 +742,18 @@ def aggregate(records, source, source_key, files, errors=0):
                 first_content_records=sum(r.get("first_content_ms") is not None for r in unique.values()),
                 usage_records=sum(bool(r.get("usage_recorded")) for r in unique.values()),
                 has_usage=any(r.get("usage_recorded") or r["estimated_tokens"] > 0 for r in unique.values()),
+                # 注意：null 不能省。`request_duration_ms` / `first_content_ms` /
+                # `observed_output_tokens` 这几个"没记录"的字段必须带着显式 null 出去——
+                # Rust 和 tests/usage-machine.test.py 都按"键在、值为 null"来区分
+                # 「没测到」与「字段不存在」，省掉键会被当成另一种含义。
+                # 2026-12-07 试过只省 null（记录体积能小 15.5%），因为踩到这条契约已回退。
                 _records=[{k: v for k, v in r.items() if k not in METRICS or v != 0 or k in ("cache_read_tokens", "uncached_input_tokens")}
                           for r in unique.values()],
                 requests_basis="模型用量记录数；日志事件未必与 HTTP 请求或用户轮次一一对应")
 
 
 SOURCES = {"codex": "本机 Codex 会话日志", "claude": "本机 Claude Code 会话日志",
-           "workbuddy": "本机 WorkBuddy 会话日志", "workbuddy-intl": "本机 WorkBuddy 国际版会话日志",
+           "workbuddy": "本机 WorkBuddy 会话日志", "workbuddy-intl": "本机 WorkBuddy AI会话日志",
            "zcode": "本机 ZCode model_usage 请求库", "opencode": "本机 OpenCode 请求库",
            "minimax": "本机 MiniMax 会话日志", "marvis": "本机 Marvis 日用量库",
            "astudio": "本机 AStudio 逐轮计费报告",

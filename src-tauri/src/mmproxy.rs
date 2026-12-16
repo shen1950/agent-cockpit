@@ -102,7 +102,7 @@ pub fn auth_files(root: &Path) -> Vec<PathBuf> {
     out.into_iter().map(|(_, p)| p).collect()
 }
 
-fn read_cred_at(path: &Path) -> Option<Cred> {
+pub(crate) fn read_cred_at(path: &Path) -> Option<Cred> {
     let text = std::fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     let records = v["records"].as_object()?;

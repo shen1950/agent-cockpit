@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const {chromium} = require('playwright');
+const { chromium } = require('playwright');
+const launchChromium = require('./chromium-guard.cjs');
 const root = path.resolve(__dirname, '../ui');
 const evidence = path.resolve(__dirname, '../.agent-sync/gateway-route-evidence');
 const server = http.createServer((req, res) => {
@@ -20,11 +21,15 @@ const server = http.createServer((req, res) => {
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   let browser;
   try {
-    browser = await chromium.launch({channel:'chrome',headless:true});
+    browser = await launchChromium(chromium, 'gateway-routes', { headless: true });
     const page = await browser.newPage({viewport:{width:1360,height:1000}});
     const errors=[];
     page.on('pageerror', e => errors.push(e.message));
-    await page.addInitScript(() => localStorage.setItem('cockpit-toured','1'));
+    await page.addInitScript(() => {
+      localStorage.setItem('cockpit-toured', '1');
+      const d = new Date(), p = n => String(n).padStart(2, '0');
+      localStorage.setItem('ac.expiringWarnedOn', [d.getFullYear(), p(d.getMonth() + 1), p(d.getDate())].join('-'));
+    });
     await page.goto(`http://127.0.0.1:${server.address().port}`, {waitUntil:'networkidle'});
     await page.waitForFunction(() => typeof S !== 'undefined' && S.data && !S.busy);
     await page.evaluate(() => {
@@ -60,6 +65,12 @@ const server = http.createServer((req, res) => {
     const panel=page.locator('#proxy-gateway-client');
     // 接入面板已不再有「高级模型设置」折叠块（上下文窗口等策略在供应商详情里），
     // 草稿保留改用「接入模型」选择器：选完失焦，轮询渲染不得重建节点或重置选择。
+    // 这个 select 在 state.busy 时是 disabled 的：切完 Agent 要等读取结束再点，
+    // 否则换个渲染快慢不同的引擎就会卡在「等它变 enabled」上（跟引擎无关的时序问题）
+    await page.waitForFunction(() => {
+      const s = document.querySelector('#proxy-gateway-client select[aria-label="接入模型"]');
+      return s && !s.disabled && [...s.options].some(o => o.value === 'trae/vision-fixture');
+    });
     await panel.getByLabel('接入模型',{exact:true}).selectOption('trae/vision-fixture');
     // Moving focus away permits the normal page poll path, which must preserve the selection and node.
     await panel.getByRole('heading',{name:'接入本地网关'}).click();

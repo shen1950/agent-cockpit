@@ -329,6 +329,22 @@ export function createKeyTools({ el, btn, getSite, invoke, toast, reload, onKeys
     let group = preferredGroup ?? saved(`models:${site.id}`).group ?? keyGroups(site).find((item) => item.keys.length)?.name ?? '';
     let activeRequest = '';
     let revision = 0;
+    /* 已拿到的目录单独存一份，不靠站点对象带着走。
+       4 秒轮询会把站点换成新对象（get_state 每轮重新反序列化），刚写进旧对象的目录
+       随之丢失——表现就是「第一次点获取模型没反应，等一会儿又回到没获取过，
+       必须按第二次」（她 2026-12-06 实测）。这里按「组＋密钥＋接入点＋协议」存，
+       换对象也不丢；下一轮轮询拿到真值再由它盖回来。 */
+    const fetched = new Map();
+    const catalogKey = (entry) => [text(entry.group), text(entry.key_id), text(entry.base), text(entry.format)].join('\u0001');
+    const rememberCatalog = (entry) => { if (entry) fetched.set(catalogKey(entry), entry); };
+    const mergeCatalogs = (base) => {
+      const list = (base || []).filter(Boolean);
+      const seen = new Set(list.map(catalogKey));
+      for (const entry of fetched.values()) {
+        if (!seen.has(catalogKey(entry))) { list.push(entry); seen.add(catalogKey(entry)); }
+      }
+      return list;
+    };
     const view = shell(`模型目录 · ${site.name || '本站'}`, 'key-model-dialog', () => { revision += 1; cancel(activeRequest); });
     const navigation = el('div', { class: 'key-model-groups', role: 'navigation', aria: { label: '按分组查看模型' } });
     const detail = el('div', { class: 'key-model-detail' });
@@ -336,7 +352,13 @@ export function createKeyTools({ el, btn, getSite, invoke, toast, reload, onKeys
     view.body.appendChild(layout);
     function refresh() {
       if (!view.alive()) return;
-      site = currentSite(site);
+      const fresh = currentSite(site);
+      // 轮询换来的新对象要先接住已有目录，再换过去（否则刚取到的目录当场蒸发）
+      if (fresh && fresh !== site) {
+        fresh.group_model_catalogs = mergeCatalogs(fresh.group_model_catalogs);
+        for (const entry of fresh.group_model_catalogs || []) rememberCatalog(entry);
+      }
+      site = fresh || site;
       const groups = keyGroups(site);
       if (!groups.some((item) => item.name === group)) group = groups[0]?.name || '';
       navigation.replaceChildren();
@@ -348,7 +370,7 @@ export function createKeyTools({ el, btn, getSite, invoke, toast, reload, onKeys
       navigation.appendChild(filter);
       for (const item of groups) {
         const ids = new Set(item.keys.map((key) => key.id));
-        const count = unique((site.group_model_catalogs || []).filter((catalog) => catalog.group === item.name && ids.has(catalog.key_id)
+        const count = unique(mergeCatalogs(site.group_model_catalogs).filter((catalog) => catalog.group === item.name && ids.has(catalog.key_id)
           && keyEndpoints(site, item.keys.find((key) => key.id === catalog.key_id)).some((base) => base.url === catalog.base && base.format === catalog.format)).flatMap((catalog) => catalog.models || [])).length;
         const pick = btn('', `key-model-group${item.name === group ? ' active' : ''}`, () => {
           revision += 1; cancel(activeRequest); activeRequest = ''; group = item.name; refresh();
@@ -406,6 +428,7 @@ export function createKeyTools({ el, btn, getSite, invoke, toast, reload, onKeys
           // 目录已经落盘：就地写进本地这份站点数据再重画，
           // 不等整页刷新（刷新慢，会让人以为"获取了但列表没变"）。
           if (response.catalog) {
+            rememberCatalog(response.catalog);
             const catalogs = site.group_model_catalogs || (site.group_model_catalogs = []);
             const scope = (entry) => entry.group === response.catalog.group && entry.key_id === response.catalog.key_id
               && entry.base === response.catalog.base && entry.format === response.catalog.format;
@@ -424,7 +447,8 @@ export function createKeyTools({ el, btn, getSite, invoke, toast, reload, onKeys
         const base = keyEndpoints(site, key)[Number(baseSelect.value)];
         // 这一组的模型是**固定显示**的：获取一次就留在这儿，
         // 直到再点一次「获取模型」才刷新或增加（她 2026-11-21 明确要求）。
-        const groupCatalogs = (site.group_model_catalogs || []).filter((catalog) => catalog.group === group);
+        // 目录取「站点那份＋本次会话已拿到的那份」：轮询换掉站点对象时刚取到的目录不丢。
+        const groupCatalogs = mergeCatalogs(site.group_model_catalogs).filter((catalog) => catalog.group === group);
         const models = unique(groupCatalogs.flatMap((catalog) => splitModels(catalog.models)));
         const latest = groupCatalogs.map((catalog) => catalog.checked_at || '').sort().pop() || '';
         const query = search.value.trim().toLowerCase();
@@ -517,10 +541,60 @@ export function createKeyTools({ el, btn, getSite, invoke, toast, reload, onKeys
     refresh();
   }
 
+  /* 「测试」一键化（2026-12-06 她的要求）：不弹窗、不选模型、不选接入点。
+     接入点用这把密钥上次测试过的那个，没有就用第一个可用接入点；
+     只读一次模型目录（跟请求不一样，不产生对话费用），结果写回密钥行的 chip。
+     同一把密钥在途时再点直接忽略，不排队。 */
+  const liveProbes = new Map(); // key.id → { running } | { ok, msg, base, format, elapsed, at }
+  async function testNow(siteInput, keyInput) {
+    const site = currentSite(siteInput);
+    const key = (site.keys || []).find((entry) => entry.id === keyInput?.id) || keyInput;
+    if (!key) return;
+    if (liveProbes.get(key.id)?.running) return;
+    const bases = keyEndpoints(site, key);
+    if (!bases.length) {
+      toast('这个站点还没有接入点——先点「修改站点」把 Base URL 填上', false);
+      return;
+    }
+    const memoryId = `probe:${site.id}:catalog:${key.id}`;
+    const memory = saved(memoryId);
+    const base = bases.find((entry) => endpointSig(entry) === memory.base) || bases[0];
+    remember(memoryId, { id: key.id, base: endpointSig(base) });
+    const request = requestId();
+    liveProbes.set(key.id, { running: true });
+    try { onKeysChanged?.(); } catch { /* 重画失败不影响检测 */ }
+    try {
+      const response = await call({ action: 'key_catalog_check', site: site.id, id: key.id, base: base.url, format: base.format, request_id: request });
+      const ok = response?.ok === true;
+      liveProbes.set(key.id, {
+        ok,
+        msg: text(response?.msg),
+        base: base.url,
+        format: base.format,
+        elapsed: Number.isFinite(response?.elapsed_ms) ? response.elapsed_ms : null,
+        at: text(response?.checked_at),
+      });
+      toast(text(response?.msg) || (ok ? '目录可读' : '未读到模型目录'), ok);
+    } catch (error) {
+      liveProbes.set(key.id, { ok: false, msg: `检测未完成：${error.message || error}`, base: base.url, format: base.format });
+      toast(`检测未完成：${error.message || error}`, false);
+    } finally {
+      try { onKeysChanged?.(); } catch { /* 同上 */ }
+    }
+  }
+
   function probeChip(key) {
+    const live = liveProbes.get(key?.id);
+    if (live?.running) return el('span', { class: 'chip', title: '正在读取模型目录…' }, '检测中…');
+    if (live) {
+      return el('span', {
+        class: `chip ${live.ok ? 'ok' : 'fail'}`,
+        title: [live.msg, live.base, fmtName(live.format), live.elapsed != null ? `${Math.round(live.elapsed)} ms` : '', live.at, '仅代表这一次读取目录'].filter(Boolean).join('\n'),
+      }, live.ok ? '目录可读' : '未读到');
+    }
     const probe = key.last_probe;
     if (!probe) return el('span', { class: 'chip', title: key.last_status ? '旧记录仅检查模型目录，不能证明实际调用成功' : '' }, key.last_status ? '旧目录记录' : '未检测');
     return el('span', { class: `chip ${probe.ok ? 'ok' : 'fail'}`, title: [probe.msg, probe.base, fmtName(probe.format), probe.model, probe.checked_at, '仅代表这一次请求'].filter(Boolean).join('\n') }, probe.ok ? '本次成功' : '本次未成功');
   }
-  return { openProbe, openModels, openGroupManager, groupPicker, probeChip, openGroupEditor, close: () => modal?.close() };
+  return { openProbe, openModels, openGroupManager, groupPicker, probeChip, testNow, openGroupEditor, close: () => modal?.close() };
 }

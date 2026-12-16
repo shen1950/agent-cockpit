@@ -79,6 +79,15 @@ pub fn note(s: &str) {
     write_line("note", s);
 }
 
+/// 慢动作采样：正常保存不该写日志刷屏，只有明显变慢的那几次才留一行。
+/// 保存站点/密钥是用户天天点的动作，2026-12-06 她报「点了半天没动静」，
+/// 留这几行是为了下次复现时能直接看到慢在哪一步（锁等待 / 落盘 / 其它）。
+pub fn note_slow(action: &str, ms: u128) {
+    if ms >= 300 {
+        write_line("slow", &format!("{} 用时 {} ms", action, ms));
+    }
+}
+
 /// panic 从"只印到没人看得见的 stderr"变成"文件里有一行带源位置的记录"。
 /// 装得越早越好，所以放在 main 的第一批语句里。
 pub fn install_panic_hook() {

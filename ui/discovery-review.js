@@ -26,7 +26,20 @@ export function formatCandidateStatus(candidate) {
 }
 
 export function formatSources(sources) {
-  return Array.isArray(sources) && sources.length ? sources.map(value => String(value ?? '')).filter(Boolean).join('、') : '未提供';
+  const labels = { registry: '安装记录', shortcut: '快捷方式', directory: '安装目录', portable: '便携程序',
+    cli: '命令行', path: '环境变量', process: '运行中', package: '应用包', 'package-entry': '应用包入口' };
+  return Array.isArray(sources) && sources.length ? sources.map(value => Object.hasOwn(labels, value) ? labels[value] : String(value ?? '')).filter(Boolean).join('、') : '未提供';
+}
+
+export function capabilitySummary(caps) {
+  if (!caps) return '';
+  if (caps.launch_only) return '仅启动';
+  if (caps.identity_only) return '只读本机账号';
+  const labels = [];
+  if (caps.isolatable) labels.push('多开');
+  if (caps.auth_switch || caps.swap_ok) labels.push('账号切换');
+  if (caps.local_quota || caps.web_quota) labels.push('额度查询');
+  return labels.join(' · ');
 }
 
 export function formatReasons(reasons) {
@@ -34,7 +47,7 @@ export function formatReasons(reasons) {
 }
 
 export function formatScanTime(value) {
-  if (!value) return '尚未盘点';
+  if (!value) return '尚未扫描';
   const numeric = typeof value === 'number' || (typeof value === 'string' && /^\d{10,13}$/.test(value));
   const raw = Number(value);
   const date = numeric ? new Date(raw < 1e12 ? raw * 1000 : raw) : new Date(value);
@@ -54,7 +67,7 @@ export function filterCandidates(candidates = [], { query = '', status = 'pendin
     if (!needle) return true;
     const fields = [
       candidate?.name, candidate?.path, candidate?.launch, candidate?.entry_key,
-      candidate?.description, candidate?.publisher, candidate?.package_id, candidate?.known_id,
+      candidate?.description, candidate?.publisher, candidate?.package_id, candidate?.known_id, formatSources(candidate?.sources),
       ...(Array.isArray(candidate?.sources) ? candidate.sources : []),
       ...(Array.isArray(candidate?.reasons) ? candidate.reasons : []),
     ];
@@ -70,375 +83,235 @@ export function paginateCandidates(candidates = [], page = 1, pageSize = PAGE_SI
   return { items: candidates.slice(start, start + size), page: currentPage, pageCount, total: candidates.length };
 }
 
-function valueText(value, fallback = '未提供') {
-  if (value === null || value === undefined || value === '') return fallback;
-  return String(value);
-}
+export function createDiscoveryReview({ el, btn, invoke, toast, reload, add, onBusy }) {
+  let view = null;
+  let version = 0;
+  let busy = '';
+  let error = '';
+  let query = '';
+  let filter = 'suggested';
+  let page = 1;
+  let rulesText = RULES_EXAMPLE;
+  let draw = () => {};
+  const note = text => el('div', { class: 'discovery-note' }, text);
+  const row = (...children) => el('div', { class: 'discovery-row' }, ...children);
+  const available = c => c.executable === true && !c.known_id && candidateStatus(c) === 'pending';
+  const suggested = c => available(c) && c.suggested === true;
 
-function errorMessage(error, fallback) {
-  if (error?.message) return String(error.message);
-  if (error !== null && error !== undefined && error !== '') return String(error);
-  return fallback;
-}
-
-function resultError(result, fallback) {
-  return result?.msg || result?.error || fallback;
-}
-
-function replaceChildren(node, ...children) {
-  node.replaceChildren(...children);
-}
-
-export function createDiscoveryReview({ el, btn, invoke, toast, reload }) {
-  const state = {
-    candidates: [], counts: {}, scannedAt: null, rulesPath: '', rulesError: '', probeError: '',
-    query: '', status: 'pending', page: 1, rulesText: RULES_EXAMPLE, busy: false,
-    loadError: '', actionError: '', loaded: false,
-  };
-  let renderId = 0;
-  let dataRequestId = 0;
-  let activeSection = null;
-  let activeHost = null;
-  let activeDraw = () => {};
-  let activeRulesNotice = null;
-  let toolbarButtons = [];
-  let candidateButtons = [];
-  let pageButtons = [];
-
-  const notify = (message, success) => { if (typeof toast === 'function') toast(message, success); };
-  const refreshAfterDecision = () => {
-    if (typeof reload === 'function') Promise.resolve().then(() => reload()).catch(error => notify(`审核已完成，但刷新失败：${errorMessage(error, '未知错误')}`, false));
-  };
-  const isCurrent = (id, section, host) => id === renderId && section === activeSection && host === activeHost;
-  const syncDisabled = () => {
-    for (const button of [...toolbarButtons, ...candidateButtons]) button.disabled = state.busy;
-    for (const item of pageButtons) item.button.disabled = state.busy || item.locked;
-  };
-  const showNotice = (node, text, isError = false) => {
-    replaceChildren(node, ...(text ? [el('p', {
-      class: isError ? 'discovery-error' : 'discovery-hint',
-      style: `margin:0;color:${isError ? 'var(--danger, #c33)' : 'var(--text-muted)'}`,
-      role: isError ? 'alert' : 'status',
-    }, text)] : []));
-  };
-
-  async function readView(id, section, host) {
-    const requestId = ++dataRequestId;
+  // 扫描和审核共用请求序号。切换页面、轮询、过期读取都不能覆盖较新的结果。
+  async function request(kind, payload, message) {
+    if (busy) return;
+    const serial = ++version;
+    const scan = kind === 'scan';
+    if (kind !== 'read') busy = kind;
+    error = '';
+    if (scan) onBusy?.(true);
+    draw();
     try {
-      const result = await invoke('action', { payload: { action: 'discovery_view' } });
-      if (!result?.ok) throw new Error(resultError(result, '读取候选失败'));
-      if (!isCurrent(id, section, host) || requestId !== dataRequestId) return result;
-      state.candidates = Array.isArray(result.candidates) ? result.candidates : [];
-      state.counts = result.counts && typeof result.counts === 'object' ? result.counts : {};
-      state.scannedAt = result.scanned_at ?? null;
-      state.rulesPath = result.rules_path ?? '';
-      state.rulesError = result.rules_error ?? '';
-      state.probeError = result.probe_error ?? '';
-      state.loadError = '';
-      state.loaded = true;
-      state.page = 1;
-      drawActive();
-      return result;
-    } catch (error) {
-      if (isCurrent(id, section, host) && requestId === dataRequestId) {
-        state.loadError = errorMessage(error, '读取候选失败');
-        drawActive();
+      const result = scan ? await invoke('scan_inventory') : await invoke('action', { payload });
+      if (serial !== version) return;
+      if (!result?.ok) throw new Error(result?.msg || '未能获取扫描结果，请重试');
+      const next = scan ? result.discovery : result;
+      if (!Array.isArray(next?.candidates)) throw new Error('扫描结果不完整，请重试');
+      view = next;
+      if (scan) { query = ''; filter = 'suggested'; page = 1; }
+      if (kind !== 'read') {
+        toast?.(message || result.msg || '扫描完成', true);
+        await reload?.();
       }
-      return null;
+    } catch (e) {
+      if (serial !== version) return;
+      error = String(e?.message || e);
+      if (kind !== 'read') toast?.(error, false);
+    } finally {
+      if (serial === version) {
+        busy = '';
+        if (scan) onBusy?.(false);
+        draw();
+      }
     }
+  }
+
+  function scan() { return request('scan'); }
+
+  function decide(c, decision) {
+    if (c.known_id || (decision === 'include' && !available(c))) return;
+    const message = { include: '已收录到 Agent 列表', exclude: '已忽略，程序和账号均保留', reset: '已恢复自动判断' };
+    return request('decision', { action: 'discovery_decide', id: c.id, decision }, message[decision]);
+  }
+
+  function saveRules() {
+    let rules;
+    try { rules = JSON.parse(rulesText); }
+    catch { error = '规则格式有误，请检查 JSON。'; draw(); return; }
+    if (!rules?.rules?.length) { error = '请至少填写一条规则。现有规则已保留。'; draw(); return; }
+    return request('rules', { action: 'discovery_rules', rules }, '已合并本地规则');
+  }
+
+  function candidateCard(c) {
+    const status = candidateStatus(c);
+    const actions = [];
+    if (available(c)) actions.push(btn('收录', 'primary sm', () => decide(c, 'include'), '将这个程序加入 Agent 列表'));
+    if (!c.known_id && c.executable && status !== 'excluded') {
+      actions.push(btn('忽略', 'sm', () => decide(c, 'exclude'), '从自动发现列表移除，保留程序和账号'));
+    }
+    if (!c.known_id && c.decision) actions.push(btn('恢复自动判断', 'sm', () => decide(c, 'reset')));
+    for (const button of actions) button.disabled = Boolean(busy);
+    const detail = el('details', {}, el('summary', {}, '查看路径和识别依据'),
+      el('div', { class: 'discovery-path' }, c.path || '未找到路径'),
+      el('div', {}, '来源 · ', formatSources(c.sources)),
+      el('div', {}, formatReasons(c.reasons)));
+    for (const [label, key] of [['启动入口','launch'], ['入口标识','entry_key'], ['说明','description'], ['发布者','publisher'], ['软件包','package_id']]) {
+      if (c[key]) detail.append(el('div', {}, label, ' · ', c[key]));
+    }
+    return el('article', { class: 'discovery-candidate' },
+      row(el('strong', {}, c.name || '未命名程序'), ...actions),
+      note(!c.executable ? '未找到可启动的程序文件' : [
+        c.publisher || formatSources(c.sources),
+        c.decision === 'include' ? '手动收录' : c.decision === 'exclude' ? '已忽略'
+          : c.inferred && status === 'recognized' ? '自动识别 · 仅启动'
+          : status === 'pending' ? (suggested(c) ? '可能是 Agent' : '未识别') : formatCandidateStatus(c),
+      ].join(' · ')), detail);
   }
 
   function render(host) {
-    const id = ++renderId;
-    activeHost = host;
-    activeDraw = () => {};
-    activeRulesNotice = null;
-    toolbarButtons = [];
-    candidateButtons = [];
-    pageButtons = [];
-
-    const section = el('section', {
-      class: 'panel discovery-review',
-      style: 'display:grid;gap:12px;padding:16px;color:var(--text);border:1px solid var(--border);background:var(--bg);',
-      aria: { label: '程序发现与审核' },
+    const heading = el('div', { class: 'discovery-title', role: 'status', aria: { live: 'polite' } });
+    const scanButton = btn('扫描 Agent', 'primary sm', scan);
+    const changes = el('div', { class: 'discovery-note' });
+    const notices = el('div', { class: 'discovery-note' });
+    const summary = el('section', { class: 'panel discovery-summary' },
+      row(heading, scanButton), changes, notices);
+    const search = el('input', { class: 'discovery-search', type: 'search',
+      placeholder: '搜索名称、发布者或路径', aria: { label: '搜索程序' } });
+    const select = el('select', { aria: { label: '筛选程序' } });
+    const list = el('div', {});
+    const pager = el('div', { class: 'discovery-row discovery-pager' });
+    const manual = add ? btn('手动添加', 'sm', add, '选择本机程序文件') : null;
+    const inbox = el('section', { class: 'panel discovery-inbox' },
+      row(el('strong', { class: 'discovery-title' }, '选择要收录的程序'), manual),
+      row(select, search), list, pager);
+    const textarea = el('textarea', { value: rulesText, rows: 10, spellcheck: false, aria: { label: '本地规则 JSON' } });
+    const save = btn('验证并导入', 'sm', () => { rulesText = textarea.value; return saveRules(); });
+    const path = note('');
+    const rules = el('details', { class: 'panel discovery-rules' },
+      el('summary', {}, '高级 · 自定义识别规则'), path,
+      note('按规则 ID 合并，同名规则会更新。导入后会重新判断已扫描的程序。'),
+      textarea, save);
+    const folders = el('textarea', { rows: 3, spellcheck: false, placeholder: '例如 D:\\AI 应用',
+      aria: { label: '额外扫描目录，每行一个' } });
+    let editingFolders = false;
+    folders.addEventListener('input', () => { editingFolders = true; });
+    const saveFolders = btn('保存目录并扫描', 'sm', async () => {
+      const roots = folders.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      await request('folders', { action: 'discovery_roots', roots }, '扫描目录已保存');
+      if (!error) { editingFolders = false; return scan(); }
     });
-    activeSection = section;
-    const heading = el('div', { style: 'display:grid;gap:4px' },
-      el('h2', { style: 'margin:0' }, '程序发现与审核'),
-      el('p', { style: 'margin:0;color:var(--text-muted)' }, '先盘点再判断；未知项目保留待确认。本地处理、不上传。自动收录不代表隔离或积分支持。'));
-    const search = el('input', {
-      type: 'search', value: state.query, placeholder: '搜索名称、路径、入口或来源…',
-      aria: { label: '搜索候选' }, style: 'min-width:180px;flex:1;',
-    });
-    const statusSelect = el('select', { aria: { label: '候选状态' } },
-      el('option', { value: 'pending' }, '待确认'),
-      el('option', { value: 'recognized' }, '已识别'),
-      el('option', { value: 'excluded' }, '已排除'),
-      el('option', { value: 'all' }, '全部'));
-    statusSelect.value = state.status;
-    const refreshButton = btn('刷新候选', '', () => runRead(id, section, host), '仅读取已缓存的候选');
-    const scanButton = btn('重新盘点', 'primary', () => runScan(id, section, host), '扫描并更新本地候选');
-    const controls = el('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, refreshButton, scanButton, search, statusSelect);
-    toolbarButtons = [refreshButton, scanButton];
-    const summary = el('div', { class: 'discovery-counts', style: 'color:var(--text-muted)' });
-    const notices = el('div', { style: 'display:grid;gap:5px' });
-    const list = el('div', { style: 'display:grid;gap:8px' });
-    const pagination = el('div', { style: 'display:flex;gap:8px;align-items:center;justify-content:flex-end;flex-wrap:wrap' });
-    const rulesDetails = el('details', {
-      class: 'panel discovery-rules',
-      style: 'padding:12px;border:1px solid var(--border);background:var(--bg);',
-    });
-    const rulesPath = el('p', { style: 'margin:8px 0;color:var(--text-muted);overflow-wrap:anywhere' });
-    const rulesHelp = el('p', { style: 'margin:8px 0;color:var(--text-muted)' }, '保存会按规则 id 追加或合并，不会清空未知已有规则；空规则不会触发保存。导入内容会由后端再次验证。');
-    const rulesTextarea = el('textarea', {
-      rows: 12, spellcheck: false, value: state.rulesText,
-      aria: { label: '本地发现规则 JSON' },
-      style: 'box-sizing:border-box;width:100%;font-family:monospace;color:var(--text);background:var(--bg);border:1px solid var(--border);',
-    });
-    const rulesNotice = el('div', { class: 'discovery-rules-notice', style: 'margin-top:6px' });
-    activeRulesNotice = rulesNotice;
-    const importRulesButton = btn('验证并导入', '', () => saveRules(id, section, host, rulesTextarea), '解析 JSON 后交由后端验证并按 id 合并');
-    const saveRulesButton = btn('保存并合并本地规则', '', () => saveRules(id, section, host, rulesTextarea), '解析 JSON 后交由后端验证并按 id 合并');
-    rulesDetails.append(el('summary', {}, '本地规则'), rulesPath, rulesHelp, rulesTextarea,
-      el('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px' }, importRulesButton, saveRulesButton), rulesNotice);
-    toolbarButtons.push(importRulesButton, saveRulesButton);
-    section.append(heading, controls, summary, notices, list, pagination, rulesDetails);
-    replaceChildren(host, section);
-
-    search.addEventListener('input', () => { state.query = search.value; state.page = 1; drawList(); });
-    statusSelect.addEventListener('change', () => { state.status = statusSelect.value; state.page = 1; drawList(); });
-    rulesTextarea.addEventListener('input', () => { state.rulesText = rulesTextarea.value; });
-
-    function draw() {
-      if (!isCurrent(id, section, host)) return;
-      const counts = listCounts(state.candidates);
-      const countValue = key => {
-        const value = state.counts?.[key];
-        return value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)) ? Number(value) : counts[key];
-      };
-      const rawTotal = state.counts?.total ?? state.counts?.all;
-      const total = rawTotal !== null && rawTotal !== undefined && rawTotal !== '' && Number.isFinite(Number(rawTotal)) ? Number(rawTotal) : counts.total;
-      summary.textContent = `候选 ${total} 条 · 待确认 ${countValue('pending')} · 已识别 ${countValue('recognized')} · 已排除 ${countValue('excluded')} · 最近盘点 ${formatScanTime(state.scannedAt)}`;
-      replaceChildren(notices);
-      if (state.loadError) showNotice(notices, state.loadError, true);
-      else if (!state.scannedAt) showNotice(notices, '尚未盘点，请点击“重新盘点”开始。');
-      if (state.rulesError) notices.append(el('p', { class: 'discovery-error', style: 'margin:0;color:var(--danger, #c33)' }, `规则错误：${String(state.rulesError)}`));
-      if (state.probeError) notices.append(el('p', { class: 'discovery-error', style: 'margin:0;color:var(--danger, #c33)' }, `扫描探测错误：${String(state.probeError)}`));
-      if (state.actionError) notices.append(el('p', { class: 'discovery-error', style: 'margin:0;color:var(--danger, #c33)' }, state.actionError));
-      rulesPath.textContent = `规则文件：${valueText(state.rulesPath, '后端未提供路径')}`;
-      rulesTextarea.value = state.rulesText;
-      drawList();
-      syncDisabled();
-    }
-    activeDraw = draw;
+    const folderPanel = el('details', { class: 'panel discovery-rules' },
+      el('summary', {}, '额外扫描目录'),
+      note('把绿色软件所在的文件夹加到这里，每行一个。扫描本目录及下一级文件夹中的程序。移除目录会停止监测，已收录的程序保留。'),
+      folders, saveFolders);
+    const section = el('section', { class: 'discovery-review', aria: { label: 'Agent 发现' } },
+      summary, inbox, note('本机扫描不会启动候选程序。新识别的 Agent 默认仅支持启动，可在「自动识别」中查看依据或忽略。'), folderPanel, rules);
+    host.replaceChildren(section);
 
     function drawList() {
-      if (!isCurrent(id, section, host)) return;
-      candidateButtons = [];
-      replaceChildren(list);
-      const filtered = filterCandidates(state.candidates, { query: state.query, status: state.status });
-      const page = paginateCandidates(filtered, state.page, PAGE_SIZE);
-      state.page = page.page;
+      const candidates = view?.candidates || [];
+      const subset = filter === 'suggested' ? candidates.filter(suggested)
+        : filter === 'inferred' ? candidates.filter(c => c.inferred && !c.decision && c.status === 'recognized' && c.executable)
+        : filter === 'other' ? candidates.filter(c => available(c) && !suggested(c))
+        : filter === 'excluded' ? candidates.filter(c => c.decision === 'exclude')
+        : filter === 'recognized' ? candidates.filter(c => c.status === 'recognized' && c.executable)
+        : candidates;
+      const filtered = filterCandidates(subset, { status: 'all', query });
+      const pages = paginateCandidates(filtered, page, 12);
+      page = pages.page;
+      list.replaceChildren(...pages.items.map(candidateCard));
       if (!filtered.length) {
-        list.append(el('p', { style: 'margin:0;padding:12px;color:var(--text-muted)' }, state.loaded ? '没有符合条件的候选。' : '正在读取候选…'));
+        const msg = busy === 'scan' ? '正在检查本机程序…'
+          : !view ? (error ? '暂时无法显示程序。' : '正在读取上次结果…')
+          : !view.scanned_at ? '扫描后，可在这里确认不确定的程序。'
+          : query ? '没有匹配的程序。可切换到「全部线索」搜索。'
+          : filter === 'suggested' ? '没有需要确认的 Agent。漏掉的程序可以在「其他程序」里找，或手动添加。'
+          : '这里没有符合条件的程序。';
+        list.append(note(msg));
       }
-      for (const candidate of page.items) list.append(candidateCard(candidate));
-      replaceChildren(pagination);
-      const prev = btn('上一页', 'sm', () => { state.page = Math.max(1, state.page - 1); drawList(); }, '查看上一页');
-      const next = btn('下一页', 'sm', () => { state.page += 1; drawList(); }, '查看下一页');
-      pageButtons = [
-        { button: prev, locked: state.page <= 1 },
-        { button: next, locked: state.page >= page.pageCount },
-      ];
-      pagination.append(prev, el('span', { style: 'color:var(--text-muted)' }, `${page.total} 条 · 第 ${page.page} / ${page.pageCount} 页`), next);
-      syncDisabled();
+      pager.replaceChildren();
+      if (pages.pageCount > 1) {
+        const prev = btn('上一页', 'sm', () => { page--; drawList(); });
+        const next = btn('下一页', 'sm', () => { page++; drawList(); });
+        prev.disabled = page === 1;
+        next.disabled = page === pages.pageCount;
+        pager.append(prev, note(page + ' / ' + pages.pageCount), next);
+      }
     }
-
-    function candidateCard(candidate) {
-      const status = candidateStatus(candidate);
-      const known = Boolean(candidate?.known_id);
-      const executable = candidate?.executable === true;
-      const entry = candidate?.launch || candidate?.entry_key;
-      const card = el('article', {
-        class: 'discovery-candidate',
-        style: 'display:grid;gap:5px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg);min-width:0;',
-      },
-      el('div', { style: 'display:flex;gap:8px;align-items:baseline;flex-wrap:wrap' },
-        el('strong', { style: 'overflow-wrap:anywhere' }, valueText(candidate?.name, '未命名程序')),
-        el('span', { style: 'color:var(--text-muted)' }, formatCandidateStatus(candidate))),
-      el('p', { style: 'margin:0;overflow-wrap:anywhere' }, `路径：${valueText(candidate?.path)}`),
-      el('p', { style: 'margin:0;overflow-wrap:anywhere' }, `入口：${valueText(entry)}`),
-      el('p', { style: 'margin:0;color:var(--text-muted);overflow-wrap:anywhere' }, `来源：${formatSources(candidate?.sources)}`),
-      el('p', { style: 'margin:0;color:var(--text-muted);overflow-wrap:anywhere' }, `理由：${formatReasons(candidate?.reasons)}`));
-      if (candidate?.launch && candidate?.entry_key) card.append(el('p', { style: 'margin:0;overflow-wrap:anywhere' }, `入口标识：${String(candidate.entry_key)}`));
-      if (candidate?.description) card.append(el('p', { style: 'margin:0;color:var(--text-muted);overflow-wrap:anywhere' }, `说明：${String(candidate.description)}`));
-      if (candidate?.publisher) card.append(el('p', { style: 'margin:0;color:var(--text-muted);overflow-wrap:anywhere' }, `发布者：${String(candidate.publisher)}`));
-      if (candidate?.package_id) card.append(el('p', { style: 'margin:0;color:var(--text-muted);overflow-wrap:anywhere' }, `包标识：${String(candidate.package_id)}`));
-      if (known) card.append(el('p', { style: 'margin:0;color:var(--text-muted);overflow-wrap:anywhere' }, `已关联内置产品：${String(candidate.known_id)}`));
-      if (!executable) {
-        const directoryClue = Array.isArray(candidate?.reasons) && candidate.reasons.some(reason => /目录|folder|directory/i.test(String(reason)));
-        card.append(el('p', { style: 'margin:0;color:var(--text-muted)' }, directoryClue ? '无法执行 · 仅目录线索，不能直接收录。' : '无法执行，不能直接收录。'));
+    search.addEventListener('input', () => {
+      query = search.value;
+      if (query && filter === 'suggested') { filter = 'all'; select.value = filter; }
+      page = 1;
+      drawList();
+    });
+    select.addEventListener('change', () => { filter = select.value; page = 1; drawList(); });
+    textarea.addEventListener('input', () => { rulesText = textarea.value; });
+    draw = () => {
+      const scanning = busy === 'scan';
+      const candidates = view?.candidates || [];
+      const products = view?.products || [];
+      const report = view?.report;
+      const pending = candidates.filter(suggested).length;
+      scanButton.disabled = save.disabled = saveFolders.disabled = Boolean(busy);
+      if (!editingFolders) folders.value = (view?.roots || []).join('\n');
+      if (manual) manual.disabled = Boolean(busy);
+      scanButton.textContent = scanning ? '扫描中…' : '扫描 Agent';
+      const title = scanning ? '正在查找本机 Agent…'
+        : report ? '找到 ' + products.length + ' 个可用 Agent'
+        : view?.scanned_at ? '请扫描一次，更新旧版结果' : view ? '还没有扫描过' : error ? '读取失败' : '正在读取…';
+      heading.replaceChildren(el('strong', {}, title), note(scanning ? '正在检查安装记录、快捷方式和程序文件，可以切换页面。'
+        : view?.scanned_at ? '上次成功扫描 · ' + formatScanTime(view.scanned_at) : '扫描后，已识别的程序会自动加入侧栏。'));
+      changes.replaceChildren();
+      if (report && !scanning) {
+        const groups = [['added', '新增可用'], ['repaired', '已修复路径'], ['changed', '入口变化'], ['reclassified', '不再计入 Agent'], ['missing', '暂未找到']];
+        if (report.first_run) changes.append(note('首次扫描已记录当前列表，以后只报告变化。'));
+        for (const [key, label] of groups) {
+          const items = report[key] || [];
+          if (!items.length) continue;
+          const names = [...new Set(items.map(p => p.name))];
+          changes.append(el('div', { class: 'discovery-change' }, el('b', {}, label), el('span', {}, names.join('、'))));
+        }
+        if (!changes.firstChild) changes.append(note('与上次扫描相比，没有变化。'));
+        if (report.reclassified?.length) changes.append(note('程序仍在本机，当前识别依据不足。可在「全部线索」中查看原因。'));
+        if (report.missing?.length) changes.append(note('程序可能移动了位置，账号和档案已保留。可用「手动添加」指定新位置。'));
+        const hidden = products.filter(p => p.hidden).length;
+        if (hidden) changes.append(note('其中 ' + hidden + ' 个已在侧栏隐藏，可在「高级」里恢复。'));
+        if (view.tools?.length) changes.append(note('另有启动工具 · ' + view.tools.map(p => p.name).join('、')));
+        if (view.copilot_host) changes.append(note('检测到 VS Code，尚未验证 GitHub Copilot 扩展，未计入 Agent。'));
+        if (products.length) {
+          const details = el('details', {}, el('summary', {}, '查看可用程序和路径'));
+          for (const p of products) {
+            const caps = capabilitySummary(view.capabilities?.[p.id]);
+            details.append(el('div', { class: 'discovery-product' },
+            el('strong', {}, p.name, p.hidden ? '（侧栏已隐藏）' : ''), caps ? note(caps) : null,
+              el('div', { class: 'discovery-path' }, p.path)));
+          }
+          changes.append(details);
+        }
       }
-      const actions = [];
-      if (!known && status === 'pending' && executable) {
-        const include = btn('识别并收录', 'primary sm', () => decide(candidate, 'include', id, section, host), '仅启用可执行且待确认的发现候选');
-        actions.push(include);
-        candidateButtons.push(include);
+      notices.replaceChildren();
+      for (const text of new Set([error, view?.rules_error, view?.probe_error])) {
+        if (text) notices.append(el('p', { class: 'discovery-error', role: 'alert' }, text));
       }
-      if (!known && status !== 'excluded') {
-        const exclude = btn('排除', 'sm', () => decide(candidate, 'exclude', id, section, host), '仅排除此发现记录，不删除文件或账号');
-        actions.push(exclude);
-        candidateButtons.push(exclude);
-      }
-      if (!known && status !== 'pending') {
-        const reset = btn('恢复自动判断', 'sm', () => decide(candidate, 'reset', id, section, host), '清除人工决定；已知规则仍可能自动识别，不删除文件或账号');
-        actions.push(reset);
-        candidateButtons.push(reset);
-      }
-      if (actions.length) card.append(el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-top:4px' }, ...actions));
-      return card;
-    }
-
-    showNotice(rulesNotice, '');
-    syncDisabled();
-    return readView(id, section, host);
+      path.textContent = view?.rules_path || '';
+      select.replaceChildren(...[
+        ['suggested', '待确认 ' + pending],
+        ['inferred', '自动识别 ' + candidates.filter(c => c.inferred && !c.decision && c.status === 'recognized' && c.executable).length],
+        ['other', '其他程序'], ['recognized', '已识别入口'],
+        ['excluded', '已忽略'], ['all', '全部线索'],
+      ].map(([value, label]) => el('option', { value }, label)));
+      search.value = query;
+      select.value = filter;
+      drawList();
+    };
+    if (busy) { draw(); return; }
+    return request('read', { action: 'discovery_view' });
   }
-
-  async function runRead(id, section, host) {
-    await runBusy(id, section, host, async () => {
-      const requestId = ++dataRequestId;
-      const result = await invoke('action', { payload: { action: 'discovery_view' } });
-      if (!result?.ok) throw new Error(resultError(result, '读取候选失败'));
-      if (!isCurrent(id, section, host) || requestId !== dataRequestId) return;
-      state.candidates = Array.isArray(result.candidates) ? result.candidates : [];
-      state.counts = result.counts && typeof result.counts === 'object' ? result.counts : {};
-      state.scannedAt = result.scanned_at ?? null;
-      state.rulesPath = result.rules_path ?? '';
-      state.rulesError = result.rules_error ?? '';
-      state.probeError = result.probe_error ?? '';
-      state.loadError = '';
-      state.loaded = true;
-      state.page = 1;
-      drawActive();
-      notify('候选已刷新', true);
-    }, '刷新候选失败');
-  }
-
-  async function runScan(id, section, host) {
-    await runBusy(id, section, host, async () => {
-      const requestId = ++dataRequestId;
-      const scanned = await invoke('scan_inventory');
-      if (!scanned?.ok) throw new Error(resultError(scanned, '重新盘点失败'));
-      const result = await invoke('action', { payload: { action: 'discovery_view' } });
-      if (!result?.ok) throw new Error(resultError(result, '盘点完成，但读取候选失败'));
-      if (!isCurrent(id, section, host) || requestId !== dataRequestId) return;
-      state.candidates = Array.isArray(result.candidates) ? result.candidates : [];
-      state.counts = result.counts && typeof result.counts === 'object' ? result.counts : {};
-      state.scannedAt = result.scanned_at ?? scanned.discovery?.scanned_at ?? state.scannedAt;
-      state.rulesPath = result.rules_path ?? '';
-      state.rulesError = result.rules_error ?? '';
-      state.probeError = result.probe_error ?? '';
-      state.loadError = '';
-      state.loaded = true;
-      state.page = 1;
-      drawActive();
-      notify('重新盘点完成', true);
-      refreshAfterDecision();
-    }, '重新盘点失败');
-  }
-
-  async function decide(candidate, decision, id, section, host) {
-    if (decision === 'include' && (candidateStatus(candidate) !== 'pending' || candidate?.executable !== true)) return;
-    if (candidate?.known_id) return;
-    await runBusy(id, section, host, async () => {
-      const requestId = ++dataRequestId;
-      const result = await invoke('action', {
-        payload: { action: 'discovery_decide', id: candidate.id, decision },
-      });
-      if (!result?.ok) throw new Error(resultError(result, '审核操作失败'));
-      const successMessage = decision === 'include' ? '已审核并收录' : decision === 'exclude' ? '已排除发现记录' : '已清除人工决定并恢复自动判断';
-      if (!isCurrent(id, section, host) || requestId !== dataRequestId) {
-        notify(successMessage, true);
-        refreshAfterDecision();
-        return;
-      }
-      state.candidates = Array.isArray(result.candidates) ? result.candidates : state.candidates;
-      state.counts = result.counts && typeof result.counts === 'object' ? result.counts : state.counts;
-      state.scannedAt = result.scanned_at ?? state.scannedAt;
-      state.rulesPath = result.rules_path ?? state.rulesPath;
-      state.rulesError = result.rules_error ?? '';
-      state.probeError = result.probe_error ?? '';
-      state.actionError = '';
-      state.page = 1;
-      drawActive();
-      notify(successMessage, true);
-      refreshAfterDecision();
-    }, decision === 'include' ? '收录失败' : '审核操作失败');
-  }
-
-  async function saveRules(id, section, host, textarea) {
-    state.rulesText = textarea.value;
-    let parsed;
-    try {
-      parsed = JSON.parse(state.rulesText);
-    } catch (error) {
-      const message = `JSON 格式错误：${errorMessage(error, '无法解析')}`;
-      showRulesNotice(id, section, host, message, true);
-      notify(message, false);
-      return;
-    }
-    const rules = Array.isArray(parsed) ? parsed : parsed?.rules;
-    if (Array.isArray(rules) && rules.length === 0) {
-      const message = '规则为空，未执行保存，现有本地规则保持不变。';
-      showRulesNotice(id, section, host, message, false);
-      notify(message, false);
-      return;
-    }
-    await runBusy(id, section, host, async () => {
-      const result = await invoke('action', {
-        payload: { action: 'discovery_rules', rules: parsed },
-      });
-      if (!result?.ok) throw new Error(resultError(result, '保存本地规则失败'));
-      if (!isCurrent(id, section, host)) return;
-      state.rulesPath = result.rules_path ?? state.rulesPath;
-      state.rulesError = result.rules_error ?? '';
-      state.candidates = Array.isArray(result.candidates) ? result.candidates : state.candidates;
-      state.counts = result.counts ?? state.counts;
-      drawActive();
-      refreshAfterDecision();
-      showRulesNotice(id, section, host, '规则已交由后端验证并合并保存。', false);
-      notify('本地规则已合并保存', true);
-    }, '保存本地规则失败');
-  }
-
-  async function runBusy(id, section, host, action, fallback) {
-    if (state.busy) return;
-    state.busy = true;
-    state.actionError = '';
-    drawActive();
-    try {
-      await action();
-    } catch (error) {
-      const message = errorMessage(error, fallback);
-      if (isCurrent(id, section, host)) {
-        state.actionError = message;
-        drawActive();
-      }
-      notify(message, false);
-    } finally {
-      state.busy = false;
-      syncDisabled();
-    }
-  }
-
-  function drawActive() {
-    activeDraw();
-  }
-
-  function showRulesNotice(id, section, host, message, isError) {
-    if (!isCurrent(id, section, host) || !activeRulesNotice) return;
-    showNotice(activeRulesNotice, message, isError);
-  }
-
-  return { render };
+  return { render, scan, refresh: () => request('read', { action: 'discovery_view' }) };
 }

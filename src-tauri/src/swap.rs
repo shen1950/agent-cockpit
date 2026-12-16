@@ -81,6 +81,13 @@ pub fn self_check() -> Vec<String> {
             None => continue,
         };
         let rec = swaps_of(&cfg).get(id).cloned();
+        // TRAE CN 支持多开：默认档案此刻登着谁，与"哪张卡认领这份档案"是两回事。
+        // 启动体检照磁盘登录态回写 swaps 记录，会在每次换登录后挂一条
+        // "换号记录和磁盘对不上"的横幅（12-02 用户实测），还把旧卡标成"已让位"。
+        // 多开产品的额度/签到按卡存登录态各读各的，不依赖这条记录——跳过对账。
+        if id == "traework-cn" {
+            continue;
+        }
         // 共用一份档案的产品（Qoder 系 / WorkBuddy / ZCode / TRAE…）：账号目录就是默认档案
         // 本身，压根没有"换号"这回事。记录里若还留着一条，只可能是早期版本或一次失败的换号
         // 留下的残渣——照下面那套按磁盘对账，只会得出"记录说 A、磁盘说 B"这种谁也看不懂的
@@ -221,13 +228,10 @@ fn blockers_of(
     dir: &Path,
     snap: &std::collections::HashMap<u32, crate::procs::ProcInfo>,
 ) -> Vec<(u32, String)> {
-    let mut out: Vec<(u32, String)> = crate::procs::program_pids(
-        &crate::registry::exe_name(app).to_lowercase(),
-        snap,
-    )
-    .into_iter()
-    .map(|p| (p, crate::registry::exe_name(app).to_lowercase()))
-    .collect();
+    let mut out: Vec<(u32, String)> = crate::procs::program_pids_app(app, snap)
+        .into_iter()
+        .map(|p| (p, crate::registry::exe_name(app).to_lowercase()))
+        .collect();
     for (pid, name) in crate::procs::locker_pids(app_id, snap)
         .into_iter()
         .chain(crate::procs::pids_touching(dir, snap))

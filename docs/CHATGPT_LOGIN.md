@@ -28,6 +28,116 @@
 
 临时运行配置显式指定 `cli_auth_credentials_store = 'file'`、`features.secret_auth_storage = false`。读取 `auth.json`，不搜索、解密或删除其他账号的系统凭据库。现有系统凭据库账号的本机导入，应改用官方登录重新授权。
 
+## 移除账号 / 完全移除客户端实例（2026-12-16 重构）
+
+「移除账号」拆成两个互不干扰的动作，入口在「移除账号 / 实例」这一栏（`chatgptSettingsPanel` 的 `danger` 段）：
+
+| 动作 | 做什么 | 不做什么 |
+|---|---|---|
+| **移除账号**（`chatgpt_unlogin_plan` / `chatgpt_unlogin_apply`） | 退出登录：删 `auth.json`，把 `config.toml` 的 `model_provider` 归一化回 `openai`，清掉额度缓存与 `official_session` | **不删实例目录、不摘登记**——同一客户端上可直接登录新账号 |
+| **完全移除客户端实例**（`chatgpt_purge_plan` / `chatgpt_purge_apply`） | 删浏览器资料（126 MB/号）+ CODEX_HOME 私有内容（110 MB/号），再摘掉登记 | 不删共享对话；不删全局 `cua_node` 运行时 |
+
+两者都先弹确认框列清单（「完全移除」还会显示总 MB），确认后才执行。
+
+「移除账号」（退出登录）后：账号卡还在、状态显示「尚未登录」，`launch` 仍能拉起客户端
+（`has_auth == false` 时跳过 `provider_config`/`sync_provider_label`，客户端直接显示登录页）。
+`config.toml` 里如果之前是 API Key 账号的 `model_provider = "agentcockpit"`，退出登录时会
+归一化回 `openai`——否则在这个实例上登官方账号会读错 provider。
+
+## 移除账号时的资料清理（2026-12-13）
+
+「移除账号」不再只是摘登记，会连该账号**私有的**数据一起删掉，腾出磁盘空间：
+
+| 内容 | 处理 |
+|---|---|
+| 浏览器资料（`instances/codex-desktop/<账号>/`） | **删**（实测 126 MB/号） |
+| CODEX_HOME 里的插件缓存（`.tmp/plugins`，94 MB）、凭据、sqlite、cache 等 | **删**（实测 110 MB/号） |
+| **共享的历史对话**（`sessions/`、`archived_sessions/`、`thread-writer-locks/`） | **保留** |
+
+**最关键的一点**：本机的 `sessions` / `archived_sessions` / `thread-writer-locks` 是指向
+`D:\AIHome\.codex\<同名>` 的 **Junction**（725 MB 共享历史库）。清理时只能删链接本身，
+**绝不能递归进目标**——那会连带清空所有账号的对话历史。
+
+实现要点：
+- 遇到 reparse point 一律用 `fs::remove_dir` 删链接本身，**不用 `remove_dir_all`**
+  （后者会跟着链接把目标内容一起删）；也不用 `remove_file`（目录链接会报「拒绝访问」）。
+  注意 `symlink_metadata` 对目录软链接返回 `is_dir()==false`，不能拿它判断该用哪个 API。
+- 统计占用时跳过链接目标，否则会虚报几百 MB。
+- 客户端/驾驶舱可能在清理期间写回共享配置与链接，所以清理后要再清一遍空壳。
+
+界面：点「移除账号」先算清单，弹确认框列出将删除的内容与总大小，确认后才执行。
+入口 `chatgpt_purge_plan`（只算清单）/ `chatgpt_purge_apply`（执行 + 摘登记）。
+
+实测（2026-12-13，真实账号 `demo@example.com`）：清单 236.4 MB
+（浏览器 126.1 MB + 账号数据 110.4 MB），清理用时 80 秒，共享对话 **464 个文件 / 725.3 MB 一条没少**。
+全局 `cua_node` 运行时（465 MB，所有账号共用）不在清理范围内——删了每个号下次启动都要重新等 3 分钟。
+
+## 陈旧 cua_node 路径修复（2026-12-16）
+
+账号的 `config.toml` 里写着 `cua_node\<hash>\bin\node_repl.exe` 这类绝对路径。
+客户端升级（26.1209.2770 → 26.1209.5187）会重新解压 `cua_node`，新旧版本解压出来的
+目录名（hash）不同 → 旧目录名不再存在，config 却还指着它。
+
+修法：启动前（`procs::fix_runtime_paths_in`）把 config 里指向 `cua_node\<hash>` 的路径
+改写成当前实际存在的那个目录名；`--fix-runtime-paths` 命令行可手动对所有账号跑一遍。
+实测修掉 2 个账号共 10 处死路径。
+
+**但要说清楚：这不是「启动卡死」的主因。** 对照实验（同一账号、同一 config，
+只把死路径改回去再启动）仍然 3.1 秒响应 —— 死路径不影响启动速度。
+
+## cua_node 运行时：升级后首次启动会卡 3 分钟（2026-12-16 修正）
+
+**卡死是「客户端升级后的第一次启动」造成的，一次性的**：
+
+| 时刻 | 事件 |
+|---|---|
+| 19:57:12 | 客户端开始解压 `cua_node\0ee090206302a6d4`（238 MB / 2164 个碎文件） |
+| 20:00:01 | 解压完成（约 3 分钟），期间主进程 CPU 打满、窗口「未响应」 |
+| 之后每次启动 | **3.1 秒响应**，目录时间戳不变，不再重解 |
+
+对照实验：同一账号修复前 180 秒未响应 / CPU 161 秒；运行时建好之后 3.1 秒 / CPU 3 秒。
+
+所以「移除账号后启动仍卡」的真实原因是**客户端升级留下的第一次解压**，不是移除账号这个动作。
+新建账号时同理——只要运行时已就位，新账号启动也是秒开。
+
+判据：看 `~/.local/.../runtimes/cua_node/` 下有没有**正在增长**的目录，或
+事件日志里 `Application Hang` 每分钟一条 → 就是首次解压，**别关窗口，等它跑完**。
+
+## cua_node 运行时预置（2026-12-12，**「未响应」的真正主因**）
+
+客户端首次启动要把安装目录的 `resources/cua_node`（**238 MB / 2164 个碎文件**）复制到
+`%LOCALAPPDATA%\OpenAI\Codex\runtimes\cua_node\<hash>\`：先写 `.staging-<hash>-XXXXXX`，
+写完改名并落 `manifest.json`。这一步**同步阻塞主进程**，单核 CPU 打满约 **3 分钟**，
+期间窗口「未响应」。用户看到未响应就点「关闭程序」→ 复制中断 → 留下没有 manifest 的
+`.staging-*` 残骸 → 下次启动重头再来。**每次都是 3 分钟未响应，所以看起来永远修不好。**
+
+现场证据（2026-12-12 21:52–23:34）：`runtimes/cua_node/` 下堆积四份 staging
+（21:52 / 21:53 / 21:54 / 23:31），前三份都被打断、都没有 `manifest.json`；
+23:31 那次没被打断，跑完用了约 3 分钟，之后 `Responding` 立刻为 true。
+
+**关键事实**：只要让它完整跑完一次，之后每次启动都直接复用（实测 `Responding` 0 秒、
+运行时目录时间戳不变、CPU 只 12 秒 vs 首启 212 秒）。所以问题只在「首次」。
+
+修复：`procs::runtime_prepare` / `seed_runtime`，在启动前
+1. 清掉没写完的 `.staging-*` 残骸（有 `manifest.json` + `bin/node.exe` 的那份**绝不碰**）；
+2. 若没有任何可用运行时，用 read+write 从 `resources/cua_node` 预置一份
+   `agentcockpit-seed/`（含官方 manifest），实测 **26 秒** vs 客户端 3 分钟。
+源与目标一一对应，就是纯复制，不需要解压。
+
+实测（2026-12-12 23:57）：删掉整个 `cua_node` 后启动驾驶舱 → 自动生成
+`agentcockpit-seed`（manifest + node.exe + 2164 文件）；随后启动客户端，
+60 秒观察全程 `responding=True`、CPU 12 秒、0 个 staging、目录未变 —— 客户端认了这份预置。
+
+## 插件市场缓存预置（2026-12-12）
+
+Codex 26.1209.2770.0 的桌面端在**全新 `CODEX_HOME`** 上启动时，会在 `$CODEX_HOME/.tmp/` 下 `git clone` 一份插件市场仓库（约 94 MB / 5600+ 文件，目录名 `plugins-clone-XXXXXX`，克隆期间持有 `.git/shallow.lock`）。本机实测下载约 0.25 MB/s，需要 6~8 分钟；期间主窗口反复「未响应」（事件日志 `Application Hang` 每分钟一条），界面上表现为**卡在「等待登录完成」**。已有账号的 home 里 `.tmp/plugins` 早已存在，所以只有**新增账号**复发。
+
+这不是账号、凭据或 EFS 加密问题。安装目录在 `D:\WindowsApps` 下带 EFS 属性，客户端复制插件源确实会报 `UNKNOWN: unknown error, copyfile`（errno -4094，而它自带的降级逻辑判断 errno 6000，属于上游死代码），但那条只出现在默认实例且不阻断启动。
+
+修复：`procs::plugin_cache_seed` 在启动前把一份已下好的 `.tmp/plugins` + `.tmp/plugins.sha` 预置进新 home，客户端看到缓存直接跳过克隆。来源优先级：本机默认资料 `~/.codex/.tmp` → AgentCockpit 底本 `plugin-cache/` → 同产品其它账号 home。已有缓存时整体跳过（幂等），缓存目录被清空才重建；复制走 read+write 逐文件（硬规则 14，`CopyFile` 对 EFS 源会失败）。找不到可用来源时静默退回原流程——只是慢，不阻断启动。
+
+A/B 实测（2026-12-12）：不预置时 35 秒内 `plugins-clone` 反复重建、克隆卡在 26 MB；预置后 `plugins-clone*` 不再出现、主窗口 `responding=True`、标题正常渲染。
+
 ## 对话和项目
 
 添加账号默认复制本机已有对话和项目的快照，可以明确选择空白历史。仅复制会话文件、历史索引、项目元数据和对应 SQLite 数据库；SQLite 使用只读连接的一致快照，包含已提交的 WAL 内容。只在副本中调整 rollout 路径及本地主机标识，保留会话文件原始字节，以免破坏历史分页偏移。已有对话的目标不会被覆盖。

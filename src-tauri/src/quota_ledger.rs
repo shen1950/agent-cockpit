@@ -34,7 +34,7 @@ pub(crate) fn saved_records() -> Value {
 }
 
 pub(crate) fn saved_grant(ledger: &Value, app: &str, account: &str, it: &Value, allow_estimate: bool) -> Option<(Value, Value)> {
-    let key = format!("{}{}{}{}{}", app, SEP, account, SEP, ident(it));
+    let key = format!("{}{}{}{}{}", app, SEP, account, SEP, ident(app, it));
     let rec = ledger["packs"].get(&key)?;
     if it["resource_id"].as_str().unwrap_or("").is_empty() && ledger["packs"].get(format!("{key}{SEP}2")).is_some() {
         return None;
@@ -85,10 +85,33 @@ fn sig_key(product: &str, account: &str, s: &str) -> String {
     format!("{}{}{}{}s{}{}", product, SEP, account, SEP, SEP, s)
 }
 
+/// Trae 的签到/月度积分 id 尾部挂着「签发主体」的 uid（`checkin_20261112_860256117728512`）。
+///
+/// 这个 uid 会换发：2026-11-27 02:06:18→02:07:54（驾驶舱前后两次读数之间）账号的签发
+/// 主体从 …860… 换成 …864…，当时还没过期的 31 笔被重新挂到新 uid 下。同一笔于是有了
+/// 两个 id——旧的那条冻结在换发那一刻（已用停在 0），新的那条由 expired_ents 给出真实
+/// 用量，「已过期」里就并排成两条一模一样的签到（2026-12-13 用户截图）。
+///
+/// 签到日期本身不会变，所以身份只认到日期，uid 不进身份。记录上的 resource_id 仍存
+/// 厂商原值，只有认人用的键走归一化。
+fn norm_rid(app: &str, rid: &str) -> String {
+    if app != "trae-cn" && app != "traework-cn" {
+        return rid.to_string();
+    }
+    let Some((head, tail)) = rid.rsplit_once('_') else { return rid.to_string() };
+    if tail.len() < 6 || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return rid.to_string();
+    }
+    let is_date = |d: &str, n: usize| d.len() == n && d.bytes().all(|b| b.is_ascii_digit());
+    let checkin = head.strip_prefix("checkin_").is_some_and(|d| is_date(d, 8));
+    let monthly = head.strip_prefix("monthly_bonus_").is_some_and(|d| is_date(d, 6));
+    if checkin || monthly { head.to_string() } else { rid.to_string() }
+}
+
 /// 一笔包的稳定身份：厂商资源 ID（resource_id）优先，没有才退到 到期+发放额。
-/// 已用随消费变化、组名随分类变化，都不进身份。
-fn ident(it: &Value) -> String {
-    let rid = it.get("resource_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+/// 已用随消费变化、组名随分类变化，都不进身份；Trae 的签发 uid 也不进（见 `norm_rid`）。
+fn ident(app: &str, it: &Value) -> String {
+    let rid = norm_rid(app, it.get("resource_id").and_then(|v| v.as_str()).unwrap_or("").trim());
     if !rid.is_empty() {
         return format!("r{}{}", SEP, rid);
     }
@@ -250,7 +273,7 @@ pub fn backfill(app: &str, account: &str, groups: &Value) {
                 || (t <= 0.0 && l <= 0.0 && u <= 0.0 && num(it.get("voided")).unwrap_or_default() <= 0.0) {
                 continue;
             }
-            let key = format!("{}{}{}{}{}", app, SEP, account, SEP, ident(&it));
+            let key = format!("{}{}{}{}{}", app, SEP, account, SEP, ident(app, &it));
             if packs.contains_key(&key) {
                 continue;
             }
@@ -359,9 +382,13 @@ fn merge_at(app: &str, account: &str, groups: &Value, now: &NaiveDateTime, stamp
     // 按组"边匹配边补回"会让旧分类的记录先被补回、又被新分类收养，
     // 同一笔在两个档各出现一次（2026-11-18 真机 92/90 的根因）。
     let mut matched: Vec<String> = vec![];
-    let incoming_ids: std::collections::HashSet<&str> = groups.as_array().into_iter().flatten()
+    // 归一化后再进集合：Trae 换发过的签到包，同一笔的新旧 id 只在 uid 上不同，
+    // 拿原值比会把"这一笔这轮返回了"判断错，于是旧记录被当成消失的笔补回一条重影。
+    let incoming_ids: std::collections::HashSet<String> = groups.as_array().into_iter().flatten()
         .flat_map(|g| g["items"].as_array().into_iter().flatten())
-        .filter_map(|it| it["resource_id"].as_str()).collect();
+        .filter_map(|it| it["resource_id"].as_str())
+        .map(|rid| norm_rid(app, rid))
+        .collect();
     let mut prepared: Vec<(Value, String, Vec<Value>)> = vec![];
     for g in groups.as_array().unwrap_or(&empty) {
         let mut g = g.clone();
@@ -374,7 +401,7 @@ fn merge_at(app: &str, account: &str, groups: &Value, now: &NaiveDateTime, stamp
             .unwrap_or_default();
         for it in items.iter_mut() {
             let rid = it.get("resource_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-            let exact = format!("{}{}", mine, ident(it));
+            let exact = format!("{}{}", mine, ident(app, it));
             let key = if packs.contains_key(&exact) && !matched.contains(&exact) {
                 exact.clone()
             } else {
@@ -408,8 +435,8 @@ fn merge_at(app: &str, account: &str, groups: &Value, now: &NaiveDateTime, stamp
                     }
                 }
                 cands.retain(|k| {
-                    let old_id = packs[k]["resource_id"].as_str().unwrap_or("");
-                    old_id.is_empty() || (rid.is_empty() && !incoming_ids.contains(old_id))
+                    let old_id = norm_rid(app, packs[k]["resource_id"].as_str().unwrap_or(""));
+                    old_id.is_empty() || (rid.is_empty() && !incoming_ids.contains(&old_id))
                 });
                 cands.sort_by(|a, b| {
                     let ra = packs.get(a).unwrap();
@@ -678,17 +705,42 @@ mod tests {
                        "total": 100.0, "used": 39.078});
         let b = json!({"label": "每日签到", "expires_on": "2026-11-17 15:12",
                        "total": 100.0, "used": 50.0});
-        assert_eq!(ident(&a), ident(&b), "改名/已用变化不该换键");
+        assert_eq!(ident("", &a), ident("", &b), "改名/已用变化不该换键");
         // 到期精度归一：分钟与秒级字符串认同一笔
         let c = json!({"expires_on": "2026-11-17 15:12:59", "total": 100.0});
-        assert_eq!(ident(&a), ident(&c));
+        assert_eq!(ident("", &a), ident("", &c));
         // 资源 ID 优先
         let d = json!({"resource_id": "res-1", "expires_on": "2026-11-17 15:12", "total": 100.0});
         let e = json!({"resource_id": "res-2", "expires_on": "2026-11-17 15:12", "total": 100.0});
-        assert_ne!(ident(&d), ident(&e), "不同资源 ID 是同额同到期也是两笔");
-        assert_ne!(ident(&d), ident(&a));
-        assert!(ident(&d).starts_with("r"));
-        assert!(ident(&a).starts_with("s"));
+        assert_ne!(ident("", &d), ident("", &e), "不同资源 ID 是同额同到期也是两笔");
+        assert_ne!(ident("", &d), ident("", &a));
+        assert!(ident("", &d).starts_with("r"));
+        assert!(ident("", &a).starts_with("s"));
+    }
+
+    /// Trae 换发过的签到包：uid 不进身份，同一天的两代 id 认同一笔。
+    /// 2026-12-13 用户报「已过期的签到都累计了两次」就是这条没归一化造成的。
+    #[test]
+    fn trae_checkin_id_ignores_reissued_uid() {
+        let old = json!({"resource_id": "checkin_20261112_860256117728512",
+                         "expires_on": "2026-12-13 19:21", "total": 100.0});
+        let new = json!({"resource_id": "checkin_20261112_864678527112711",
+                         "expires_on": "2026-12-13 19:21", "total": 100.0});
+        for app in ["trae-cn", "traework-cn"] {
+            assert_eq!(ident(app, &old), ident(app, &new), "同一笔换发后仍是一个键");
+        }
+        // 别的产品不许动 ID：厂商原值才是身份
+        assert_ne!(ident("qoder-cn", &old), ident("qoder-cn", &new));
+        // 不同日期仍是两笔
+        let next = json!({"resource_id": "checkin_20261113_860256117728512",
+                          "expires_on": "2026-12-14 22:17", "total": 100.0});
+        assert_ne!(ident("trae-cn", &old), ident("trae-cn", &next));
+        // 月度登录赠送同理；非签到类的纯数字 ID 原样保留
+        let m1 = json!({"resource_id": "monthly_bonus_202611_860256117728512", "total": 500.0});
+        let m2 = json!({"resource_id": "monthly_bonus_202611_864678527112711", "total": 500.0});
+        assert_eq!(ident("trae-cn", &m1), ident("trae-cn", &m2));
+        let plain = json!({"resource_id": "402390294018", "total": 500.0});
+        assert!(ident("trae-cn", &plain).ends_with("402390294018"));
     }
 
     /// 旧键迁移：同一笔的多个旧快照（已用不同）合并成一条，

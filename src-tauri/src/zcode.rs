@@ -311,7 +311,12 @@ fn refresh_quota(name:&str)->Result<Value,String>{
     let state=quota_state(&next);
     Ok(json!({"msg":if state=="no_plan"{"暂无有效套餐"}else{"额度已更新"},"quota_state":state}))
 }
-fn pids()->Vec<u32>{procs::program_pids("zcode.exe",&procs::snapshot_fresh())}
+fn pids()->Vec<u32>{
+    match crate::registry::app_def(crate::zcode::APP) {
+        Some(app) => procs::program_pids_app(&app, &procs::snapshot_fresh()),
+        None => procs::program_pids("zcode.exe", &procs::snapshot_fresh()),
+    }
+}
 fn stop(force:bool)->Result<bool,Value>{
     let initial=pids();if initial.is_empty(){return Ok(false);}
     if !force{return Err(json!({"ok":false,"need_force":true,"msg":"此操作需要关闭 ZCode，请先保存当前任务。"}));}

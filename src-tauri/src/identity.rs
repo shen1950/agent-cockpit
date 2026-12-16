@@ -94,6 +94,19 @@ pub fn inspect_for(app_id: &str, data_dir: &str) -> Identity {
             id.files
         );
     }
+    // MiniMax Code 的凭据在 auth/<环境>/<地区>/mcode-public/auth.json，跟 mmproxy 认同一个文件：
+    // 额度、签到、「本机登录中」都从它取，档案状态不能另说一句"没登录"。
+    if app_id == "minimax" && id.state == "init" {
+        let logged = crate::mmproxy::auth_files(Path::new(data_dir))
+            .into_iter()
+            .any(|f| crate::mmproxy::read_cred_at(&f).is_some());
+        id.state = if logged { "logged" } else { "init" };
+        id.label = if logged {
+            "已登录 · 凭据保存在 auth/<环境>/<地区>/mcode-public/auth.json".into()
+        } else {
+            "已建立，未在 auth 下找到登录凭据".into()
+        };
+    }
     id
 }
 
@@ -146,5 +159,75 @@ pub fn inspect(data_dir: &str) -> Identity {
         label,
         files,
         product,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = tempfile::tempdir().unwrap().into_path();
+        let _ = std::fs::remove_dir(&dir);
+        let dir = dir.with_file_name(format!("cockpit-identity-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 按本机真实 `~/.minimax` 的形状搭：通用登录标记一个都没有，
+    /// 凭据在 `auth/<env>/<region>/mcode-public/auth.json`。
+    fn minimax_profile(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = scratch(tag);
+        std::fs::write(dir.join("config.yaml"), "model: x\n").unwrap();
+        let auth = dir.join("auth").join("prod").join("cn").join("mcode-public");
+        std::fs::create_dir_all(&auth).unwrap();
+        (dir, auth)
+    }
+
+    /// 凭据文件里的真实形状（mmproxy::read_cred_at 认的是 records 下第一条的 accessToken）。
+    const CRED: &str = r#"{"records":{"mmoat_x":{"accessToken":"mmoat_abc","refreshToken":"r1","expiresAtMs":0}}}"#;
+
+    #[test]
+    fn minimax_credential_counts_as_login_data() {
+        let (dir, auth) = minimax_profile("mm-cred");
+        std::fs::write(auth.join("auth.json"), CRED).unwrap();
+        let id = inspect_for("minimax", &dir.to_string_lossy());
+        assert_eq!(id.state, "logged");
+        assert_eq!(id.label, "已登录 · 凭据保存在 auth/<环境>/<地区>/mcode-public/auth.json");
+    }
+
+    #[test]
+    fn minimax_credential_without_token_stays_init() {
+        let (dir, auth) = minimax_profile("mm-notoken");
+        std::fs::write(auth.join("auth.json"), "{}").unwrap();
+        let id = inspect_for("minimax", &dir.to_string_lossy());
+        assert_eq!(id.state, "init");
+        assert_eq!(id.label, "已建立，未在 auth 下找到登录凭据");
+    }
+
+    #[test]
+    fn minimax_without_credential_stays_init() {
+        let (dir, _auth) = minimax_profile("mm-empty");
+        let id = inspect_for("minimax", &dir.to_string_lossy());
+        assert_eq!(id.state, "init");
+        assert_eq!(id.label, "已建立，未在 auth 下找到登录凭据");
+    }
+
+    #[test]
+    fn generic_marker_still_wins_for_minimax() {
+        let (dir, _auth) = minimax_profile("mm-generic");
+        std::fs::write(dir.join("credentials.json"), "{}").unwrap();
+        let id = inspect_for("minimax", &dir.to_string_lossy());
+        assert_eq!(id.state, "logged");
+    }
+
+    #[test]
+    fn other_products_keep_generic_verdict() {
+        let dir = scratch("other");
+        std::fs::write(dir.join("config.yaml"), "x").unwrap();
+        let id = inspect_for("opencode", &dir.to_string_lossy());
+        assert_eq!(id.state, "init");
+        assert!(id.label.starts_with("已写入"), "{}", id.label);
     }
 }

@@ -229,13 +229,12 @@ fn cached_quota(root: &Path, expected_uid: &str, force: bool) -> Result<CachedQu
     value
 }
 
-/// 客户端有没有在跑：按 exe 名认进程（这台机器上是 hyperConnect.exe）。
+/// 客户端有没有在跑：统一多级匹配链（这台机器上是 hyperConnect.exe）。
 /// 只用于"要不要替她把客户端开起来"，读不到进程时不阻止启动。
 fn client_running(app_id: &str) -> bool {
     let Some(app) = crate::registry::app_def(app_id) else { return false };
     if app.kind != "electron" && app.kind != "plain" && app.kind != "pwa" { return false; }
-    let name = crate::registry::exe_name(&app).to_lowercase();
-    !crate::procs::program_pids(&name, &crate::procs::snapshot_fresh()).is_empty()
+    !crate::procs::program_pids_app(&app, &crate::procs::snapshot_fresh()).is_empty()
 }
 
 /// C1：卡片已展示的联网时刻是基线。sqlite 读到的数新于基线就该秒回，

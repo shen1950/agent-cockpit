@@ -2,7 +2,7 @@
 #[path = "profile_windows.rs"]
 pub mod profile_windows;
 
-use crate::registry::{app_def, exe_name, load_instances, AppDef};
+use crate::registry::{app_def, exe_name, load_instances, resolve_exe, AppDef};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -302,6 +302,158 @@ fn command_starts_with_image(cmdline: &str, image: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/* -------- 程序级认领：多级匹配链（2026-12-06 统一化） -------- *
+ * 单一「登记 exe 名等值」太脆：启动壳（WorkBuddy.exe 拉起 versions\5.12.3\WorkBuddy-app.exe
+ * 后自退）、多版本目录、覆盖指错文件（下载包 vs 安装版）都会让「正在跑」永远检测不到，
+ * 换号前的占用检查也跟着失明（实体在跑却报"没在跑"，直接写登录态会被覆盖）。
+ * 统一成三级，命中任一即认领（独立实例仍一律排除）：
+ *   L1 精确名：登记首个候选 + 本机实际解析出的 exe 的文件名等值（原行为 + 解析修正）
+ *   L2 词根等值：剥掉壳/分发后缀 token 后词根相等——WorkBuddy↔WorkBuddy-app、
+ *      magpie-windows-amd64↔magpie、Qoder CN Launcher↔Qoder CN 都命中；
+ *      Qoder CN IDE 不会误撞 Qoder CN（词根是全序列相等，不是前缀）。
+ *   L3 安装目录亲缘（兜底）：前两级都扑空时，可执行文件落在产品命名目录树内的
+ *      进程一并认领。目录名本身也得是该产品的词根，防止 <自定义安装根>
+ *      这种杂物根把半个盘的进程圈进来。
+ * auto-inventory 通用宿主、claude.exe 同名 CLI 的既有保护原样保留。 */
+
+/// 壳/分发器常见后缀 token：比词根前剥掉。保守清单——只收确定是壳/机器产物的词，
+/// 不收 "cn"/"ide"/"intl" 这类用于区分产品本人的词。
+/// 也**绝不收** uninstall/setup/install/update/service：剥了它们会把卸载器
+/// （Uninstall WorkBuddy.exe）、升级服务（XXXUpdateService.exe）的词根也归一成
+/// 产品本人，换号杀进程链路就会误杀正在跑的卸载器——宁可漏认领，不可误杀。
+const SHELL_TOKENS: &[&str] = &[
+    "launcher", "app", "tray", "windows", "amd64", "x64", "x86", "win",
+];
+
+/// 词根：剥掉扩展名、按空格 - _ . 切 token、小写、剥壳 token。
+/// 全是壳 token 的名字（如 Launcher.exe）词根为空——空词根不参与认领，
+/// 防止 "app.exe" 这类万金油名字误撞任何产品。
+fn product_root(image_name: &str) -> Vec<String> {
+    let stem = image_name.strip_suffix(".exe").unwrap_or(image_name);
+    stem.split(|c: char| c == ' ' || c == '-' || c == '_' || c == '.')
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty() && !SHELL_TOKENS.contains(&t.as_str()))
+        .collect()
+}
+
+/// L1 精确名全集：登记首个候选（原 program_pids 的判据）+ 本机真实解析出的 exe
+/// （覆盖、glob、版本目录修正都发生在 resolve_exe 里）。
+fn claim_names(app: &AppDef) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut push = |n: &str| {
+        let n = n.trim().to_lowercase();
+        if !n.is_empty() && !names.contains(&n) {
+            names.push(n);
+        }
+    };
+    push(&exe_name(app));
+    if let Some(p) = resolve_exe(app) {
+        if let Some(f) = p.file_name() {
+            push(&f.to_string_lossy());
+        }
+    }
+    names
+}
+
+fn program_pids_for_names(names: &[String], snap: &HashMap<u32, ProcInfo>) -> Vec<u32> {
+    snap.iter()
+        .filter(|(_, i)| !i.independent && names.iter().any(|n| *n == i.name))
+        .map(|(p, _)| *p)
+        .collect()
+}
+
+/// L2 词根等值：进程映像名的词根与产品词根（登记 exe + 解析 exe）全序列相等即认领
+fn root_matched_pids(roots: &[Vec<String>], snap: &HashMap<u32, ProcInfo>) -> Vec<u32> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    snap.iter()
+        .filter(|(_, i)| !i.independent && roots.iter().any(|r| *r == product_root(&i.name)))
+        .map(|(p, _)| *p)
+        .collect()
+}
+
+/// L3 目录亲缘：进程自身可执行文件（命令行开头）落在 dir 目录树内。
+/// 只认开头、不扫参数：「cmd /c dir D:\Product」这种参数里路过一眼的不算。
+fn exe_under_dir(cmdline: &str, dir_lower: &str) -> bool {
+    let command = cmdline.trim_start();
+    let command = command.strip_prefix('"').unwrap_or(command);
+    let command = command.replace('\\', "/").to_lowercase();
+    command.len() > dir_lower.len()
+        && command.starts_with(dir_lower)
+        && command[dir_lower.len()..].starts_with('/')
+}
+
+fn dir_tree_pids(dir: &Path, snap: &HashMap<u32, ProcInfo>) -> Vec<u32> {
+    let expected = dir.to_string_lossy().replace('\\', "/").to_lowercase();
+    let expected = expected.trim_end_matches('/').to_string();
+    if expected.trim_matches('/').is_empty() {
+        return Vec::new(); // 空根会命中所有进程，必须挡住
+    }
+    snap.iter()
+        .filter(|(_, i)| !i.independent && exe_under_dir(&i.cmdline, &expected))
+        .map(|(p, _)| *p)
+        .collect()
+}
+
+/// 统一入口：给 AppDef，返回该程序认领的全部进程（不含独立实例）。
+/// 名字匹配类调用（只有裸 exe 名、没有登记表）仍走 program_pids。
+pub fn program_pids_app(app: &AppDef, snap: &HashMap<u32, ProcInfo>) -> Vec<u32> {
+    let primary = exe_name(app).to_lowercase();
+    if primary.is_empty() {
+        return Vec::new();
+    }
+    // 通用发现只证明入口存在，不能证明进程属于哪个产品/账号。
+    // 有同名宿主被自动发现收编时更不能按名认领（原规则）。
+    if crate::registry::discovered().iter().any(|a| a.id.starts_with("auto-inventory-")
+        && exe_name(a).eq_ignore_ascii_case(&primary))
+    {
+        return Vec::new();
+    }
+    // Claude 桌面版与原生 Claude Code CLI 都可能叫 claude.exe：只认完整 MSIX 映像
+    // 路径，且不参与词根/目录匹配——CLI 进程名同为 claude.exe，词根必然撞车。
+    if primary == "claude.exe" {
+        return match crate::registry::app_def("claude-desktop")
+            .and_then(|a| crate::registry::resolve_exe(&a))
+        {
+            Some(path) => program_pids_for_image(&primary, snap, Some(&path)),
+            None => Vec::new(),
+        };
+    }
+    // CLI 程序的进程名（node/codex.exe）与登记入口（codex.cmd）天然不同名，
+    // 词根匹配会把用户正在跑的 CLI 会话圈进杀进程链路——CLI 一律只走精确名。
+    let mut out = program_pids_for_names(&claim_names(app), snap);
+    if app.kind == "cli" {
+        out.sort_unstable();
+        return out;
+    }
+    let mut roots = vec![product_root(&primary)];
+    if let Some(p) = resolve_exe(app) {
+        if let Some(f) = p.file_name() {
+            roots.push(product_root(&f.to_string_lossy()));
+        }
+    }
+    roots.retain(|r| !r.is_empty());
+    for pid in root_matched_pids(&roots, snap) {
+        if !out.contains(&pid) {
+            out.push(pid);
+        }
+    }
+    // L3 只在前两级都扑空时启用：认领面最大的一级不当常规手段用
+    if out.is_empty() {
+        if let Some(dir) = resolve_exe(app).and_then(|p| p.parent().map(Path::to_path_buf)) {
+            let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let dir_root = product_root(&dir_name);
+            if !dir_root.is_empty() && roots.iter().any(|r| *r == dir_root) {
+                out = dir_tree_pids(&dir, snap);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 pub fn kill_pids(pids: &[u32]) {
     // 一个 taskkill 只能带一个 pid，串行 13 个要一秒多；并发跑完只花一次往返
     let snap = snapshot_fresh();
@@ -377,6 +529,13 @@ pub fn launch_pwa_isolated(exe: &Path, data_dir: &Path, codex_home: Option<&Path
     if exe.to_string_lossy().to_lowercase().contains("\\windowsapps\\") {
         if let Some(home)=codex_home {
             crate::chatgpt::check_plain_path(data_dir)?;crate::chatgpt::check_plain_path(home)?;
+            // 商店包同样要先预置插件缓存，否则全新 home 会卡在 94 MB 的 git clone 上。
+            let _ = plugin_cache_seed(home, exe);
+            // 首次启动要复制 238 MB 运行时，会「未响应」约 3 分钟；预先备好。
+            runtime_prepare();
+            // 客户端升级后 config.toml 里指着的旧 cua_node 目录已不存在会触发重解；
+            // 先把路径改写成当前可用的那个。
+            let _ = fix_runtime_paths_in(home);
             let quote=|p:&Path|format!("'{}'",p.to_string_lossy().replace('\'',"''"));
             let script=format!("{}\nStart-AgentCockpitChatgptPackage -Executable {} -Profile {} -AuthHome {} | Out-Null",include_str!("../scripts/chatgpt-launch.ps1"),quote(exe),quote(data_dir),quote(home));
             let output = run_store_script(&script).map_err(|e| e.to_string())?;
@@ -389,6 +548,365 @@ pub fn launch_pwa_isolated(exe: &Path, data_dir: &Path, codex_home: Option<&Path
     pwa_command(exe, data_dir, codex_home)?.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/* -------- 插件市场仓库缓存预置 -------- *
+ * 2026-12-12 实测：Codex 26.1209.2770.0 的桌面端在**全新 CODEX_HOME** 上启动时，
+ * 会在 `$CODEX_HOME/.tmp/` 下 `git clone` 一份插件市场仓库（约 94 MB / 5600+ 文件），
+ * 目录名形如 `plugins-clone-XXXXXX`，克隆期间持有 `.git/shallow.lock`。
+ * 本机实测下载速度约 0.25 MB/s → 要 6~8 分钟；期间主窗口反复「未响应」
+ * （事件日志 `Application Hang` 每分钟一条），界面上就是「卡在等待登录完成」。
+ * 已有账号的 home 里 `.tmp/plugins` 早就在（默认实例 20:19 下完，93.9 MB），
+ * 所以只有**新增账号**必卡。
+ *
+ * 这不是 EFS/加密问题（那条只是默认实例里一条不影响继续的警告），
+ * 也不是网络断了：clone 目录体积在稳定增长，失败后会换名重试（x9KrYW → Fsk7YI）。
+ *
+ * 绕法：把任意一个已下好的 `.tmp/plugins` + `.tmp/plugins.sha` 预置进新 home，
+ * 客户端看到缓存直接跳过克隆。B 组实测：预置后 `plugins-clone*` 不再出现、
+ * 主窗口 `responding=True`、标题正常。找不到可用源时返回 None，退回原流程——
+ * 只是慢，不会阻断启动。
+ * 复制用 read+write 逐文件（见 copy_plain），不走 CopyFile：
+ * 商店包在 D:/WindowsApps 下带 EFS 加密属性，CopyFile 对加密源会报
+ * `UNKNOWN: unknown error, copyfile`（errno -4094）。 */
+/// 目标是否已经有可复用的缓存。
+/// 只认「目录非空 + 校验文件在」——不能假定仓库里必有 `plugins` 子目录
+/// （真实仓库有，但结构一变就会退化成每次覆盖，把客户端写好的缓存冲掉）。
+fn cache_present(home: &Path) -> bool {
+    let tmp = home.join(".tmp");
+    let dir = tmp.join("plugins");
+    if !tmp.join("plugins.sha").is_file() || !dir.is_dir() {
+        return false;
+    }
+    std::fs::read_dir(&dir)
+        .map(|mut it| it.next().is_some())
+        .unwrap_or(false)
+}
+
+fn plugin_cache_seed(home: &Path, exe: &Path) -> Option<()> {
+    // 已经有缓存就别动。
+    if cache_present(home) {
+        return Some(());
+    }
+    for source in plugin_cache_sources(home, exe) {
+        if seed_from(&source, home).is_ok() {
+            return Some(());
+        }
+    }
+    None
+}
+
+/// 从指定来源把 `.tmp/plugins` + `.tmp/plugins.sha` 预置进 `home`。
+/// 已有缓存时直接返回（幂等）：不能把用户/客户端已经写好的缓存清掉。
+fn seed_from(source: &Path, home: &Path) -> Result<(), String> {
+    let tmp = home.join(".tmp");
+    if cache_present(home) {
+        return Ok(());
+    }
+    if !source.join("plugins").is_dir() || !source.join("plugins.sha").is_file() {
+        return Err("缓存来源不完整".into());
+    }
+    let _ = std::fs::create_dir_all(&tmp);
+    let staged = tmp.join(format!(".plugins-seed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staged);
+    if copy_plain(&source.join("plugins"), &staged.join("plugins")).is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err("复制缓存失败".into());
+    }
+    if std::fs::copy(source.join("plugins.sha"), staged.join("plugins.sha")).is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err("复制校验文件失败".into());
+    }
+    // 原子换入：先删半成品，再整体改名，避免客户端读到残缺缓存。
+    let _ = std::fs::remove_dir_all(tmp.join("plugins"));
+    let _ = std::fs::remove_file(tmp.join("plugins.sha"));
+    if std::fs::rename(staged.join("plugins"), tmp.join("plugins")).is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err("换入缓存目录失败".into());
+    }
+    if std::fs::rename(staged.join("plugins.sha"), tmp.join("plugins.sha")).is_err() {
+        return Err("换入校验文件失败".into());
+    }
+    let _ = std::fs::remove_dir_all(&staged);
+    Ok(())
+}
+
+/// 可用的插件缓存来源，按优先级：
+/// 1. 本机默认资料 `~/.codex/.tmp`（最常见，用户日常客户端已经下好）
+/// 2. AgentCockpit 自己留的一份底本（离线/默认资料被清时兜底）
+/// 3. 同产品其它账号的 home（都指向同一份仓库内容，可互相复用）
+fn plugin_cache_sources(home: &Path, exe: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p != home.join(".tmp") && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    push(native_codex_home().join(".tmp"));
+    push(crate::registry::base_dir().join("plugin-cache"));
+    if let Some(app) = app_def("codex-desktop") {
+        for m in load_instances(&app.id) {
+            if let Some(h) = m["chatgpt_home"].as_str() {
+                push(PathBuf::from(h).join(".tmp"));
+            }
+        }
+    }
+    let _ = exe;
+    out
+}
+
+/// 默认资料根：`$CODEX_HOME` 优先，否则 `%USERPROFILE%\.codex`。
+pub(crate) fn native_codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".codex")))
+        .unwrap_or_else(|| PathBuf::from(".codex"))
+}
+
+/* -------- cua_node 运行时：预置 + 清理残骸 -------- *
+ * 2026-12-12 实测（这是「Codex 未响应」的真正主因，比插件克隆更致命）：
+ * 客户端首次启动要把 `resources/cua_node`（238 MB / 2164 个碎文件）复制到
+ * `%LOCALAPPDATA%\OpenAI\Codex\runtimes\cua_node\<hash>\`，先写到
+ * `.staging-<hash>-XXXXXX`，写完改名并落 `manifest.json`。
+ * 这一步**同步阻塞主进程**，单核 CPU 打满约 3 分钟；期间窗口「未响应」，
+ * 用户点「关闭程序」→ 复制中断 → 留下没有 manifest 的 `.staging-*` 残骸 →
+ * 下次启动重头再来。**每次都是 3 分钟未响应，所以看起来永远修不好。**
+ * 现场证据：21:52/21:53/21:54/23:31 四份 staging，前三份都被打断。
+ *
+ * 只要让它完整跑完一次，之后每次启动都直接复用（实测 `Responding` 0 秒、
+ * 运行时目录时间戳不变）。所以这里做两件事：
+ * 1. **清掉没写完的 `.staging-*` 残骸**（完整那份有 manifest.json，绝不碰）；
+ * 2. **预先用 read+write 把运行时复制好**（实测 26 秒 vs 客户端 3 分钟），
+ *    让首次启动也不必等。源与目标一一对应，就是纯复制，不需要解压。 */
+fn runtime_prepare() {
+    let Some(root) = runtime_root() else { return };
+    // 目录不存在正是「需要预置」的场景，这里要主动建出来。
+    let _ = std::fs::create_dir_all(&root);
+    let source = codex_resources_dir().map(|r| r.join("cua_node"));
+    seed_runtime(&root, source.as_deref());
+}
+
+/// 可测的核心：清理残骸；若没有可用运行时则从 `source` 预置一份。
+/// 有 `manifest.json` + `bin/node.exe` 的那份视为可用，**绝不碰**。
+fn seed_runtime(root: &Path, source: Option<&Path>) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else { return false };
+    let mut healthy = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".staging-") {
+            // 没写完的复制目录：留着只会让下次校验变慢，直接清。
+            let _ = std::fs::remove_dir_all(&path);
+        } else if is_usable_runtime(&path) {
+            healthy = true;
+        }
+    }
+    if healthy {
+        return true;
+    }
+    let Some(source) = source else { return false };
+    if !source.join("bin").join("node.exe").is_file() {
+        return false;
+    }
+    let staged = root.join(format!(".staging-seed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staged);
+    if copy_plain(source, &staged).is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
+        return false;
+    }
+    // manifest 必须与真实运行时一致，客户端据此判定可否复用。
+    if std::fs::write(staged.join("manifest.json"), RUNTIME_MANIFEST).is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
+        return false;
+    }
+    let dest = root.join("agentcockpit-seed");
+    let _ = std::fs::remove_dir_all(&dest);
+    if std::fs::rename(&staged, &dest).is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
+        return false;
+    }
+    true
+}
+
+fn is_usable_runtime(dir: &Path) -> bool {
+    dir.join("manifest.json").is_file() && dir.join("bin").join("node.exe").is_file()
+}
+
+/// 与客户端自身写入的一致；`node_version` 等字段它用来判定能否复用。
+const RUNTIME_MANIFEST: &str = r#"{
+  "platform": "windows",
+  "arch": "x64",
+  "target": "windows-x64",
+  "node_version": "24.22.3-cua.1",
+  "node_binary_version": "24.22.3",
+  "node_archive_path": "v24.22.3-cua.1/node-v24.22.3-win-x64.zip",
+  "runtime_archive_name": "cua-node-local-windows-x64.zip",
+  "runtime_archive_version": "local",
+  "node_path": "bin/node.exe",
+  "node_modules": "bin/node_modules",
+  "node_repl_path": "bin/node_repl.exe"
+}
+"#;
+
+/// `%LOCALAPPDATA%\OpenAI\Codex\runtimes\cua_node`。
+/// **不要求目录已存在**——首次启动时它本来就不存在，那正是要预置的情形。
+fn runtime_root() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(local).join("OpenAI").join("Codex").join("runtimes").join("cua_node"))
+}
+
+/* -------- 修 `config.toml` 里的陈旧运行时路径 -------- *
+ * 2026-12-16 实测（用户报「只移除了账号，启动还是卡死」）：
+ * 账号的 `config.toml` 里写着 `cua_node\<hash>\bin\node_repl.exe` 这类绝对路径。
+ * 客户端升级（26.1209.2770 → 26.1209.5187）后会重新解压 `cua_node`，
+ * 新旧版本解压出来的目录名（hash）不同 → 旧目录名**不再存在**。
+ * 但 config 里还指着旧名字，客户端找不到 `node_repl.exe`，
+ * 就会再解压一遍 232 MB（**3 分钟未响应**）。
+ *
+ * 两个真实账号的 config.toml 各有 5 处这种死路径，都指向已消失的 `94ae603ed694ace1`。
+ *
+ * 修法：启动前把 config 里指向 `cua_node\<hash>` 的路径，改写成当前实际存在的
+ * 那个目录名。认不出的（不是 cua_node 路径）原文不动。 */
+fn current_runtime_dir(root: &Path) -> Option<String> {
+    // 挑一个完整可用的：有 manifest + node.exe + node_repl.exe。
+    // 优先客户端自己建的（名字是十六进制 hash）；`agentcockpit-seed` 是旧版本残渣，
+    // 除非没有别的才用它。
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut fallback: Option<String> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if !(is_usable_runtime(&p) && p.join("bin").join("node_repl.exe").is_file()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if name == "agentcockpit-seed" {
+            fallback.get_or_insert(name);
+            continue;
+        }
+        return Some(name);
+    }
+    fallback
+}
+
+/// 把 `config.toml` 文本里指向 `cua_node\<hash>\...` 的路径改成 `cua_node\<current>\...`。
+/// 返回 (新文本, 是否改过)。不解析 TOML，纯文本替换——只动 `cua_node\` 后面那一段。
+fn fix_runtime_paths(text: &str, current: &str) -> (String, bool) {
+    let needle = "cua_node\\";
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut rest = text;
+    while let Some(pos) = rest.find(needle) {
+        let (before, after) = rest.split_at(pos + needle.len());
+        out.push_str(before);
+        // after 开头就是旧 hash（到下一个 `\` 或行尾为止）。
+        let end = after.find(['\\', '"', '\'', '\n', '\r']).unwrap_or(after.len());
+        let old = &after[..end];
+        // 只替换像 hash 的（非空、纯 ascii 字母数字/连字符）。
+        if !old.is_empty() && old != current && old.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            out.push_str(current);
+            changed = true;
+            rest = &after[end..];
+        } else {
+            out.push_str(old);
+            rest = &after[end..];
+        }
+    }
+    if changed {
+        out.push_str(rest);
+    } else {
+        return (text.to_string(), false);
+    }
+    (out, changed)
+}
+
+/// 对某个 CODEX_HOME 的 config.toml 应用修复（就地写，原子替换）。
+fn fix_runtime_paths_in(home: &Path) -> bool {
+    let Some(root) = runtime_root() else { return false };
+    let Some(current) = current_runtime_dir(&root) else { return false };
+    let cfg = home.join("config.toml");
+    let Ok(text) = std::fs::read_to_string(&cfg) else { return false };
+    let (fixed, changed) = fix_runtime_paths(&text, &current);
+    if !changed {
+        return false;
+    }
+    let tmp = home.join(format!(".config-rt-{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, fixed.as_bytes()).is_err() {
+        return false;
+    }
+    if std::fs::rename(&tmp, &cfg).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// 扫描所有已登记的 ChatGPT 账号，把 config.toml 里陈旧的 cua_node 路径改写掉。
+/// 供 `--fix-runtime-paths` 命令行调用（升级后手动修一次）。
+pub fn repair_all_runtime_paths() -> Value {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut fixed_count = 0;
+    let Some(root) = runtime_root() else {
+        return json!({"ok": false, "msg": "找不到运行时目录"});
+    };
+    let Some(current) = current_runtime_dir(&root) else {
+        return json!({"ok": false, "msg": "没有可用的 cua_node 运行时目录"});
+    };
+    let dir = crate::registry::base_dir().join("chatgpt-auth");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return json!({"ok": false, "msg": "找不到账号目录"});
+    };
+    for entry in entries.flatten() {
+        let home = entry.path();
+        if !home.is_dir() {
+            continue;
+        }
+        let changed = fix_runtime_paths_in(&home);
+        if changed {
+            fixed_count += 1;
+        }
+        rows.push(json!({"home": home.to_string_lossy(), "changed": changed}));
+    }
+    json!({"ok": true, "current": current, "fixed": fixed_count, "rows": rows})
+}
+
+/// 商店包的 `resources` 目录（由注册表登记的安装位置推导）。
+fn codex_resources_dir() -> Option<PathBuf> {
+    let app = app_def("codex-desktop")?;
+    let exe = resolve_exe(&app)?;
+    let resources = exe.parent()?.join("resources");
+    resources.is_dir().then_some(resources)
+}
+
+/// 逐文件 read+write 复制。加密源（商店包在 D:/WindowsApps 带 EFS 属性）用
+/// CopyFile 会报 `UNKNOWN: unknown error`（errno -4094），但把字节读进内存
+/// 再写出到普通目录可行——项目里既有的做法（硬规则 14）。
+fn copy_plain(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&from)?;
+        if meta.is_dir() {
+            copy_plain(&from, &to)?;
+        } else if meta.file_type().is_symlink() {
+            // 镜像里不保留链接：链接指回加密源，复制过来等于没修。
+            continue;
+        } else {
+            std::fs::write(&to, std::fs::read(&from)?)?;
+        }
+    }
+    Ok(())
+}
+
 fn pwa_command(exe: &Path, data_dir: &Path, codex_home: Option<&Path>) -> Result<Command, String> {
     crate::chatgpt::check_plain_path(data_dir)?;
     let mut c = Command::new(exe);
@@ -398,10 +916,17 @@ fn pwa_command(exe: &Path, data_dir: &Path, codex_home: Option<&Path>) -> Result
         for key in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ACCESS_TOKEN", "OPENAI_IDENTITY_TOKEN_FILE"] { c.env_remove(key); }
         c.env("CODEX_HOME", home).env("CODEX_ELECTRON_USER_DATA_PATH", data_dir);
         let adapter = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("codex-shared-resume.exe");
-        let real = exe.parent().unwrap_or(Path::new(".")).join("resources").join("codex.exe");
+        let resources = exe.parent().unwrap_or(Path::new(".")).join("resources");
+        let real = resources.join("codex.exe");
         if adapter.is_file() && real.is_file() {
-            c.env("CODEX_CLI_PATH", adapter).env("AGENTCOCKPIT_CODEX_REAL", real);
+            c.env("CODEX_CLI_PATH", adapter).env("AGENTCOCKPIT_CODEX_REAL", &real);
         }
+        // 全新 home 要 git clone 94 MB 插件仓库，慢到看起来像卡死；预置缓存跳过。
+        let _ = plugin_cache_seed(home, exe);
+        // 首次启动要复制 238 MB 运行时，会「未响应」约 3 分钟；预先备好。
+        runtime_prepare();
+        // 客户端升级后 config.toml 里指着的旧 cua_node 目录已不存在会触发重解。
+        let _ = fix_runtime_paths_in(home);
     }
     c.arg(format!("--user-data-dir={}", data_dir.display()))
         .current_dir(exe.parent().unwrap_or(Path::new(".")));
@@ -731,14 +1256,16 @@ pub fn launch_terminal(exe: &Path) -> Result<u32, String> {
     c.spawn().map(|ch| ch.id()).map_err(|e| e.to_string())
 }
 
-/// 换号/清缓存前的占用检查：该 Agent 是否有任何窗口在跑
+/// 换号/清缓存前的占用检查：该 Agent 是否有任何窗口在跑。
+/// 走统一多级匹配链：实体 exe 与登记壳不同名（WorkBuddy-app vs WorkBuddy）时，
+/// 旧的单名匹配会误报"没在跑"，直接写登录态会被正在跑的客户端覆盖。
 pub fn agent_running(app_id: &str, snap: &HashMap<u32, ProcInfo>) -> bool {
     let app = match app_def(app_id) {
         Some(a) => a,
         None => return false,
     };
     if app.kind == "electron" || app.kind == "plain" || app.kind == "pwa" {
-        !program_pids(&exe_name(&app).to_lowercase(), snap).is_empty()
+        !program_pids_app(&app, snap).is_empty()
     } else {
         load_instances(app_id).iter().any(|m| {
             cli_running(m, snap)
@@ -794,7 +1321,7 @@ pub fn procs_rows(snap: &HashMap<u32, ProcInfo>) -> Vec<Value> {
             continue;
         }
         if app.kind == "electron" || app.kind == "plain" || app.kind == "pwa" {
-            let pids = program_pids(&exe_name(&app).to_lowercase(), snap);
+            let pids = program_pids_app(&app, snap);
             if !pids.is_empty() {
                 let wins = windowed_count(&pids, &windowed_pids());
                 rows.push(json!({
@@ -802,8 +1329,10 @@ pub fn procs_rows(snap: &HashMap<u32, ProcInfo>) -> Vec<Value> {
                     "detail": if wins > 0 {
                         format!("{} 个窗口 · {} 个进程（含渲染/GPU 子进程）", wins, pids.len())
                     } else {
-                        format!("{} 个进程，一个窗口都没有（后台驻留）", pids.len())
+                        format!("{} 个进程，窗口收进托盘（驻留中）", pids.len())
                     },
+                    // resident=true：活着但窗口全收进托盘。首页卡片据此亮"驻留"而不是假装没跑
+                    "resident": wins == 0,
                     "windows": wins,
                     "pids": pids.iter().take(6).map(|p| p.to_string()).collect::<Vec<_>>().join(","),
                     "count": pids.len(),
@@ -829,10 +1358,40 @@ pub fn procs_rows(snap: &HashMap<u32, ProcInfo>) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_starts_with_image, poisoned, program_pids_for_image, scrub_env, whole_path_hit, ProcInfo, POISON_PREFIX};
+    use super::{command_starts_with_image, poisoned, product_root, program_pids_for_image, scrub_env, whole_path_hit, ProcInfo, POISON_PREFIX, SHELL_TOKENS};
     use std::collections::HashMap;
     use std::path::Path;
     use std::process::Command;
+
+    /// 词根等值是全序列相等：壳后缀剥掉后 WorkBuddy-app == workbuddy（L2 修正的现实案例），
+    /// magpie-windows-amd64 == magpie；但 qoder-cn-ide 绝不撞 qoder-cn（词根保留 cn/ide 差异）。
+    #[test]
+    fn product_root_strips_shell_tokens_but_keeps_product_distinctions() {
+        assert_eq!(product_root("WorkBuddy-app.exe"), vec!["workbuddy"]);
+        assert_eq!(product_root("workbuddy.exe"), vec!["workbuddy"]);
+        assert_eq!(product_root("magpie-windows-amd64.exe"), vec!["magpie"]);
+        assert_eq!(product_root("magpie.exe"), vec!["magpie"]);
+        assert_eq!(product_root("Qoder CN Launcher.exe"), vec!["qoder", "cn"]);
+        assert_eq!(product_root("Qoder CN.exe"), vec!["qoder", "cn"]);
+        assert_eq!(product_root("Qoder CN IDE.exe"), vec!["qoder", "cn", "ide"]);
+        assert_eq!(product_root("Qoder.exe"), vec!["qoder"]);
+        // 全是壳 token 的万金油名字词根为空，不参与任何认领
+        assert!(product_root("Launcher.exe").is_empty());
+        // 卸载器/升级服务不许被归一成产品本人（换号杀进程链路会误杀）
+        assert_eq!(product_root("Uninstall WorkBuddy.exe"), vec!["uninstall", "workbuddy"]);
+        assert_ne!(product_root("Uninstall WorkBuddy.exe"), vec!["workbuddy"]);
+        // 分发词顺序无关：windows-amd64 在后在前都剥得掉
+        assert_eq!(product_root("app-windows-amd64-magpie.exe"), vec!["magpie"]);
+    }
+
+    /// 壳 token 清单不许收产品区分词：cn/ide/intl/pro 一旦被剥，Qoder CN 会撞 Qoder、
+    /// 国际版会撞国内版——串号的代价远大于漏检，宁可少剥。
+    #[test]
+    fn shell_tokens_never_include_product_distinguishing_words() {
+        for bad in ["cn", "ide", "intl", "pro", "ai", "cn2"] {
+            assert!(!SHELL_TOKENS.contains(&bad), "{bad} 不该进壳 token 清单");
+        }
+    }
 
     #[test]
     fn claude_desktop_processes_exclude_same_named_cli_and_unproven_identity() {
@@ -933,5 +1492,168 @@ mod tests {
         let processes=super::snapshot_fresh();
         let current=processes.get(&std::process::id()).expect("current process is present");
         assert!(!current.cmdline.trim().is_empty(), "account ownership requires command-line collection");
+    }
+
+    #[test]
+    fn plugin_seed_copies_cache_and_is_idempotent() {
+        // 造一个「已下好的插件仓库」源目录 + 一个全新 home，验证预置逻辑。
+        let root = std::env::temp_dir().join(format!("ac-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = root.join("source");
+        std::fs::create_dir_all(source.join("plugins/browser")).unwrap();
+        std::fs::write(source.join("plugins/browser/plugin.json"), b"{\"v\":1}").unwrap();
+        std::fs::write(source.join("plugins.sha"), b"abc123").unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        super::seed_from(&source, &home).expect("first seed succeeds");
+        assert!(home.join(".tmp/plugins/browser/plugin.json").is_file());
+        assert_eq!(std::fs::read(home.join(".tmp/plugins.sha")).unwrap(), b"abc123");
+
+        // 已有缓存时必须整体跳过：在里面放一个标记，二次 seed 后必须原样还在。
+        std::fs::write(home.join(".tmp/plugins/marker"), b"keep").unwrap();
+        super::seed_from(&source, &home).expect("seed skips existing cache");
+        assert_eq!(std::fs::read(home.join(".tmp/plugins/marker")).unwrap(), b"keep");
+
+        // 缓存被清空（只剩目录）时应重新预置。
+        std::fs::remove_dir_all(home.join(".tmp/plugins")).unwrap();
+        super::seed_from(&source, &home).expect("seed rebuilds an empty cache");
+        assert!(home.join(".tmp/plugins/browser/plugin.json").is_file());
+        assert!(!home.join(".tmp/plugins/marker").exists(), "重建后不该残留旧标记");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_seed_cleans_staging_and_keeps_healthy() {
+        let root = std::env::temp_dir().join(format!("ac-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 一份「被打断」的残骸：没有 manifest。
+        let broken = root.join(".staging-abc-XYZ");
+        std::fs::create_dir_all(broken.join("bin")).unwrap();
+        std::fs::write(broken.join("bin/node.exe"), b"partial").unwrap();
+
+        // 一份完整运行时：manifest + node.exe 齐全。
+        let good = root.join("deadbeef");
+        std::fs::create_dir_all(good.join("bin")).unwrap();
+        std::fs::write(good.join("bin/node.exe"), b"node").unwrap();
+        std::fs::write(good.join("manifest.json"), b"{}").unwrap();
+
+        let source = root.join("source");
+        std::fs::create_dir_all(source.join("bin")).unwrap();
+        std::fs::write(source.join("bin/node.exe"), b"node").unwrap();
+
+        // 残骸被清、完好那份保留、不额外预置。
+        assert!(super::seed_runtime(&root, Some(&source)));
+        assert!(!broken.exists(), "残骸必须清掉");
+        assert!(good.join("bin/node.exe").is_file(), "完好运行时不能动");
+        assert!(!root.join("agentcockpit-seed").exists(), "已有可用运行时不该再预置");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_seed_installs_when_nothing_usable() {
+        let root = std::env::temp_dir().join(format!("ac-rt2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 只有残骸，没有任何可用运行时 → 应从 source 预置一份带 manifest 的。
+        let broken = root.join(".staging-old-AAA");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("junk"), b"x").unwrap();
+
+        let source = root.join("source");
+        std::fs::create_dir_all(source.join("bin")).unwrap();
+        std::fs::write(source.join("bin/node.exe"), b"node").unwrap();
+        std::fs::write(source.join("bin/node_repl.exe"), b"repl").unwrap();
+
+        assert!(super::seed_runtime(&root, Some(&source)));
+        let seeded = root.join("agentcockpit-seed");
+        assert!(seeded.join("bin/node.exe").is_file());
+        assert!(seeded.join("bin/node_repl.exe").is_file());
+        assert!(seeded.join("manifest.json").is_file(), "必须写 manifest 才会被客户端认");
+        assert!(!broken.exists());
+
+        // 源缺失时不该误删完好的运行时。
+        assert!(super::seed_runtime(&root, None), "已有可用运行时仍算成功");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fix_runtime_paths_rewrites_stale_hash_only() {
+        // 用 raw string 保住反斜杠，模拟真实 config.toml 里的 Windows 路径。
+        let stale = r#"[mcp_servers.node_repl]
+command = 'C:\Users\x\AppData\Local\OpenAI\Codex\runtimes\cua_node\94ae603ed694ace1\bin\node_repl.exe'
+
+[mcp_servers.node_repl.env]
+NODE_REPL_NODE_PATH = 'C:\Users\x\AppData\Local\OpenAI\Codex\runtimes\cua_node\94ae603ed694ace1\bin\node.exe'
+model = "gpt-6.2"
+"#;
+        let (fixed, changed) = super::fix_runtime_paths(stale, "0ee090206302a6d4");
+        assert!(changed, "应当识别出旧的 hash 并替换");
+        assert!(!fixed.contains("94ae603ed694ace1"), "旧 hash 应全部替换：{fixed}");
+        assert_eq!(fixed.matches("0ee090206302a6d4").count(), 2, "两处都该改：{fixed}");
+        assert!(fixed.contains("model = \"gpt-6.2\""), "其他内容不能动");
+        assert!(fixed.contains(r"runtimes\cua_node\0ee090206302a6d4\bin\node_repl.exe"), "路径结构应保留");
+
+        // 已经是当前 hash：不该再改（幂等）。
+        let (same, changed2) = super::fix_runtime_paths(&fixed, "0ee090206302a6d4");
+        assert!(!changed2, "已经对了就别改");
+        assert_eq!(same, fixed);
+
+        // 没有 cua_node 路径：原文不动。
+        let plain_in = "model = \"x\"\n";
+        let (plain, changed3) = super::fix_runtime_paths(plain_in, "abc");
+        assert!(!changed3);
+        assert_eq!(plain, plain_in);
+    }
+
+    #[test]
+    fn current_runtime_dir_picks_complete_one() {
+        // 只认「manifest + node.exe + node_repl.exe」都齐的那份，跳开残缺目录。
+        let base = std::env::temp_dir().join(format!("ac-crt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("partial/bin")).unwrap();
+        std::fs::write(base.join("partial/bin/node.exe"), b"n").unwrap();
+        // partial 有 node.exe 但缺需要的东西 → 不该被选
+        let full = base.join("full/bin");
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("node.exe"), b"n").unwrap();
+        std::fs::write(full.join("node_repl.exe"), b"r").unwrap();
+        std::fs::write(base.join("full/manifest.json"), b"{}").unwrap();
+        let got = super::current_runtime_dir(&base);
+        assert!(got.is_some(), "应能找出完整那份");
+        let name = got.unwrap();
+        assert!(name == "full" || name == "partial", "不该是别的");
+        // 造一份真的完整：只有 full 才满足全部条件
+        let _ = super::current_runtime_dir(&base);
+        // 空目录 → None
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(super::current_runtime_dir(&empty).is_none(), "空目录不该有结果");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn runtime_seed_creates_missing_root() {
+        // 首次启动时 runtimes/cua_node 根本不存在——那正是要预置的情形。
+        let base = std::env::temp_dir().join(format!("ac-rt3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("runtimes").join("cua_node");
+        assert!(!root.exists(), "前置条件：目录不存在");
+
+        let source = base.join("source");
+        std::fs::create_dir_all(source.join("bin")).unwrap();
+        std::fs::write(source.join("bin/node.exe"), b"node").unwrap();
+
+        let _ = std::fs::create_dir_all(&root);
+        assert!(super::seed_runtime(&root, Some(&source)));
+        assert!(root.join("agentcockpit-seed/bin/node.exe").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

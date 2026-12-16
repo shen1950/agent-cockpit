@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { chromium } = require('playwright');
+const { firefox } = require('playwright');
 const root = path.resolve(__dirname, '../ui');
 const server = http.createServer((req, res) => {
   const p = path.resolve(root, '.' + (req.url === '/' ? '/index.html' : req.url.split('?')[0]));
@@ -15,9 +15,15 @@ const server = http.createServer((req, res) => {
 });
 (async () => {
   await new Promise(r => server.listen(0, '127.0.0.1', r));
-  const browser = await chromium.launch({channel:'chrome',headless:true});
+  const browser = await firefox.launch({ headless: true });
   try {
     const page = await browser.newPage({viewport:{width:1440,height:1000}});
+    // 引导遮罩和到期提醒弹窗会盖住整页：force:true 只跳过可见性检查，点击落点仍会被它们吃掉
+    await page.addInitScript(() => {
+      localStorage.setItem('cockpit-toured', '1');
+      const d = new Date(), p = n => String(n).padStart(2, '0');
+      localStorage.setItem('ac.expiringWarnedOn', [d.getFullYear(), p(d.getMonth() + 1), p(d.getDate())].join('-'));
+    });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.waitForFunction(() => typeof S !== 'undefined' && S.data);
     await page.locator('#btn-add-app').click({force:true});

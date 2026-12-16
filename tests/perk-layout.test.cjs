@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { chromium } = require('playwright');
+const { firefox } = require('playwright');
 
 const root = path.resolve(__dirname, '../ui');
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
@@ -25,7 +25,7 @@ const server = http.createServer((req, res) => {
 const PERKS = [
   { id: 'p1', app: 'qoder-cn', app_name: 'Qoder CN', title: 'Deepseek-V4.1-flash 0×', detail: '', ends_on: '2026-10-31', daily: false, url: '', live: true, days_left: 4 },
   { id: 'p2', app: 'qoder-cn', app_name: 'Qoder CN', title: '每天免费用 Qwen3.8-Flash', detail: '官方公告至今没给结束日期（另有 09:00/15:00 的监控任务盯着）', ends_on: '', daily: true, url: '', live: true, days_left: null },
-  { id: 'p3', app: 'workbuddy-intl', app_name: 'WorkBuddy 国际版', title: 'Deepseek-V4.1-flash 0×', detail: '', ends_on: '', daily: true, url: '', live: true, days_left: null },
+  { id: 'p3', app: 'workbuddy-intl', app_name: 'WorkBuddy AI', title: 'Deepseek-V4.1-flash 0×', detail: '', ends_on: '', daily: true, url: '', live: true, days_left: null },
   { id: 'p4', app: '', app_name: '通用', title: 'DeepSeek-V4 flash 倍率 0', detail: '按倍率计费的产品里这一档等于免费用', ends_on: '', daily: true, url: '', live: true, days_left: null },
 ];
 
@@ -136,21 +136,29 @@ async function verifyPage(page, base) {
     const pdWrap = await page.evaluate(() => getComputedStyle(document.querySelector('#perks-list .perk:not(.inv) .pd')).textOverflow);
     check(pdWrap !== 'ellipsis', `[${width}px] 内容还是 text-overflow:ellipsis`);
 
-    // ③ 编辑：先开「添加福利」表单，再去点某一条的「编辑」，必须切过去
+    // ③ 点「＋ 添加福利」→ 必须弹出一个浮窗表单（以前内嵌在列表底部，点完看着没反应）
     await page.locator('#perks-list button', { hasText: '添加福利' }).first().click();
-    await page.waitForSelector('.perkform');
+    await page.waitForSelector('#perk-modal:not([hidden]) .perkform');
+    check(await page.locator('#perk-modal').isVisible(), `[${width}px] 添加福利应在浮窗里打开`);
     const emptyTitle = await page.inputValue('.perkform input[placeholder*="Qwen3.8-Max"]');
     check(emptyTitle === '', `[${width}px] 添加表单标题应为空，实际「${emptyTitle}」`);
+    // 浮窗盖着列表（点不到后面的「编辑」）——取消必须能关掉它，且表单不该再塞回列表里
+    await page.locator('.perkform').getByRole('button', { name: '取消' }).click();
+    check(await page.locator('#perk-modal').isHidden(), `[${width}px] 取消后浮窗没关`);
+    check(await page.locator('#perks-list .perkform').count() === 0, `[${width}px] 表单不应再塞回列表里`);
 
     await page.locator('#perks-list .perk:not(.inv)').nth(1).locator('button', { hasText: '编辑' }).click();
-    await page.waitForSelector('.perkform');
+    await page.waitForSelector('#perk-modal:not([hidden]) .perkform');
     const t2 = await page.inputValue('.perkform input[placeholder*="Qwen3.8-Max"]');
     check(t2 === '每天免费用 Qwen3.8-Flash', `[${width}px] 点第 2 条「编辑」表单没切过去（标题「${t2}」）`);
     const d2 = await page.inputValue('.perkform input[placeholder*="0 倍率"]');
     check(d2.startsWith('官方公告至今'), `[${width}px] 编辑表单没带上内容（「${d2}」）`);
 
-    // 表单开着再点第 4 条：切换 + 程序回到"通用"
+    // Esc 也能关；再点第 4 条：程序回到"通用"
+    await page.keyboard.press('Escape');
+    check(await page.locator('#perk-modal').isHidden(), `[${width}px] Esc 没关掉浮窗`);
     await page.locator('#perks-list .perk:not(.inv)').nth(3).locator('button', { hasText: '编辑' }).click();
+    await page.waitForSelector('#perk-modal:not([hidden]) .perkform');
     const t4 = await page.inputValue('.perkform input[placeholder*="Qwen3.8-Max"]');
     check(t4 === 'DeepSeek-V4 flash 倍率 0', `[${width}px] 从第 2 条切到第 4 条失败（标题「${t4}」）`);
     const app4 = await page.inputValue('.perkform select');
@@ -170,6 +178,10 @@ async function verifyPage(page, base) {
       return Math.round(r.left - c.getBoundingClientRect().right);
     });
     check(gap <= 10, `[${width}px] 勾选框与「每天重复」间隔 ${gap}px`);
+
+    // 关掉浮窗：后面要点列表上的「复制」/ 邀请链接，浮窗的遮罩盖着点不到
+    await page.locator('.perkform').getByRole('button', { name: '取消' }).click();
+    check(await page.locator('#perk-modal').isHidden(), `[${width}px] 取消后浮窗没关`);
 
     // ⑤ 邀请链接：自己的分组、整条链接显示、「复制」按钮，以及和福利互相切表单
     const inv = await boxOf(page, '#perks-list .perk.inv');
@@ -222,7 +234,9 @@ async function verifyPage(page, base) {
     // 开着邀请的「添加」表单去点某条福利的「编辑」：必须能切过去。
     // formSig 少带 kind 的话这里会被护栏吃掉，表现为「点了没反应」。
     await page.locator('#perks-list button', { hasText: '添加邀请' }).first().click();
-    await page.waitForSelector('.perkform');
+    await page.waitForSelector('#perk-modal:not([hidden]) .perkform');
+    check(await page.locator('#perk-modal').isVisible(), `[${width}px] 添加邀请应在浮窗里打开`);
+    check((await page.locator('#perk-modal-title').innerText()).includes('邀请'), `[${width}px] 浮窗标题没写「邀请」`);
     const sels = await page.locator('.perkform select').count();
     check(sels >= 2, `[${width}px] 邀请表单应有「程序 + 账号」两个下拉，实际 ${sels}`);
     const accOpts = await page.locator('.perkform select').nth(1).locator('option').allTextContents();
@@ -257,8 +271,11 @@ async function verifyPage(page, base) {
       assert.equal(await page.evaluate(() => window.savedInvite.title), INVITES[0].name);
     }
 
+    // 浮窗盖着时列表点不到（这是浮窗模式的正常行为）：先取消关掉，再点福利「编辑」
+    await page.locator('.perkform').getByRole('button', { name: '取消' }).click();
+    check(await page.locator('#perk-modal').isHidden(), `[${width}px] 取消后浮窗没关（邀请）`);
     await page.locator('#perks-list .perk:not(.inv)').nth(1).locator('button', { hasText: '编辑' }).click();
-    await page.waitForSelector('.perkform');
+    await page.waitForSelector('#perk-modal:not([hidden]) .perkform');
     const t5 = await page.inputValue('.perkform input[placeholder*="Qwen3.8-Max"]');
     check(t5 === '每天免费用 Qwen3.8-Flash', `[${width}px] 从邀请表单切到福利「编辑」失败（标题「${t5}」）`);
 
@@ -279,13 +296,11 @@ async function verifyPage(page, base) {
 }
 
 (async () => {
-  // Windows 仅连接已经运行的任务专用浏览器，避免隐式创建新的浏览器配置。
-  const endpoint = process.env.PERK_LAYOUT_CDP;
-  if (process.platform === 'win32' && !endpoint) {
-    throw new Error('请设置 PERK_LAYOUT_CDP 连接已有的任务专用浏览器，或在 Linux 中运行布局测试。');
-  }
-  const browser = endpoint ? await chromium.connectOverCDP(endpoint)
-    : await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+  // 2026-12-10 改：原来 Windows 下强制走 connectOverCDP 连一个已经开着的 Chrome，
+  // 就是为了不新建 Chromium 配置（新建会留 4625、满 10 条锁账户，见
+  // ~/.agents/rules/windows-chromium-account-lockout.md）。
+  // 这个用例只量 DOM 尺寸，Firefox 直接能做，不用再借 Chromium 的 CDP 通道。
+  const browser = await firefox.launch({ headless: true });
   try {
     await verify(browser);
   } finally {

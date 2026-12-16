@@ -58,6 +58,55 @@ fn pack_identity(app_id: &str, files: &serde_json::Map<String, Value>) -> Option
         // uid is plaintext in the vendor envelope; nickname is encrypted and mutable.
         return Some((String::new(), uid.to_string()));
     }
+    if app_id == "traework-cn" {
+        let entry = auth_pack_files(app_id).first()?;
+        let bytes = secrets::b64_decode(files.get(*entry)?.as_str()?).ok()?;
+        return crate::local_quota::trae_login_identity(&bytes);
+    }
+    // 玻尔·科学空间：包里就是那个明文 cookie 罐，brmToken 的 JWT payload 自带
+    // identity.userId。只读这一份、不联网——包里认人靠的是**包体自己写着是谁**。
+    if app_id == "bohrium" {
+        let entry = auth_pack_files(app_id).first()?;
+        let bytes = secrets::b64_decode(files.get(*entry)?.as_str()?).ok()?;
+        return bohrium_cookie_identity(&bytes);
+    }
+    // 商汤小浣熊：包里是 auth.json（access_token 为 JWT，sub 即用户 id）。
+    if app_id == "raccoon" {
+        let entry = auth_pack_files(app_id).first()?;
+        let bytes = secrets::b64_decode(files.get(*entry)?.as_str()?).ok()?;
+        let v: Value = serde_json::from_slice(&bytes).ok()?;
+        let tok = v["access_token"].as_str()?.trim();
+        let claims = crate::weblogin::jwt_payload(tok)?;
+        let uid = claims["sub"].as_str()?.trim().to_string();
+        if uid.is_empty() { return None; }
+        return Some((String::new(), uid));
+    }
+    // 妙手：包里是 auth.json（明文 accessToken + account.uid）。
+    if app_id == "catpaw" {
+        let entry = auth_pack_files(app_id).first()?;
+        let bytes = secrets::b64_decode(files.get(*entry)?.as_str()?).ok()?;
+        let v: Value = serde_json::from_slice(&bytes).ok()?;
+        let uid = v["account"]["uid"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| v["account"]["uid"].as_i64().map(|n| n.to_string()))?;
+        if uid.trim().is_empty() { return None; }
+        let name = v["account"]["name"].as_str().unwrap_or("").trim().to_string();
+        return Some((name, uid.trim().to_string()));
+    }
+    // AStudio：包里是 astron-session.json（accountId/uid + ssoSessionId + modelBearerToken）。
+    if app_id == "astudio" {
+        let entry = auth_pack_files(app_id).first()?;
+        let bytes = secrets::b64_decode(files.get(*entry)?.as_str()?).ok()?;
+        let v: Value = serde_json::from_slice(&bytes).ok()?;
+        let uid = v["accountId"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| v["uid"].as_str().map(str::to_string))?;
+        if uid.trim().is_empty() { return None; }
+        let name = v["nickname"].as_str().unwrap_or("").trim().to_string();
+        return Some((name, uid.trim().to_string()));
+    }
     if !matches!(app_id, "qoder" | "qoder-cn") {
         return None;
     }
@@ -69,6 +118,92 @@ fn pack_identity(app_id: &str, files: &serde_json::Map<String, Value>) -> Option
         return None;
     }
     Some((c.user_name, c.user_id))
+}
+
+/// 从**指定档案**读到的登录态收进某张卡（Trae 多开：独立窗口里的 storage.json，
+/// 不是默认档案那份；官方登录（浏览器）也是这条路，只是文件内容由 weblogin 拿回来）。
+/// 包体身份必须与传入 uid 一致，且卡里已存的包必须是同一个号
+/// （或还没存过）——绝不把别人的登录态顶进这张卡。
+///
+/// `entry` 是登录包里的文件条目名（要跟 registry::auth_pack_files 登记的一致，
+/// 否则换号/刷新时按条目名找不到文件）。
+pub fn capture_from_bytes(app_id: &str, name: &str, account: &str, user_id: &str, entry: &str, storage_bytes: &[u8]) -> Result<(), String> {
+    // 官方登录（浏览器）能写回的产品：包里就是客户端自己那份登录文件
+    // （玻尔 `.cookies`、小浣熊 `agent/config/auth.json`、妙手 `auth.json`、
+    //  WorkBuddy `.info`、AStudio `astron-session.json`）。
+    let browser_file = matches!(
+        app_id,
+        "bohrium" | "raccoon" | "catpaw" | "workbuddy" | "workbuddy-intl" | "astudio"
+    );
+    if browser_file {
+        let expect = auth_pack_files(app_id).first().copied().ok_or("这个产品没登记登录包文件")?;
+        if entry != expect {
+            return Err(format!("登录包条目 {entry} 与登记的 {expect} 不一致，未收"));
+        }
+        // 能解出身份的（玻尔）一律以包体为准；其余用调用方从同一份包体读出的身份
+        let (acct, uid) = if app_id == "bohrium" {
+            let (a, u) = bohrium_cookie_identity(storage_bytes)
+                .ok_or("这份登录态认不出是谁，未收")?;
+            (if account.is_empty() { a } else { account.to_string() }, u)
+        } else {
+            (account.to_string(), user_id.trim().to_string())
+        };
+        if uid.is_empty() {
+            return Err("登录态里没有账号 ID，未收".into());
+        }
+        if let Some(prev) = stored(app_id, name) {
+            let pu = prev["user_id"].as_str().unwrap_or("").trim();
+            if !pu.is_empty() && pu != uid {
+                return Err(format!("「{name}」卡里已存的是另一个号的登录态，未覆盖"));
+            }
+        }
+        let mut files = serde_json::Map::new();
+        files.insert(expect.to_string(), json!(secrets::b64_encode(storage_bytes)));
+        let pack = json!({
+            "at": now_secs(),
+            "dir": format!("browser:{name}"),
+            "files": files,
+            "account": acct,
+            "user_id": uid,
+            "card": name,
+        });
+        if !secrets::put(&vid(app_id, name), &pack.to_string()) {
+            return Err("保管箱此刻锁着，登录态存不进去".into());
+        }
+        secrets::flush()?;
+        return Ok(());
+    }
+    if app_id != "traework-cn" {
+        return Err("这条收包路只用于 Trae CN".into());
+    }
+    let (acct, uid) = crate::local_quota::trae_login_identity(storage_bytes)
+        .ok_or("这份登录态解不开，认不出是谁，未收")?;
+    if uid != user_id.trim() {
+        return Err("读取期间登录账号发生变化，未保存这份登录态".into());
+    }
+    if let Some(prev) = stored(app_id, name) {
+        let pu = prev["user_id"].as_str().unwrap_or("").trim();
+        if !pu.is_empty() && pu != uid {
+            return Err(format!("「{name}」卡里已存的是另一个号的登录态，未覆盖"));
+        }
+    }
+    let _ = entry;
+    let entry = auth_pack_files(app_id).first().ok_or("Trae 登录包文件未登记")?;
+    let mut files = serde_json::Map::new();
+    files.insert(entry.to_string(), json!(secrets::b64_encode(storage_bytes)));
+    let pack = json!({
+        "at": now_secs(),
+        "dir": format!("independent:{name}"),
+        "files": files,
+        "account": if account.is_empty() { acct } else { account.to_string() },
+        "user_id": uid,
+        "card": name,
+    });
+    if !secrets::put(&vid(app_id, name), &pack.to_string()) {
+        return Err("保管箱此刻锁着，登录态存不进去".into());
+    }
+    secrets::flush()?;
+    Ok(())
 }
 
 /// 收下当前登录的号。account / user_id 由调用方从登录态里现读——包本身不解密，认不出是谁。
@@ -144,6 +279,44 @@ fn slot_name(entry: &str) -> String {
 
 /// 此刻档案里真正登的是谁（只对 Qoder 系这类"登录文件自带 user"的产品有效）。
 /// 换号写完必须拿它核一遍：写进去的和真正登进去的不是同一个号，就是"切了没反应"。
+/// 玻尔·科学空间 cookie 罐里的身份：(账号名, userId)。
+///
+/// 罐子是 JSON 数组（`raw_cookie` + `domain` + `expires`），brmToken 是 RS256 JWT，
+/// payload = `{exp, identity:{userId, orgId, userType, env}}`。**只解 payload、不验签**——
+/// 这里要回答的是"这份登录态写着是谁"，签名是服务端的事（和 agenthub 的 `_jwt_payload` 同一套）；
+/// 换号写完还会再核一遍（`live_identity` 走的就是这条）。
+/// 账号名在这儿取不到（名字要联网问平台），返回空串，由调用方用卡片名记账。
+pub(crate) fn bohrium_cookie_identity(bytes: &[u8]) -> Option<(String, String)> {
+    let rows: Value = serde_json::from_slice(bytes).ok()?;
+    let mut token = String::new();
+    for row in rows.as_array()? {
+        let raw = row["raw_cookie"].as_str().unwrap_or("");
+        let Some((name, rest)) = raw.split_once('=') else { continue };
+        let val = rest.split(';').next().unwrap_or("").trim();
+        if matches!(name.trim(), "brmToken" | "sso-brmToken") && val.matches('.').count() == 2 {
+            token = val.to_string();
+            if name.trim() == "brmToken" {
+                break;
+            }
+        }
+    }
+    if token.is_empty() {
+        return None;
+    }
+    let payload = token.split('.').nth(1)?;
+    // JWT 是 base64url（`-_`），secrets::b64_decode 只认标准表（`+/`）
+    let b64 = payload.replace('-', "+").replace('_', "/");
+    let claims: Value = serde_json::from_slice(&secrets::b64_decode(&b64).ok()?).ok()?;
+    let uid = claims["identity"]["userId"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| claims["identity"]["userId"].as_i64().map(|n| n.to_string()))?;
+    if uid.trim().is_empty() {
+        return None;
+    }
+    Some((String::new(), uid))
+}
+
 pub fn live_identity(app_id: &str) -> Option<(String, String)> {
     let f = auth_pack_files(app_id).first()?;
     let p = registry::auth_pack_path(app_id, f)?;
@@ -303,6 +476,10 @@ pub fn current_mtime(app_id: &str) -> Option<u64> {
 /// 中途失败不会留下半截文件。客户端还在跑就直接拒绝——那样写回去等于白写。
 pub fn restore(app_id: &str, name: &str) -> Result<Value, String> {
     if app_id == crate::zcode::APP { return crate::zcode::restore(name); }
+    // Trae CN：2026-12-14 起允许把某张卡的 storage.json 写回**默认档案**（用户要的
+    // 「切换账号」）。代价必须说清楚：storage.json 只带登录态，不带对话历史
+    // （历史在 ModularData 加密库里），换过去看到的是"这个号自己的历史"，不是上一个号的。
+    // 多开窗口各用各的档案，不受这次写入影响。
     let raw = secrets::get(&vid(app_id, name)).ok_or(format!(
         "「{name}」还没存过登录态：先在客户端里退出登录、登它一次，\
          登进来驾驶舱会自动收下这份登录态，之后就能一键切回来了"
@@ -311,7 +488,7 @@ pub fn restore(app_id: &str, name: &str) -> Result<Value, String> {
     if crate::qoder_account::supports(app_id) { crate::qoder_account::validate_pack(app_id,name,pack["user_id"].as_str().unwrap_or(""))?; }
     let app = registry::app_def(app_id).ok_or("未知 Agent")?;
     let snap = crate::procs::snapshot_fresh();
-    let live = crate::procs::program_pids(&registry::exe_name(&app).to_lowercase(), &snap);
+    let live = crate::procs::program_pids_app(&app, &snap);
     if !live.is_empty() {
         return Err(format!(
             "{} 还在跑（{} 个进程），现在写回去会被它退出时覆盖。先结束它再切。",
@@ -548,6 +725,20 @@ pub fn materialize(app_id: &str, name: &str) -> Result<PathBuf, String> {
             .as_str()
             .and_then(|s| secrets::b64_decode(s).ok())
             .ok_or_else(|| format!("{f} 的包体解不开"))?;
+        // Trae CN 的包条目是 User/globalStorage/storage.json、小浣熊是
+        // agent/config/auth.json：agenthub 按档案目录布局读（<dir>/<相对路径>），
+        // 必须照原相对路径建树。
+        let is_abs = f.starts_with('{') || f.starts_with('/') || f.starts_with('\\')
+            || f.as_bytes().get(1) == Some(&b':');
+        if !is_abs && (f.contains('/') || f.contains('\\')) {
+            let rel = std::path::Path::new(f);
+            let target = dir.join(rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("建 {} 失败：{e}", parent.display()))?;
+            }
+            fs::write(&target, bytes).map_err(|e| format!("写 {} 失败：{e}", target.display()))?;
+            continue;
+        }
         // 条目带子目录（ZCode 的 v2/credentials.json）时按名字平铺，不建树——
         // 这条路上只认"目录里有这么个文件"，没有产品会去数子目录层级
         let leaf = f.rsplit(['/', '\\']).next().unwrap_or(f);
@@ -564,6 +755,42 @@ pub fn drop_profile(dir: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
+    /// 玻尔·科学空间的 `.cookies` 是明文 JSON 数组；身份只能从 brmToken 的 JWT payload 里读，
+    /// 而且 JWT 是 base64url（`-_`+无填充），标准表解码会失败——这个包里认不出人就等于
+    /// 换号写完核不了账（"切了没反应"的老毛病）。
+    #[test]
+    fn bohrium_jar_identity_comes_from_the_brmtoken_payload() {
+        fn seg(v: serde_json::Value) -> String {
+            secrets::b64_encode(v.to_string().as_bytes())
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string()
+        }
+        let jwt = format!(
+            "{}.{}.sig",
+            seg(json!({"alg": "RS256", "typ": "JWT"})),
+            seg(json!({"exp": 1805111848,
+                       "identity": {"bizCode": "bohr", "userId": 4804434,
+                                    "orgId": 4796027, "userType": "bohrVersion"}}))
+        );
+        let jar = json!([
+            {"raw_cookie": "acw_tc=abc; Path=/", "domain": {"HostOnly": "www.bohrium.com"}},
+            {"raw_cookie": format!("brmToken={jwt}; Path=/; Max-Age=31536000"),
+             "domain": {"Suffix": "bohrium.com"}},
+        ]);
+        assert_eq!(
+            bohrium_cookie_identity(jar.to_string().as_bytes()),
+            Some((String::new(), "4804434".into()))
+        );
+        // 没有 brmToken 的罐子（只登过网页、或者登出后只剩追踪 cookie）不该被当成登录态
+        let empty = br#"[{"raw_cookie":"acw_tc=abc; Path=/"}]"#;
+        assert_eq!(bohrium_cookie_identity(empty), None);
+        assert_eq!(bohrium_cookie_identity(b"not json"), None);
+        // 注册进登录包之后，auth_switch_ok 只认这个文件
+        assert_eq!(auth_pack_files("bohrium"), &[".cookies"]);
+    }
+
     #[test]
     fn workbuddy_envelope_identity_is_uid_not_the_mutable_nickname() {
         use super::*;
@@ -615,8 +842,12 @@ mod tests {
         assert_eq!(auth_pack_files("zcode"), &["v2/credentials.json"]);
         assert!(auth_pack_files("workbuddy")[0].ends_with("workbuddy-desktop.info"));
         assert!(auth_pack_files("workbuddy-intl")[0].ends_with("workbuddy-desktop-ai.info"));
-        // TRAE 的登录混在 868 KB 的 state.vscdb 里，整份换会把对话与设置一起换走，故意不做
-        assert!(auth_pack_files("traework-cn").is_empty());
+        // TRAE 登记 storage.json 供按卡收登录态读额度/签到（12-02）；
+        // 2026-12-14 起也允许「切换账号」——把某张卡的登录态写回默认档案再重启默认窗口。
+        // 它的多开窗口各用各的档案，`auth_switch` 只结束不带 --user-data-dir 的那批进程。
+        assert_eq!(auth_pack_files("traework-cn"), &["User/globalStorage/storage.json"]);
+        // auth_switch_ok 还要求那个文件此刻真实存在（默认档案里登过一次才有），
+        // 这里只钉"表里登记了"，所以不拿它断言 Trae 的布尔值。
         assert!(auth_pack_files("codex").is_empty());
         assert!(!auth_switch_ok("no-such-app"));
     }

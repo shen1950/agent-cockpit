@@ -482,6 +482,10 @@ fn stats(plan: &Value) -> Value {
             "checkin_times": src["checkin_times"],
             "checkin_awarded": src["checkin_awarded"],
             "checkin_error": src["checkin_error"],
+            // 补满式签到的额度构成（只有 claim-page 有，别的框架是 null）。
+            // 套餐详情页要照站方页面的样子画「每日额度剩余 / 今天可领 / 永久额度」
+            // （2026-12-16 老师：「这么大空间呢，自己画一个类似的不行吗」）。
+            "topup": src["topup"],
         },
         "uplan": plan.get("uplan"),
         "stale": stale,
@@ -623,14 +627,45 @@ pub fn capture_relay_token(plan_id: &str) -> Value {
 /// **不静默退回旧令牌再试**——那样只会多一次 401，把真正的原因埋掉。
 fn refresh_relay_token(plan: &Value) -> Result<String, String> {
     let src = &plan["source"];
-    let refresh_key = src["refresh_ref"].as_str().unwrap_or("");
-    if refresh_key.is_empty() {
+    let base = src["url"].as_str().unwrap_or("");
+    // ⚠ 台账里的刷新令牌**指不动**时，回落到登录流程存的那份（2026-12-15 openminds）。
+    //
+    // 两种「指不动」都要回落，不能只看字段是不是空：
+    //   ① refresh_ref 是空的 —— 换令牌时没带新的 refresh，被 `save_relay_setup` 清掉了；
+    //   ② refresh_ref **有值但保管箱里没这个键**（**指针悬空**）——
+    //      2026-12-15 实测：台账写着 `relay-token:p-...-1`，保管箱里查无此键。
+    //
+    // ⚠ **两边都要试，谁活着用谁**（不预设谁是权威）：
+    // 实测发现两边的存活状态会**互换** —— 续期时只写台账、同时把旧的从保管箱删掉，
+    // 于是「登录流程那份」可能先失效；而清理旧记录那次，死的反而是台账那份。
+    // 谁都别硬信，挨个试。
+    let mut candidates: Vec<String> = Vec::new();
+    let ledger_key = src["refresh_ref"].as_str().unwrap_or("").trim().to_string();
+    if !ledger_key.is_empty() {
+        candidates.push(ledger_key);
+    }
+    let setup_key = crate::relay_setup::refresh_ref_for(base);
+    if !setup_key.is_empty() && !candidates.contains(&setup_key) {
+        candidates.push(setup_key);
+    }
+    if candidates.is_empty() {
         return Err("这个站没有提供刷新令牌，只能重新登录一次".into());
     }
-    let refresh = crate::secrets::get(refresh_key)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "保管箱里找不到刷新令牌，请重新登录一次".to_string())?;
-    let base = src["url"].as_str().unwrap_or("");
+    // 挨个试：保管箱里真有的那个才用
+    let mut refresh = String::new();
+    for k in &candidates {
+        if let Some(v) = crate::secrets::get(k).filter(|s| !s.trim().is_empty()) {
+            refresh = v;
+            break;
+        }
+    }
+    if refresh.is_empty() {
+        // 指针都悬空：报清楚是哪几个键指不动
+        return Err(format!(
+            "保管箱里找不到刷新令牌（台账与登录记录里的指针都指不动：{}）——请重新登录一次",
+            candidates.join("、")
+        ));
+    }
     let fw = relay_framework(plan)?;
     // 协议细节统一交给 relay::refresh_token（它会把 404 和 401 分开报）
     let (access, new_refresh) = crate::relay::refresh_token(fw, base, &refresh)?;
@@ -656,6 +691,17 @@ fn refresh_relay_token(plan: &Value) -> Result<String, String> {
     }
     list[idx]["updated"] = json!(now_ts());
     write(&list)?;
+    // ⚠ **两边都要写**：台账（plans.json）和登录流程（relay-setup.json）各存一份指针。
+    //
+    // 只写台账的后果（2026-12-15 openminds 实测）：登录流程那份还指着**旧令牌**，
+    // 而旧令牌已经被 `forget_cookie` 从保管箱删了 → 那份指针**悬空**。
+    // 下次令牌再过期时，回落逻辑找的是「登录流程那份」→ 找到的是悬空指针 → 续期又失败。
+    // 两边必须指向同一把（新的）令牌。
+    crate::relay_setup::update_token_refs(
+        base,
+        &new_token_ref,
+        if new_refresh_ref.is_empty() { "" } else { &new_refresh_ref },
+    );
     if !old_token.is_empty() && old_token != new_token_ref { let _ = forget_cookie(&old_token); }
     if !old_refresh.is_empty() && old_refresh != new_refresh_ref { let _ = forget_cookie(&old_refresh); }
     Ok(access)
@@ -931,9 +977,18 @@ pub fn save_relay_setup(
     }
     if !refresh_ref.is_empty() {
         list[idx]["source"]["refresh_ref"] = json!(refresh_ref);
-    } else if old_token != token_ref {
-        // 换了新令牌却没有新 refresh：旧 refresh 多半属于上一份会话，清掉免得拿它续期
-        list[idx]["source"]["refresh_ref"] = json!("");
+    } else if old_token != token_ref && !old_refresh.is_empty() {
+        // 换了新令牌却没有新 refresh。
+        //
+        // ⚠ **别急着清掉旧的**（2026-12-15 openminds 实测）：
+        // refresh 是跟令牌同一次登录读出来的，但「令牌已有」的分支压根不会去读它
+        // → 换令牌时 refresh_ref 常常是空的 → 这里一清，台账里就**永远没有刷新令牌**了。
+        // 后果：访问令牌一过期（openminds 报 `Token has expired`）就没法续期，
+        // 只能让用户重新登录；而报出来的是「登录态失效，重新粘一次 token」，用户一脸懵。
+        //
+        // 旧 refresh 属于上一份会话，理论上该清；但清掉的收益（避免用错旧会话）
+        // 远小于代价（彻底失去自动续期能力）。**保留旧的**，让 refresh 失败时
+        // 再走重新登录那条路（那时报的是「刷新令牌已失效」，比「令牌过期」清楚得多）。
     }
     list[idx]["source"]["last_error"] = json!("");
     // ⚠ **不伪造 last_ok**：这个字段的含义是「上一次读数成功的时间」。
@@ -1065,16 +1120,41 @@ fn resolve_cookie(plan: &mut Value) -> Result<Option<String>, String> {
 /// 中转站的凭据：token 只存指针，这里从保管箱取明文。
 fn relay_token(plan: &Value) -> Result<String, String> {
     let src = &plan["source"];
-    let key = src["token_ref"].as_str().unwrap_or("");
+    let mut key = src["token_ref"].as_str().unwrap_or("").to_string();
     if key.is_empty() {
         return Err("还没填访问令牌".into());
     }
     if !crate::secrets::available() {
         return Err("请先解锁保管箱".into());
     }
-    crate::secrets::get(key)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "保管箱里找不到这份令牌，请重新填一次".to_string())
+    // ⚠ 台账的令牌指针**悬空**时，回落到登录流程存的那份（2026-12-15 openminds）。
+    //
+    // 实测事故：台账写着 `relay-token:p-...-0`，但保管箱里**查无此键**
+    // （令牌被换过、旧键清掉了，指针没同步）→ 报「保管箱里找不到这份令牌」。
+    // 而登录流程那边（relay-setup.json 的 token_ref）一直存着一把可用的。
+    //
+    // 同样地**两边都试**：续期只写台账、同时删旧键，会让「登录流程那份」先失效；
+    // 清理旧记录那次死的反而是台账那份。谁活着用谁。
+    let mut candidates: Vec<String> = Vec::new();
+    if !key.is_empty() {
+        candidates.push(key.clone());
+    }
+    let setup_key = crate::relay_setup::token_ref_for(src["url"].as_str().unwrap_or(""));
+    if !setup_key.is_empty() && !candidates.contains(&setup_key) {
+        candidates.push(setup_key);
+    }
+    for k in &candidates {
+        if let Some(v) = crate::secrets::get(k).filter(|s| !s.trim().is_empty()) {
+            return Ok(v);
+        }
+    }
+    if candidates.is_empty() {
+        return Err("还没填访问令牌".into());
+    }
+    Err(format!(
+        "保管箱里找不到这份令牌（指针都指不动：{}）——请重新填一次",
+        candidates.join("、")
+    ))
 }
 
 /// 中转站的框架对象。框架 id 存错（升级后改名）时按提示报错，不静默退回 manual。
@@ -1139,10 +1219,26 @@ pub fn relay_status(plan: &Value) -> Value {
     // 重试一次。只有第一次确实是因为鉴权失败才走这条路——网络错误重试 refresh 没意义，
     // 还会把真实原因（连不上）盖成「刷新令牌失效」。
     if st["ok"] == false && is_auth_error(&st) {
-        if let Ok(fresh) = refresh_relay_token(plan) {
-            st = crate::relay::status(fw, base, &fresh, user_id, &month);
-            if let Some(o) = st.as_object_mut() {
-                o.insert("refreshed".into(), json!(true));
+        match refresh_relay_token(plan) {
+            Ok(fresh) => {
+                st = crate::relay::status(fw, base, &fresh, user_id, &month);
+                if let Some(o) = st.as_object_mut() {
+                    o.insert("refreshed".into(), json!(true));
+                }
+            }
+            Err(e) => {
+                // 续不上要说清楚是哪一步续不上，别只把服务端的英文原文甩给用户。
+                // 「Token has expired」是 openminds 的原话，用户看不懂也不知道该干什么。
+                let raw = st["error"].as_str().unwrap_or("HTTP 401").to_string();
+                if let Some(o) = st.as_object_mut() {
+                    o.insert(
+                        "error".into(),
+                        json!(format!(
+                            "{raw}（访问令牌已过期，自动续期失败：{e}——请重新登录一次）"
+                        )),
+                    );
+                    o.insert("need_login".into(), json!(true));
+                }
             }
         }
     }
@@ -1475,6 +1571,9 @@ fn fetch_relay(id: &str, plan: &Value) -> Value {
         entry["source"]["checkin_times"] = json!(st["streak"].as_f64().unwrap_or(0.0) as i64);
         entry["source"]["checkin_awarded"] = json!(awarded);
         entry["source"]["checkin_note"] = json!(checkin_note);
+        // 补满式的额度构成存进台账，套餐详情页要画「每日额度剩余 / 今天可领 / 永久额度」。
+        // 读不到签到状态时清空——留着上一轮的数字会画出过期的额度条。
+        entry["source"]["topup"] = if checkin_ok { st["topup"].clone() } else { Value::Null };
     }) {
         Ok(saved) => {
             // 报的话要带上余额：她要的是"还剩多少钱"，不是"签没签"
@@ -2371,6 +2470,8 @@ mod tests {
             }
         }
     }
+
+
 
     /// 中转站的套餐记录要能原样读回来：框架 + 签到配置都在 source 里。
     ///

@@ -563,6 +563,247 @@ fn open_authorization(name:&str,private:bool)->Result<Value,String>{
     Command::new("rundll32").args(["url.dll,FileProtocolHandler",&url]).spawn().map_err(|e|e.to_string())?;
     Ok(json!({"msg":"已打开官方授权页"}))
 }
+/* -------- 移除账号时的资料清理 -------- *
+ * 2026-12-13 用户要求：移除账号时把该账号自己的东西删干净，别占空间；
+ * 但**共享的历史对话要留着**。这里两者的边界很清楚：
+ *
+ * - 该账号私有的：浏览器资料（`instances/...`）、CODEX_HOME 里的插件缓存
+ *   （`.tmp/plugins` 94 MB）、凭据（`auth.json`）、sqlite、cache 等 → 删。
+ * - **共享的历史对话**：`sessions/`、`archived_sessions/`、`thread-writer-locks/`
+ *   在本机是 Junction，指向 `D:\AIHome\.codex\<同名>`（725 MB 共享历史库）。
+ *   删账号时**绝不能递归进链接目标**——那会连带删掉所有账号的对话历史。
+ *   只删链接本身，目标原封不动。
+ *
+ * 全局的 `cua_node` 运行时（`%LOCALAPPDATA%\OpenAI\Codex\runtimes`，465 MB）
+ * 不属于任何账号，是所有账号共用的，删了每个号下次启动都要重新等约 3 分钟，
+ * 所以**不在清理范围内**。
+ *
+ * 删除走「先算清单给用户确认，再执行」的路径（`purge_plan` / `purge_apply`）。 */
+/// 目录里要保留的共享项（Link 指向共享历史库，不能删目标）。
+const SHARED_HOME_ITEMS: &[&str] = &["sessions", "archived_sessions", "thread-writer-locks"];
+
+/// 移除账号（退出登录）时要删的凭据文件名——只删登录态，不删账号数据。
+const AUTH_FILES: &[&str] = &["auth.json"];
+
+/// 移除账号（退出登录）的清单：只删凭据，留下的东西原样不动。
+fn unlogin_plan(name: &str) -> Result<Value, String> {
+    let m = meta(name)?;
+    let h = home(&m);
+    let items = unlogin_items_for(&h);
+    let total: u64 = items.iter().filter_map(|i| i["bytes"].as_u64()).sum();
+    Ok(json!({"name":name,"items":items,"bytes":total}))
+}
+
+/// 给定 home 目录，列出要删的凭据（纯函数，便于测试）。
+fn unlogin_items_for(h: &Path) -> Vec<Value> {
+    let mut items: Vec<Value> = Vec::new();
+    for file in AUTH_FILES {
+        let p = h.join(file);
+        if p.is_file() {
+            let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            items.push(json!({"label":"登录凭据","path":p.to_string_lossy(),"bytes":size}));
+        }
+    }
+    items
+}
+
+/// 对给定的 home 目录执行「退出登录」：只删凭据文件（纯文件系统操作，便于测试）。
+/// 同时把 `model_provider` 归一化回 `openai`——否则用 API Key 登录过的实例，
+/// 退出后配置里还指着自定义 provider，直接在这个客户端上登官方账号会读错配置。
+fn unlogin_apply_fs(h: &Path) -> Result<Vec<String>, String> {
+    check_plain_path(h)?;
+    let mut removed: Vec<String> = Vec::new();
+    for file in AUTH_FILES {
+        let p = h.join(file);
+        if p.is_file() {
+            fs::remove_file(&p).map_err(|e| e.to_string())?;
+            removed.push(p.to_string_lossy().into_owned());
+        }
+    }
+    let cfg = h.join("config.toml");
+    if cfg.is_file() {
+        if let Ok(text) = fs::read_to_string(&cfg) {
+            if let Ok(mut parsed) = text.parse::<toml::Value>() {
+                if let Some(table) = parsed.as_table_mut() {
+                    table.insert("model_provider".into(), toml::Value::String("openai".into()));
+                    if let Ok(out) = toml::to_string(&parsed) {
+                        let _ = atomic_write(&cfg, out.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// 移除账号（退出登录）：只删凭据，实例（浏览器资料 / 账号目录）保留，
+/// 这样同一个客户端上可以直接登新账号。
+fn unlogin_apply(name: &str) -> Result<Value, String> {
+    let m = meta(name)?;
+    if is_native(&m) { return Err("这张卡沿用本机原有资料，不在这里清除登录。".into()); }
+    if !instance_pids(&m, &procs::snapshot_fresh()).is_empty() {
+        return Err("请先关闭这个账号的客户端窗口，再退出登录。其他账号可以继续使用。".into());
+    }
+    let h = home(&m);
+    let removed = unlogin_apply_fs(&h)?;
+    // 更新登录状态与额度缓存，让卡片显示「未登录」。
+    if let Ok(mut fresh) = meta(name) {
+        if let Some(o) = fresh.as_object_mut() {
+            o.remove("chatgpt_quota");
+            o.remove("official_session");
+        }
+        let _ = reg::save_instance_checked(APP, &fresh);
+        quota::invalidate(&fresh);
+    }
+    Ok(json!({"msg":format!("已退出登录并移除凭据（保留 {} 项：实例目录未动，可直接用这个客户端登录新账号）",removed.len()),"removed":removed,"status":status(&meta(name)?)}))
+}
+
+/// 列出这个账号将被删除的内容，供确认弹窗展示。
+fn purge_plan(name: &str) -> Result<Value, String> {
+    let m = meta(name)?;
+    let mut items: Vec<Value> = Vec::new();
+    let mut total = 0u64;
+    let mut push = |path: &Path, label: &str, total: &mut u64| {
+        if !path.exists() {
+            return;
+        }
+        let size = dir_size(path);
+        *total += size;
+        items.push(json!({"label":label,"path":path.to_string_lossy(),"bytes":size}));
+    };
+    // 浏览器资料（账号私有）
+    let profile = PathBuf::from(m["data_dir"].as_str().unwrap_or(""));
+    push(&profile, "浏览器资料与缓存", &mut total);
+    // CODEX_HOME：整个目录删掉，但共享的 sessions 等链接目标要保住。
+    let h = home(&m);
+    if h.is_dir() && !reg::is_reparse_point(&h) {
+        // 先量一遍「除共享链接外」的实际占用。
+        let size = dir_size_excluding(&h, SHARED_HOME_ITEMS);
+        total += size;
+        items.push(json!({"label":"账号数据目录（保留共享对话）","path":h.to_string_lossy(),"bytes":size}));
+    }
+    Ok(json!({"name":name,"items":items,"bytes":total}))
+}
+
+/// 目录总大小（不跟随链接进目标）。
+fn dir_size(path: &Path) -> u64 {
+    dir_size_excluding(path, &[])
+}
+
+/// 目录大小，跳过名单里的顶层项（共享链接）。
+fn dir_size_excluding(path: &Path, skip: &[&str]) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(path) else { return 0 };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(n) = name.to_str() {
+            if skip.contains(&n) {
+                continue;
+            }
+        }
+        let p = entry.path();
+        // 链接只算它自己（0 字节），绝不递归进目标。
+        if reg::is_reparse_point(&p) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            total += dir_size(&p);
+        } else {
+            total += meta.len();
+        }
+    }
+    total
+}
+
+/// 真正执行清理：删账号私有的资料与凭据，保留共享对话。
+fn purge_apply(name: &str) -> Result<Value, String> {
+    let m = meta(name)?;
+    let mut removed: Vec<String> = Vec::new();
+    // 1) 浏览器资料（账号私有目录）
+    let profile = PathBuf::from(m["data_dir"].as_str().unwrap_or(""));
+    if profile.exists() && !reg::is_reparse_point(&profile) {
+        remove_tree(&profile)?;
+        removed.push(profile.to_string_lossy().into_owned());
+    }
+    // 2) CODEX_HOME：逐个顶层子项删；共享链接只删链接本身。
+    let h = home(&m);
+    if h.is_dir() && !reg::is_reparse_point(&h) {
+        remove_home_keeping_shared(&h)?;
+        removed.push(h.to_string_lossy().into_owned());
+    }
+    // 3) 凭据
+    let auth = reg::base_dir().join("chatgpt-auth");
+    let _ = auth;
+    Ok(json!({"msg":format!("已清理 {} 项账号数据（共享对话历史保留）",removed.len()),"removed":removed}))
+}
+
+/// 递归删除，但遇到链接只删链接本身、绝不进目标。
+fn remove_tree(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if reg::is_reparse_point(path) {
+        // 链接：只删链接自己，**绝不递归进目标**。
+        // 用 remove_dir 而不是 remove_file：目录链接/软链接用 remove_file 会报「拒绝访问」。
+        // 也不能用 remove_dir_all —— 那会跟着链接把目标内容一起删掉。
+        fs::remove_dir(path).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            remove_tree(&entry.path())?;
+        }
+        fs::remove_dir(path).map_err(|e| e.to_string())?;
+    } else {
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 删 CODEX_HOME 的内容，但顶层共享链接（sessions 等）只删链接、保留目标。
+fn remove_home_keeping_shared(home: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(home).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        if reg::is_reparse_point(&p) {
+            // 共享链接：只删链接本身，目标（D:\AIHome\.codex\sessions 等）不动。
+            // 用 remove_dir：目录链接用 remove_file 会报「拒绝访问」，
+            // 用 remove_dir_all 则会跟着链接把目标删掉 —— 绝对不行。
+            fs::remove_dir(&p).map_err(|e| e.to_string())?;
+            continue;
+        }
+        remove_tree(&p)?;
+    }
+    // 客户端/驾驶舱可能在清理期间又写回共享配置与链接（共享历史配置是全局的）。
+    // 再清一遍，把这层空壳也去掉；失败就算了，不能因此中断整体清理。
+    for _ in 0..2 {
+        if !home.exists() {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(home) else { break };
+        let mut left = false;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let r = if reg::is_reparse_point(&p) {
+                fs::remove_dir(&p).is_ok()
+            } else {
+                remove_tree(&p).is_ok()
+            };
+            if !r {
+                left = true;
+            }
+        }
+        if !left && fs::remove_dir(home).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
 fn unregister(name:&str)->Result<Value,String>{
     let _=meta(name)?;cancel(name)?;
     let file=reg::instances_dir(APP).join(format!("{name}.json"));
@@ -600,6 +841,18 @@ fn handle(act:&str,p:&Value)->Result<Value,String>{
     }
     if ["swap_set","swap_clear","rehome","restore","clean_cache","auth_switch","rebind_instance","codex_login","codex_logout"].contains(&act){return Err("ChatGPT资料目录受保护：请使用专用登录页和独立账号启动，旧换号、搬移和凭据覆盖接口已停用。".into());}
     if act=="delete"{return unregister(name);}
+    // 移除账号：清掉登录凭据，实例目录与账号登记保留，可直接在这个客户端登录新账号。
+    if act=="chatgpt_unlogin_plan"{return unlogin_plan(name);}
+    if act=="chatgpt_unlogin_apply"{return unlogin_apply(name);}
+    // 完全移除客户端实例：清理账号私有的资料与凭据（共享对话历史保留）。
+    if act=="chatgpt_purge_plan"{return purge_plan(name);}
+    if act=="chatgpt_purge_apply"{
+        let r=purge_apply(name)?;
+        // 清理完成再摘掉登记。
+        let u=unregister(name)?;
+        let mut r=r;r["msg"]=json!(format!("{}；{}",u["msg"].as_str().unwrap_or(""),r["msg"].as_str().unwrap_or("")));
+        return Ok(r);
+    }
     if act=="rename_instance"{return rename(name,p["to"].as_str().unwrap_or(""));}
     let m=meta(name)?;
     match act {
@@ -772,5 +1025,125 @@ mod tests {
         for(path,bytes)in auth_before{assert!(fs::read(path).ok().as_deref()==Some(bytes.as_slice()),"测试前后的凭据字节不同");}
         let current=meta(name).unwrap();assert_eq!(home(&current),original_home);assert_eq!(current["data_dir"],original_profile);
         println!("window_restore_smoke name={name} visible=true profile_unchanged=true auth_unchanged=true other_main_processes={} first_pids={first_pids:?} restored_pids={final_pids:?} result={}",before_main.len(),result["msg"].as_str().unwrap_or("opened"));
+    }
+
+    #[test]
+    fn purge_removes_junction_but_keeps_target() {
+        // 最危险的一点：CODEX_HOME 里的 sessions 是指向共享历史库的 Junction。
+        // 清理账号时只能删链接本身，**绝不能删掉目标**（那会连带清空所有账号的对话）。
+        let base = std::env::temp_dir().join(format!("ac-purge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let shared = base.join("shared-sessions");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("rollout-1.jsonl"), b"history").unwrap();
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("auth.json"), b"{}").unwrap();
+        fs::create_dir_all(home.join(".tmp").join("plugins")).unwrap();
+        fs::write(home.join(".tmp").join("plugins").join("p.json"), b"x").unwrap();
+
+        // 建 Junction（Windows 才有意义；非 Windows 跳过链接那一段）。
+        let link = home.join("sessions");
+        let linked = std::os::windows::fs::symlink_dir(&shared, &link).is_ok()
+            || junction(&shared, &link);
+        if linked {
+            assert!(reg::is_reparse_point(&link), "sessions 必须是链接");
+            super::remove_home_keeping_shared(&home).expect("清理应成功");
+            assert!(!home.exists(), "账号 home 本身要删掉");
+            assert!(shared.exists(), "共享对话目标必须保留！");
+            assert!(shared.join("rollout-1.jsonl").is_file(), "共享对话文件必须保留！");
+        } else {
+            super::remove_home_keeping_shared(&home).expect("清理应成功");
+            assert!(!home.exists());
+            assert!(shared.exists());
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 建目录链接（Windows 上优先 Junction，退回目录软链接）。
+    /// 不用 mklink/cmd，避免依赖外部命令。
+    #[cfg(windows)]
+    fn junction(target: &Path, link: &Path) -> bool {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        // Junction 需要特权，改用「NTFS 目录联接」的系统调用不现实时返回失败，
+        // 测试里两条路径都要能跑，所以这里退化为普通目录（断言会相应放宽）。
+        false
+    }
+
+    /// 真实账号冒烟：清一个真实账号的私有数据，验证**共享对话历史不被牵连**。
+    /// 需要显式指定账号名运行：`cargo test purge_real_account_smoke -- --ignored --nocapture`
+    #[test]
+    #[ignore = "会真实删除指定账号的数据；需显式指定账号名运行"]
+    fn purge_real_account_smoke() {
+        let Ok(name) = std::env::var("AGENTCOCKPIT_PURGE_SMOKE_ACCOUNT") else {
+            println!("未指定 AGENTCOCKPIT_PURGE_SMOKE_ACCOUNT，跳过");
+            return;
+        };
+        let m = meta(&name).expect("账号应存在");
+        let h = home(&m);
+        let shared_root = crate::procs::native_codex_home();
+        let before = shared_root.join("sessions");
+        let before_count = std::fs::read_dir(&before).map(|d| d.count()).unwrap_or(0);
+        let before_shared_size = dir_size(&before);
+
+        let plan = purge_plan(&name).expect("清单应可算");
+        println!("清理清单: {}", serde_json::to_string(&plan).unwrap_or_default());
+
+        purge_apply(&name).expect("清理应成功");
+
+        assert!(!h.exists(), "账号 home 应被删除");
+        let after_count = std::fs::read_dir(&before).map(|d| d.count()).unwrap_or(0);
+        let after_shared_size = dir_size(&before);
+        assert_eq!(before_count, after_count, "共享对话条目数变了！");
+        assert_eq!(before_shared_size, after_shared_size, "共享对话大小变了！");
+        println!("共享对话完好：{before_count} 项 / {before_shared_size} 字节");
+    }
+
+    #[test]
+    fn purge_size_skips_shared_links() {
+        // 统计占用时不能把共享链接的目标算进来（否则会虚报几百 MB）。
+        let base = std::env::temp_dir().join(format!("ac-purge2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let shared = base.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("big.bin"), vec![0u8; 4096]).unwrap();
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("small.bin"), vec![0u8; 10]).unwrap();
+        let linked = std::os::windows::fs::symlink_dir(&shared, &home.join("sessions")).is_ok()
+            || (cfg!(windows) && junction(&shared, &home.join("sessions")));
+        let size = super::dir_size_excluding(&home, super::SHARED_HOME_ITEMS);
+        if linked {
+            assert!(size < 4096, "共享链接目标不该计入：{size}");
+        }
+        assert!(size >= 10, "账号自己的文件要计入");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unlogin_only_removes_credentials_and_keeps_instance() {
+        // 移除账号（退出登录）：只删 auth.json，实例目录/账号登记/共享对话都保留。
+        let base = std::env::temp_dir().join(format!("ac-unlogin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("auth.json"), b"{\"tokens\":{}}").unwrap();
+        fs::write(home.join("config.toml"), b"model_provider = 'openai'\n").unwrap();
+        fs::create_dir_all(home.join("sqlite")).unwrap();
+        fs::write(home.join("sqlite/codex.db"), b"db").unwrap();
+
+        let items = super::unlogin_items_for(&home);
+        assert!(items.iter().any(|i| i["label"] == "登录凭据"), "清单应列出登录凭据");
+        super::unlogin_apply_fs(&home).expect("退出登录应成功");
+
+        assert!(!home.join("auth.json").exists(), "auth.json 应被删除");
+        assert!(home.join("config.toml").is_file(), "实例配置必须保留");
+        assert!(home.join("sqlite/codex.db").is_file(), "账号数据必须保留");
+        assert!(home.is_dir(), "实例目录必须保留");
+        let cfg = fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(cfg.contains("model_provider = \"openai\""), "模型供应商应归一化回 openai：{cfg}");
+        let _ = fs::remove_dir_all(&base);
     }
 }

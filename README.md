@@ -68,7 +68,7 @@ WorkBuddy 5.6 起把登录态改成客户端运行时密钥加密。驾驶舱只
 
 | 类别 | Agent |
 |---|---|
-| 国内 | Qoder CN、Qoder CN IDE、WorkBuddy（国内版 / 国际版）、Trae CN、TRAE SOLO CN、千问办公、MiniMax Code、AStudio、ZCode、DeepSeek Harness、Marvis、Xiaomi MiMo、CodeBuddy / CodeBuddy CN |
+| 国内 | Qoder CN、Qoder CN IDE、WorkBuddy（国内版）、WorkBuddy AI、Trae CN、TRAE SOLO CN、千问办公、MiniMax Code、AStudio、ZCode、DeepSeek Harness、Marvis、Xiaomi MiMo、CodeBuddy / CodeBuddy CN |
 | 国际 | Qoder、Trae、TRAE SOLO、Cursor、Kiro、Windsurf、Antigravity、GitHub Copilot（VS Code）、Zed、Grok Bot |
 | CLI | Codex CLI、Claude Code CLI、OpenCode |
 

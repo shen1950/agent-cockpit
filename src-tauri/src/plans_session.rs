@@ -8,7 +8,7 @@
 //! 真要多号同厂商时再为那一家单开一罐，不在本期做。
 
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tauri::Manager;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -226,6 +226,68 @@ pub fn read_local_storage(app: &tauri::AppHandle, url: &str, key: &str) -> Resul
     Ok(token)
 }
 
+/// **一次 eval 读多个键**（2026-12-15 老师：「点了我已登录之后，反应非常慢」）。
+///
+/// 原来 `advance` 连着调三次 `read_local_storage`（auth_token / refresh_token / auth_user），
+/// 每次都要 `eval_with_callback` 往返一次、最坏等 6 秒 → **三次最坏 18 秒**。
+/// 这里把 N 个键合成一个对象一次读回来，**一次往返**搞定。
+///
+/// 语义不变：仍然是纯读、绝不导航；域名不匹配照旧报错。
+/// 取不到的键在结果里是空串，由调用方自己决定要不要用。
+#[cfg(windows)]
+pub fn read_local_storage_many(
+    app: &tauri::AppHandle,
+    url: &str,
+    keys: &[&str],
+) -> Result<HashMap<String, String>, String> {
+    ensure_jar(app)?;
+    let win = app.get_webview_window(JAR_LABEL).ok_or("共享会话罐窗口不在")?;
+    let want = domain_of(url);
+    let cur = win.url().map_err(|e| format!("读不到会话窗地址：{e}"))?;
+    let have = cur.host_str().unwrap_or("").to_string();
+    if want.is_empty() || have != want {
+        return Err(format!(
+            "会话窗当前停在 {have}，不是 {}——不能跨站读登录态（需要先在那个站点登录）",
+            if want.is_empty() { "目标站点" } else { &want }
+        ));
+    }
+    // 一次拿全部：{键名: localStorage.getItem(键名)}
+    let names: Vec<String> = keys
+        .iter()
+        .map(|k| serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()))
+        .collect();
+    let script = format!(
+        "(()=>{{const o={{}};for(const k of [{}]){{const v=localStorage.getItem(k);o[k]=(v===null||v===undefined)?'':String(v);}}return JSON.stringify(o);}})()",
+        names.join(",")
+    );
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    win.eval_with_callback(&script, move |v| {
+        let _ = tx.send(v);
+    })
+    .map_err(|e| format!("读会话窗 localStorage 失败：{e}"))?;
+    let raw = rx
+        .recv_timeout(std::time::Duration::from_secs(6))
+        .map_err(|_| "等会话窗响应超时（页面还没加载完？）".to_string())?;
+    // eval 回的可能是字符串字面量（再 parse 一层），也可能已经是对象
+    let outer: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let obj = match &outer {
+        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+        other => other.clone(),
+    };
+    let mut out = HashMap::new();
+    if let Some(o) = obj.as_object() {
+        for (k, v) in o {
+            let s = v.as_str().unwrap_or("").trim().to_string();
+            // 假令牌（字符串 "null"/"undefined"）按没读到处理
+            if s.is_empty() || s == "null" || s == "undefined" {
+                continue;
+            }
+            out.insert(k.clone(), s.trim_start_matches("Bearer ").trim().to_string());
+        }
+    }
+    Ok(out)
+}
+
 /// 把 `eval(JSON.stringify(localStorage.getItem(k)))` 的返回值清成真令牌。
 ///
 /// 抽成纯函数是为了能单测（原逻辑埋在 WebView 调用里，测不到）。
@@ -260,6 +322,15 @@ fn clean_local_storage_token(raw: &str) -> String {
 
 #[cfg(not(windows))]
 pub fn read_local_storage(_app: &tauri::AppHandle, _url: &str, _key: &str) -> Result<String, String> {
+    Err("只有 Windows 上的 WebView2 能读 localStorage".into())
+}
+
+#[cfg(not(windows))]
+pub fn read_local_storage_many(
+    _app: &tauri::AppHandle,
+    _url: &str,
+    _keys: &[&str],
+) -> Result<HashMap<String, String>, String> {
     Err("只有 Windows 上的 WebView2 能读 localStorage".into())
 }
 

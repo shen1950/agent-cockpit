@@ -2,6 +2,9 @@
   "keep_in_root": [
     "THIRD_PARTY_NOTICES.md",
     "CONTRIBUTING.md",
-    "SECURITY.md"
+    "SECURITY.md",
+    "deploy.ps1",
+    "pre_deploy.ps1",
+    "启动驾驶舱.bat"
   ]
 }

@@ -541,7 +541,10 @@ fn bind(mut meta: Value, email: &str) -> Value {
 }
 
 fn pids() -> Vec<u32> {
-    procs::program_pids("antigravity.exe", &procs::snapshot_fresh())
+    match crate::registry::app_def("antigravity") {
+        Some(app) => procs::program_pids_app(&app, &procs::snapshot_fresh()),
+        None => procs::program_pids("antigravity.exe", &procs::snapshot_fresh()),
+    }
 }
 
 fn stop(force: bool) -> Result<bool, Value> {

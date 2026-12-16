@@ -26,11 +26,17 @@ pub fn expiry(expires_on: &str) -> (bool, Option<i64>) {
         return (false, None);
     }
     let end = expiry_time(s);
-    // "未给出" / "无限期" 截不出时间 → 不判过期，天数照 days_left 给 None
-    match end {
-        Some(t) => (t < Local::now().naive_local(), dl),
-        None => (false, dl),
-    }
+    let past = match end {
+        Some(t) => t < Local::now().naive_local(),
+        // "未给出" / "无限期" 截不出时间 → 不判过期，天数照 days_left 给 None
+        None => false,
+    };
+    // 过期的那一笔不许再报「今天到期」：days_left 只看日期，今天 09:00 已经作废的
+    // 包到今晚 23:59 都算 0 天，界面就顶着一条红的「今天到期」挂在「已过期」页签里
+    // （2026-12-14 用户报的）。作废了就往前挪一天 → -1 →「已过期」，
+    // 和昨天作废的那笔同一句话，不靠界面各写各的。
+    let dl = if past { dl.map(|d| d.min(-1)) } else { dl };
+    (past, dl)
 }
 
 pub(crate) fn expiry_time(s: &str) -> Option<NaiveDateTime> {
@@ -144,7 +150,7 @@ pub fn fetch_quota(meta: &Value) -> (Option<f64>, Option<f64>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use chrono::{Duration, Timelike};
 
     fn at(offset_days: i64, hh: u32, mm: u32) -> String {
         let t = Local::now().naive_local() + Duration::days(offset_days);
@@ -182,5 +188,24 @@ mod tests {
     fn days_left_accepts_datetime() {
         assert_eq!(days_left(&at(9, 22, 18)), Some(9));
         assert_eq!(days_left("2026-10-20"), days_left("2026-10-20 07:29"));
+    }
+
+    /// 今天已经作废的那笔不许再报 0 天：0 在界面上是「今天到期」，
+    /// 已经躺在「已过期」页签里的包顶着「今天到期」自相矛盾（2026-12-14 用户报的）
+    #[test]
+    fn expired_today_is_not_zero_days() {
+        let now = Local::now().naive_local();
+        let past = (now - Duration::minutes(30)).format("%Y-%m-%d %H:%M").to_string();
+        let (dead, d) = expiry(&past);
+        assert!(dead, "半小时前就该算过期：{past}");
+        assert_eq!(d, Some(-1), "过期了就别报 0 天：{past}");
+        // 还没到点的那笔仍然按跨没跨到次日报 0，界面说「今天到期」是对的
+        // 午夜刚过时 now+30min 已经跨到第二天，"今天还没到点"就不成立了，跳过这段
+        if now.time().num_seconds_from_midnight() < 23 * 3600 {
+            let soon = (now + Duration::minutes(30)).format("%Y-%m-%d %H:%M").to_string();
+            let (dead, d) = expiry(&soon);
+            assert!(!dead, "还没到点：{soon}");
+            assert_eq!(d, Some(0), "今天还没到点：{soon}");
+        }
     }
 }

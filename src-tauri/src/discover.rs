@@ -1,5 +1,5 @@
 // 自动发现本机已安装的 AI Agent：扫描开始菜单/桌面快捷方式，识别 Electron 隔离能力与档案目录
-use crate::registry::{home, AppDef};
+use crate::registry::home;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -188,9 +188,9 @@ pub(crate) fn detect_profile(name: &str) -> Option<String> {
 
 /// 这条扫描候选是不是已被手工适配（内置/手动登记）认领——三把键任一命中即算：
 /// ① 归一化显示名、② 归一化 exe 文件名、③ **归一化后的绝对路径**（大小写不敏感、
-/// 分隔符统一）。名字键会失效的场景靠后两把兜底：内置条目"WorkBuddy 国际版"归一化成
-/// `workbuddy国际版`，快捷方式"WorkBuddy AI"归一化成 `workbuddyai`——名字认不出，
-/// 只有 exe 文件名键（WorkBuddyAI.exe）能认出它们是同一个程序。
+/// 分隔符统一）。三把键缺一不可：历史快照里的候选是按快捷方式登记的，名字 "WorkBuddy AI"
+/// 归一化成 `workbuddyai`，exe 名 "WorkBuddyAI.exe" 归一化成 `workbuddyai.exe`，
+/// 两者是两个不同的键；只按名字认领会漏掉 exe 名对不上的旧条目。
 /// 路径键则用于 exe 文件名太通用的兜底候选（千问办公的 Launcher.exe 不能按裸文件名
 /// 全局认领，只能按完整路径认领它那一处）。
 pub(crate) fn claimed_by_manual(skip: &HashSet<String>, name: &str, exe: &str) -> bool {
@@ -201,12 +201,6 @@ pub(crate) fn claimed_by_manual(skip: &HashSet<String>, name: &str, exe: &str) -
     skip.contains(&norm(name))
         || skip.contains(&norm(&exe_file))
         || skip.contains(&norm_path(exe))
-}
-
-/// 关键词仅保留为旧接口兼容；实际发现不再用名称白名单提前过滤。
-/// 未知程序进入本地审核区，确定收录后也不自动接管档案或猜测隔离能力。
-pub fn discover(skip_exe_names: &HashSet<String>) -> Vec<AppDef> {
-    crate::inventory::discovery_apps(skip_exe_names)
 }
 
 #[cfg(test)]
@@ -338,25 +332,24 @@ mod tests {
     #[test]
     #[ignore]
     fn real_scan_finds_astudio_and_antigravity() {
-        let found = discover(&HashSet::new());
+        let found = crate::inventory::preview().unwrap();
         let names: Vec<String> = found.iter().map(|a| a.name.to_lowercase()).collect();
         println!("本机扫到 {} 个：{:?}", names.len(), names);
         assert!(names.iter().any(|n| n.contains("astudio")), "漏了 AStudio：{names:?}");
         assert!(names.iter().any(|n| n.contains("antigravity")), "漏了 Antigravity：{names:?}");
     }
 
-    /// 钉死 WorkBuddy 国际版那条 bug：内置 `workbuddy-intl`（exe 已改指 WorkBuddyAI.exe）
+    /// 钉死 WorkBuddy AI 双卡那条 bug：内置 `workbuddy-intl`（exe 已改指 WorkBuddyAI.exe）
     /// 存在时，发现"WorkBuddy AI / WorkBuddyAI.exe"这条快捷方式**不得**再生成
-    /// auto-workbuddyai 和用户看到的双卡。名字键在这里是认不出来的
-    /// （`workbuddy国际版` ≠ `workbuddyai`），救场的是 exe 文件名键——
-    /// 所以断言分两半：先证明名字键确实失灵，再证明整判据仍然拦住。
+    /// auto-workbuddyai 和用户看到的双卡。显示名统一成官方名 "WorkBuddy AI" 之后
+    /// 名字键（`workbuddyai`）也命中了；exe 文件名键仍是第二道保险，两者都得在。
     #[test]
     fn manual_workbuddy_intl_claims_workbuddyai_by_exe_key() {
         let skip = crate::registry::manual_claimed_names();
-        // ① 名字键失灵（这正是当初 auto-workbuddyai 冒出来的原因）
+        // ① 显示名统一后名字键命中（早年内置条目叫别的名字时这里认不出来，只能靠 exe 键）
         assert!(
-            !skip.contains(&norm("WorkBuddy AI")),
-            "内置显示名是「WorkBuddy 国际版」，归一化名字键本就不该等于 workbuddyai"
+            skip.contains(&norm("WorkBuddy AI")),
+            "内置显示名是「WorkBuddy AI」，归一化名字键应当命中 workbuddyai"
         );
         // ② exe 文件名键必须参与去重：WorkBuddyAI.exe 已被内置条目认领
         assert!(skip.contains(&norm("WorkBuddyAI.exe")), "exe 键没进认领集合：去重会漏");
@@ -369,7 +362,7 @@ mod tests {
             claimed_by_manual(&skip, "workbuddy ai", r"c:\APPS\CURATED\workbuddyai\WORKBUDDYAI.EXE"),
             "比对是大小写不敏感的绝对路径/归一化名，换个写法也要拦住"
         );
-        // ④ 国内版那条不能被国际版 exe 顶掉（两张卡是两个安装，各自认各自的）
+        // ④ 国内版那条不能被 WorkBuddy AI 的 exe 顶掉（两张卡是两个安装，各自认各自的）
         assert!(skip.contains(&norm("WorkBuddy.exe")));
         assert!(skip.contains(&norm("WorkBuddyAI.exe")));
     }

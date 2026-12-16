@@ -2,10 +2,10 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { chromium } = require('playwright');
+const { firefox } = require('playwright');
 
 test('dragging the image moves the window without starting an image drag or opening the panel', async () => {
-  const browser = await chromium.launch({channel: 'msedge', headless: true});
+  const browser = await firefox.launch({ headless: true });
   try {
     const page = await browser.newPage({viewport: {width: 450, height: 560}});
     await page.addInitScript(() => {

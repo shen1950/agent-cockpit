@@ -1,12 +1,12 @@
 // 仪表盘状态聚合
 use crate::identity;
 use crate::procs::{
-    instance_pids, procs_rows, program_pids, snapshot, windowed_count, windowed_pids,
+    instance_pids, procs_rows, program_pids_app, snapshot, windowed_count, windowed_pids,
 };
 use crate::proxy::Proxy;
 use crate::quota::days_left;
 use crate::registry::{
-    account_candidates, all_apps, all_apps_raw, bound_instance_name, discovered, exe_name,
+    account_candidates, all_apps, all_apps_raw, bound_instance_name, discovered,
     is_in_place, load_config, load_instances, profile_dir, rehome_slot, resolve_exe, save_config,
     short_of as reg_short_of, swaps_of, PROXY_PORT,
 };
@@ -91,29 +91,12 @@ fn exp_sort_key(s: &str) -> String {
     }
 }
 
-/// 该 Agent 能否真正多开：先看静态判定，再看实测结论（启动后校验失败会写进 app_caps）
-fn isolate_ok(cfg: &Value, app: &crate::registry::AppDef) -> bool {
-    if matches!(app.id.as_str(), "antigravity" | "antigravity-ide" | "zcode") { return false; }
-    // CLI（CODEX_HOME 环境变量）与 Chromium PWA（--user-data-dir）都是目录隔离，
-    // 实测都真能并存，不需要靠 app_caps 记录"试过没有"
-    if app.kind == "cli" || app.kind == "pwa" {
-        return true;
-    }
-    if app.kind == "plain" {
-        return false;
-    }
-    match cfg.get("app_caps").and_then(|c| c.get(&app.id)).and_then(|v| v.as_bool()) {
-        Some(b) => b,
-        None => app.isolatable,
-    }
-}
-
 /// 给 launch 用的便捷判定：已知不能多开的产品就别去试了。
 /// 实测 Qoder 0.4.x 会忽略 `--user-data-dir`（它自己 setPath('userData')），
 /// 硬试只会等 8 秒再报"转交给了已开窗口"，不如当场说清该走换号。
 pub fn isolatable(app_id: &str) -> bool {
     match all_apps().into_iter().find(|a| a.id == app_id) {
-        Some(a) => isolate_ok(&load_config(), &a),
+        Some(a) => crate::agent_capabilities::isolate_ok(&load_config(), &a),
         None => false,
     }
 }
@@ -177,7 +160,7 @@ pub fn proxy_details(proxy: &Proxy) -> Value {
         "qproxy": crate::qproxy::view(),
         // Trae CN：这里**只读缓存**（4 秒轮询不起 python）；刷新走 trae_refresh 动作
         "traeproxy": crate::traeproxy::view(),
-        // WorkBuddy 国内版 / 国际版：账号状态、全量模型清单、护栏、最近日志
+        // WorkBuddy 国内版 / WorkBuddy AI：账号状态、全量模型清单、护栏、最近日志
         "wbproxy": crate::wbproxy::view(),
         // AStudio：模型令牌读 astron-session.json 的 modelBearerToken，
         // 直连讯飞云端 model-gateway（OpenAI 兼容，不需要协议翻译）
@@ -196,15 +179,46 @@ pub fn proxy_details(proxy: &Proxy) -> Value {
     })
 }
 
+/// 临时埋点：量清楚 4 秒一次推给界面的 state 到底多大、体积花在哪。
+/// 每分钟最多记一行到 lifecycle.log，量准了就删掉（定位完渲染进程那 1 GB 的账）。
+pub fn note_payload_size(v: &Value) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST.swap(now, Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 60 { return; }
+    let len = |x: &Value| serde_json::to_string(x).map(|s| s.len()).unwrap_or(0);
+    let total = len(v);
+    let (mut inst, mut trends) = (0usize, 0usize);
+    for x in v["instances"].as_array().into_iter().flatten() {
+        inst += len(x);
+        for k in ["trend", "local_trend", "vendor_trend"] {
+            trends += len(&x[k]);
+        }
+    }
+    let procs = len(&v["procs"]);
+    crate::lifecycle::note(&format!(
+        "state 负载 {:.0} KB｜instances {:.0} KB（trend×3 占 {:.0} KB）｜procs {:.0} KB｜keys {:.0} KB",
+        total as f64 / 1024.0, inst as f64 / 1024.0, trends as f64 / 1024.0,
+        procs as f64 / 1024.0, len(&v["keys"]) as f64 / 1024.0
+    ));
+}
+
 pub fn build_state(proxy: &Proxy) -> Value {
-    let mut state = home_state(proxy);
-    if let Value::Object(details) = proxy_details(proxy) {
+    let mut state = home_state(proxy);    if let Value::Object(details) = proxy_details(proxy) {
         state["proxy"].as_object_mut().unwrap().extend(details);
     }
     state
 }
 
-pub fn home_state(proxy: &Proxy) -> Value {
+pub fn home_state(proxy: &Proxy) -> Value { home_state_with(proxy, true) }
+
+/// `with_icons=false` —— 轮询用的那份：不带图标。
+/// 图标是几十 KB 的 base64 PNG，每 4 秒随 state 发一遍纯属浪费（实测占整份负载的一半）。
+pub fn home_state_with(proxy: &Proxy, with_icons: bool) -> Value {
     let ledger = std::cell::OnceCell::new();
     crate::checkin::reconcile_card_hidden_once();
     let checkin = crate::checkin::snapshot();
@@ -249,8 +263,9 @@ pub fn home_state(proxy: &Proxy) -> Value {
         let removed = app.discovered && !installed;
         let is_new =
             app.discovered && !app.seen && app.first_seen > 0 && now.saturating_sub(app.first_seen) < 604800;
-        let identity_only = crate::machine::xiaoai::matches_app(&app);
-        let can_isolate = !identity_only && isolate_ok(&cfg, &app);
+        let caps = crate::agent_capabilities::resolve(&cfg, &app);
+        let identity_only = caps.identity_only;
+        let can_isolate = caps.isolatable;
         // 「当前账号」以磁盘上的 junction 为准：换号记录会过时。Qoder 和 ZCode 都因为
         // 只信记录被带偏过——界面显示一个账号，实际入口指着已删除的另一个，程序直接起不来
         let swapped = match profile_dir(&app.id) {
@@ -262,9 +277,10 @@ pub fn home_state(proxy: &Proxy) -> Value {
                 .to_string(),
         };
         // 程序级：这个 exe 到底有没有在跑。不能多开的产品只能按这个粒度判定运行状态；
-        // PWA 也按 exe 名看——它的子进程全叫 ChatGPT.exe，账号级要靠命令行里的目录区分
+        // PWA 也按 exe 名看——它的子进程全叫 ChatGPT.exe，账号级要靠命令行里的目录区分。
+        // 统一多级匹配链：壳与实体不同名（WorkBuddy→WorkBuddy-app）也认得出。
         let prog_pids = if !identity_only && (app.kind == "electron" || app.kind == "plain" || app.kind == "pwa") {
-            program_pids(&exe_name(&app).to_lowercase(), &snap)
+            program_pids_app(&app, &snap)
         } else {
             Vec::new()
         };
@@ -299,21 +315,26 @@ pub fn home_state(proxy: &Proxy) -> Value {
             "machine": machine,
             "shared_profile": shared,
             // 这个产品的登录态格式登记了没有：登记了的才能一键换号（见 authpack.rs）
-            "auth_switch": !identity_only && crate::registry::auth_switch_ok(&app.id),
-            "web_quota": crate::webquota::supports(&app.id),
+            "auth_switch": caps.auth_switch,
+            "web_quota": caps.web_quota,
+            "launch_only": caps.launch_only,
             // 换号记录指向一个已经不存在的账号：档案目录还挂着 junction，得能一键还原
             "swap_orphan": !swapped.is_empty() && !inst_names.iter().any(|n| n == &swapped),
             "discovered": app.discovered, "isolatable": can_isolate,
             "independent_windows": windows,
             "custom": app.id.starts_with("custom-"),
             "removed": removed, "new": is_new,
-            "swap_ok": !identity_only && app.id != "codex-desktop" && app.kind != "plain" && profile_dir(&app.id).is_some(),
+            "swap_ok": caps.swap_ok,
             "identity_only": identity_only,
-            "local_identity": identity_only || crate::local_quota::store_for(&app.id).is_some(),
-            "local_quota": crate::local_quota::store_for(&app.id).is_some(),
+            "local_identity": identity_only || caps.local_quota,
+            "local_quota": caps.local_quota,
             // 只读客户端缓存的产品（小爱）：额度不来自 agenthub，但卡片上照样要有「刷新额度」
             "quota_local_read": identity_only,
-            "icon": crate::icons::get(&app.id),
+            // 图标是 base64 PNG data URI，几十 KB 一张：**不能每 4 秒跟着 state 发一遍**。
+            // 2026-12-07 实测：一份 state 2133 KB，其中 1000 KB 上下全是这些图。
+            // 现在只有界面明确要（启动那一次、或出现没见过的程序）才发，其它时候给 null，
+            // 界面用内存里那份。少发一遍 = 少 1 MB JSON 解析/克隆。
+            "icon": if with_icons { crate::icons::get(&app.id) } else { None },
             // 用户自己在 ~/.agent-cockpit/icons/custom/<id>.png 放了图：前端要让它压过内置品牌 SVG
             "icon_custom": crate::icons::is_custom(&app.id),
             "exe": exe_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -638,6 +659,10 @@ pub fn home_state(proxy: &Proxy) -> Value {
                         "spec": it["spec"].as_bool().unwrap_or(false),
                         // 已用是推算值（厂商没给逐笔用量），界面要标出来别当权威数
                         "used_derived": it["used_derived"].as_bool().unwrap_or(false),
+                        // 这一笔的**剩余**是摊分出来的（厂商只给整档剩余，不给逐包扣减）。
+                        // 有它，界面就不许拿 total−left 反推"已用"——那是拿分摊结果冒充
+                        // 厂商的消耗记录，看起来像"这一笔确实花了 500"（2026-12-15 用户截图）。
+                        "left_alloc": it["left_alloc"].as_bool().unwrap_or(false),
                     }));
                 }
                 // 这一档的到期日：她自己填的那一个优先（编辑里填了就照她填的显示），
@@ -656,6 +681,9 @@ pub fn home_state(proxy: &Proxy) -> Value {
                     "name": g["name"].as_str().unwrap_or("其他").to_string(),
                     "unit": g["unit"].as_str().unwrap_or("credits").to_string(),
                     "scope": g["scope"].as_str().unwrap_or("").to_string(),
+                    // 档位级的长说明（口径解释这类），界面在「查看明细」里用；
+                    // 卡片那层只放 short note（一行）。
+                    "detail": g["detail"].as_str().unwrap_or("").to_string(),
                     "official_pool": official_pool,
                     "left": if !official_pool && dead_n > 0 && items.iter().filter(|it| it["expired"] != true).all(|it| it["left"].is_number()) {
                         Some(live_left)
@@ -1027,25 +1055,41 @@ pub fn home_state(proxy: &Proxy) -> Value {
         ka.cmp(&kb)
     });
     let procs = procs_rows(&snap);
-    let visible_native = procs.iter()
-        .filter(|row| row["windows"].as_u64().unwrap_or(1) > 0)
-        .filter_map(|row| row["app_id"].as_str());
-    let visible_independent = apps_out.iter()
+    // 「在跑」= 有进程活着（三级匹配链认领到的），**含托盘驻留**。
+    // 2026-12-10 她两张截图圈的都是"Agent 明明活着（豆包 19 个进程、WorkBuddy AI 6 个），
+    // 卡片却不亮"——原来的口径只认"有可见窗口"，最小化到托盘的 Agent 被当成没跑。
+    // 她说的"正在使用"是"这个 Agent 在我机器上活着"，驻留也算。窗口与驻留分开计数，
+    // 界面想区分两种状态时用 running_visible（有可见窗口的那部分）。
+    // 独立窗口没有单独的"可见"字段，running 就是它开着，alive/visible 共用一份。
+    let alive_native = procs.iter()
+        .filter(|row| row["count"].as_u64().unwrap_or(0) > 0)
+        .filter_map(|row| row["app_id"].as_str())
+        .collect::<Vec<_>>();
+    let alive_independent = apps_out.iter()
         .filter(|app| app["independent_windows"].as_array()
             .is_some_and(|rows| rows.iter().any(|row| row["running"] == true)))
-        .filter_map(|app| app["id"].as_str());
-    let running_products = visible_native.chain(visible_independent)
+        .filter_map(|app| app["id"].as_str())
+        .collect::<Vec<_>>();
+    let visible_native = procs.iter()
+        .filter(|row| row["windows"].as_u64().unwrap_or(1) > 0)
+        .filter_map(|row| row["app_id"].as_str())
+        .collect::<Vec<_>>();
+    let running_products = alive_native.iter().chain(alive_independent.iter())
+        .collect::<std::collections::HashSet<_>>().len();
+    let running_visible = visible_native.iter().chain(alive_independent.iter())
         .collect::<std::collections::HashSet<_>>().len();
 
     // 各家 Agent 的限时 / 每日福利（"Qoder 每天免费用 Qwen3.8-Max"这类）。
     // 官方没有接口，全靠手动登记一条；过了 ends_on 就归到"已过期"不再提示。
+    // 名字查全量注册表（all_apps_raw），别查 apps_out——隐藏/不可见程序在 apps_out 里没了，
+    // 它名下的福利和邀请就会变成空名、前端兜底显示成「通用」，看不出绑的是谁。
+    let apps_all = all_apps_raw();
     let perk_name = |id: &str| {
-        apps_out
+        apps_all
             .iter()
-            .find(|a| a["id"].as_str() == Some(id))
-            .and_then(|a| a["name"].as_str())
-            .unwrap_or("")
-            .to_string()
+            .find(|a| a.id == id)
+            .map(|a| a.name.clone())
+            .unwrap_or_default()
     };
     // kind：perk＝限时 / 每日福利（默认，老数据没这个键）；invite＝邀请链接。
     // invite 的 name 是账号名，账号卡上的快捷复制按 (app, name) 反查这一条。
@@ -1071,13 +1115,10 @@ pub fn home_state(proxy: &Proxy) -> Value {
             })
         })
         .collect();
+    // 只数福利：邀请的 live 恒真（它没有到期概念），混进来会让「进行中福利」多算
     let perks_live = perks
         .iter()
-        .filter(|p| p["live"].as_bool().unwrap_or(false))
-        .count();
-    let invites_live = perks
-        .iter()
-        .filter(|p| p["kind"] == "invite")
+        .filter(|p| p["kind"] != "invite" && p["live"].as_bool().unwrap_or(false))
         .count();
 
     // 被屏蔽的程序：只在设置里露出，可一键恢复
@@ -1114,13 +1155,15 @@ pub fn home_state(proxy: &Proxy) -> Value {
         "stats": {
             "instances": instances.len(),
             // 在跑的程序数：自动发现的程序没有实例，按实例数算会永远显示 0。
-            // 只算有可见窗口的——关掉 Electron 窗口后进程常常还驻留一会儿，那不算"开着"
+            // 2026-12-10 口径调整：**活着就算**（含托盘驻留）——她圈的豆包/WorkBuddy AI
+            // 都是最小化到托盘的驻留状态，原来只数可见窗口时永远不亮。
+            // running_visible 另给一个"有可见窗口"的数，界面提示里区分两种状态。
             "running": running_products,
+            "running_visible": running_visible,
             "running_instances": n_running,
             "agents": apps_out.len(), "auto": discovered().len(),
             "removed": n_removed,
             "perks_live": perks_live,
-            "invites_live": invites_live,
         },
         "proxy": {
             "running": proxy.is_running(),
@@ -1254,6 +1297,7 @@ mod tests {
             "granted_on", "granted_est", "granted_src", "resource_id",
             "voided", "from_ledger", "last_seen", "expires_manual", "expires_est",
             "expires_vendor", "pid", "iid", "orig", "renamed", "spec", "used_derived",
+            "left_alloc",
         ];
         let src = include_str!("state.rs");
         // 只取 items.push(json!({...})) 那一段（重建白名单）

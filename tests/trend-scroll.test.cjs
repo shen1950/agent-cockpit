@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { chromium } = require('playwright');
+const { firefox } = require('playwright');
 
 const root = path.resolve(__dirname, '../ui');
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
@@ -74,7 +74,7 @@ test('usage chart interaction and polling preserve the correct detail scroll', a
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   let browser;
   try {
-    browser = await chromium.launch({ channel: 'chrome', headless: true });
+    browser = await firefox.launch({ headless: true });
     const page = await browser.newPage({ viewport: { width: 1024, height: 640 } });
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));

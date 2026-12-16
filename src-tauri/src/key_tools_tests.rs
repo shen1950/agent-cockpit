@@ -549,3 +549,67 @@ fn missing_or_whitespace_model_returns_before_config_access_or_network_probe() {
             .contains_key(&request_id));
     }
 }
+
+#[test]
+fn new_site_merges_into_existing_site_with_the_same_endpoint_family() {
+    let _store = IsolatedStore::new(json!([{
+        "id": "p-existing", "name": "云知声", "kind": "official", "keys": [],
+        "base_urls": [{ "format": "openai", "url": "https://maas-api.unisound.com/v1/chat/completions" }]
+    }]));
+
+    // 站点名不同、地址同族：并进已有站点，不另建一条。
+    let (ok, _, site_id) = upsert_site(&json!({
+        "id": "", "name": "Unisound MaaS", "kind": "official", "keys": [],
+        "base_urls": [{ "format": "openai", "url": "https://maas-api.unisound.com/v1" }]
+    }));
+
+    assert!(ok);
+    assert_eq!(site_id, "p-existing");
+    let sites = list_masked();
+    assert_eq!(sites.len(), 1, "地址同族应并站，不该多出一条站点");
+    assert_eq!(sites[0]["name"], json!("Unisound MaaS"), "并站时站点元信息以新提交的为准");
+}
+
+#[test]
+fn merging_by_endpoint_keeps_the_keys_and_endpoints_that_were_already_there() {
+    let _store = IsolatedStore::new(json!([{
+        "id": "p-existing", "name": "云知声", "kind": "official",
+        "base_urls": [
+            { "format": "openai", "url": "https://maas-api.unisound.com/v1/chat/completions" },
+            { "format": "anthropic", "url": "https://maas-api.unisound.com/anthropic" }
+        ],
+        "keys": [{ "id": "k-old", "label": "主用", "key": "sk-old-test-0001", "group": "团队" }]
+    }]));
+
+    // 连点第二次：弹窗里还是空 id，Base URL 行填的是裸域名。
+    let (ok, _, _) = upsert_site(&json!({
+        "id": "", "name": "云知声", "kind": "official", "keys": [],
+        "base_urls": [{ "format": "openai", "url": "https://maas-api.unisound.com/v1/chat/completions" }]
+    }));
+
+    assert!(ok);
+    let sites = list_masked();
+    assert_eq!(sites.len(), 1, "连点第二次不该建出重复站点");
+    let site = &sites[0];
+    assert_eq!(site["key_count"], json!(1), "并站不该丢掉已有的密钥");
+    let bases = site["base_urls"].as_array().expect("接入点列表");
+    assert_eq!(bases.len(), 2, "已有的 Anthropic 接入点应保留");
+    assert!(bases.iter().any(|b| b["format"] == json!("anthropic")));
+}
+
+#[test]
+fn a_site_without_any_endpoint_still_merges_only_by_name() {
+    let _store = IsolatedStore::new(json!([{
+        "id": "p-legacy", "name": "旧站", "kind": "relay", "keys": [], "base_urls": []
+    }]));
+
+    let (_, _, same_name) = upsert_site(&json!({
+        "id": "", "name": "旧站", "kind": "relay", "keys": [], "base_urls": []
+    }));
+    let (_, _, other_name) = upsert_site(&json!({
+        "id": "", "name": "另一个没有地址的站", "kind": "relay", "keys": [], "base_urls": []
+    }));
+
+    assert_eq!(same_name, "p-legacy", "没有地址时仍按站点名并站");
+    assert_ne!(other_name, "p-legacy", "名字和地址都不同才是新站");
+}

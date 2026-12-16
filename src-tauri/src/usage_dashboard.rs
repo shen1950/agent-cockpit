@@ -8,9 +8,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod machine_requests;
 static REQUEST_SCAN: AtomicBool = AtomicBool::new(false);
 
-/// 采集周期（秒）。本机账号档案合计四十多万个文件，一轮全扫要 5 秒以上；
-/// 15 秒一轮等于让空载 CPU 常驻在一颗核上。60 秒一轮足够反映用量变化。
+/// 采集周期（秒）。本机账号档案合计四十多万个文件，一轮全扫要 5 秒以上、
+/// 还要起十几个内置 python 子进程（实测一轮约 15 秒 CPU、峰值几百 MB）。
+/// 2026-12-07 实测：固定 60 秒一轮时驾驶舱空载常驻 1/4 颗核、私有内存钉在 1.07 GB。
+/// 所以改成三档——用量页正开着才 60 秒，界面可见 180 秒，收托盘 600 秒。
 pub const COLLECT_INTERVAL_SEC: f64 = 60.0;
+/// 界面在跑（有 4 秒轮询心跳）但没人在看用量页时的周期。
+pub const VISIBLE_INTERVAL_SEC: f64 = 180.0;
+/// 收进托盘/最小化、连心跳都没了时的周期：托盘里没人看曲线，没必要反复全扫。
+pub const IDLE_INTERVAL_SEC: f64 = 600.0;
+/// 最近一次界面心跳（`get_state` 每 4 秒一次，只在窗口可见时发）。
+static LAST_BEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 最近一次真的来要过用量看板（说明这一页正开着）。
+static LAST_DASHBOARD_ASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn mark(atom: &std::sync::atomic::AtomicU64) {
+    atom.store(now() as u64, Ordering::Relaxed);
+}
+/// 界面还在轮询吗（4 秒一次，留 150 秒余量）
+pub fn note_ui_activity() { mark(&LAST_BEAT); }
+/// 用量页刚来要过数据吗
+pub fn note_dashboard_asked() { mark(&LAST_DASHBOARD_ASK); }
+
+fn seen(atom: &std::sync::atomic::AtomicU64, within: f64) -> bool {
+    let at = atom.load(Ordering::Relaxed);
+    at > 0 && now() - at as f64 <= within
+}
+/// 当前该多久采一轮：用量页开着 60 秒 → 界面可见 180 秒 → 托盘 600 秒。
+pub fn collect_interval() -> f64 {
+    if seen(&LAST_DASHBOARD_ASK, 120.0) { COLLECT_INTERVAL_SEC }
+    else if seen(&LAST_BEAT, 150.0) { VISIBLE_INTERVAL_SEC }
+    else { IDLE_INTERVAL_SEC }
+}
 
 #[derive(Default)]
 struct Cache {
@@ -430,6 +459,9 @@ fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, Str
             .filter(|p| p.is_dir())
             .or_else(|| native_history_home(&app.id));
         let mut accounts = crate::registry::load_instances(&app.id);
+        // 账号卡隐藏是总开关（她 2026-12-01）：被藏起来的号不再进用量统计。
+        // 本机共用记录兜底仍保留——那是设备级历史，不属于任何一张卡。
+        accounts.retain(|m| m["hidden"].as_bool() != Some(true));
         // The native profile is also useful before it has been registered as an account.
         if let Some(dir) = native.as_ref().filter(|p| p.is_dir()) {
             if !accounts.iter().any(|m| m["data_dir"].as_str().map(|s| path_key(Path::new(s))) == Some(path_key(dir))) {
@@ -539,7 +571,7 @@ fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, Str
         ("codex","Codex CLI",".codex"),("claude","Claude Code CLI",".claude"),
         ("dsh","DeepSeek Harness",".dsh"),("gemini-cli","Gemini CLI",".gemini"),
         ("opencode","OpenCode",".local/share/opencode"),("zcode","ZCode",".zcode"),
-        ("workbuddy","WorkBuddy",".workbuddy"),("workbuddy-intl","WorkBuddy 国际版",".workbuddy-ai"),
+        ("workbuddy","WorkBuddy",".workbuddy"),("workbuddy-intl","WorkBuddy AI",".workbuddy-ai"),
         ("qoder","Qoder",".qoder"),("qoder-cn","Qoder CN",".qoder-cn"),
         ("qwenwork","千问办公",".qwenworkcn"),("codebuddy","CodeBuddy",".codebuddy"),
         ("codebuddy-cn","CodeBuddy CN",".codebuddy-cn"),("minimax","MiniMax Code",".minimax"),
@@ -690,7 +722,7 @@ pub fn snapshot(force: bool) -> Value {
     };
     {
         let c = cache().lock().unwrap();
-        if !force && now() - c.sampled_at < COLLECT_INTERVAL_SEC { return c.document.clone(); }
+        if !force && now() - c.sampled_at < collect_interval() { return c.document.clone(); }
     }
     let (sources, profiles, profile_errors, requests) = collect_sources();
     let timestamp = now();
@@ -750,7 +782,7 @@ pub fn snapshot(force: bool) -> Value {
 pub fn requests_snapshot(gateway: Value) -> Value {
     let (frame, sampled)={let c=cache().lock().unwrap();(c.requests.clone(),c.sampled_at)};
     // 触发条件跟采集周期一致：接口每 4 秒被调一次，按 15 秒判断等于每轮都拉后台采集。
-    if now()-sampled>=COLLECT_INTERVAL_SEC && REQUEST_SCAN.compare_exchange(false,true,Ordering::AcqRel,Ordering::Relaxed).is_ok() {
+    if now()-sampled>=collect_interval() && REQUEST_SCAN.compare_exchange(false,true,Ordering::AcqRel,Ordering::Relaxed).is_ok() {
         if std::thread::Builder::new().name("machine-usage-refresh".into()).spawn(||{
             let _=std::panic::catch_unwind(||snapshot(false));REQUEST_SCAN.store(false,Ordering::Release);
         }).is_err(){REQUEST_SCAN.store(false,Ordering::Release);}
@@ -778,7 +810,8 @@ pub fn watch() {
     std::thread::sleep(std::time::Duration::from_secs(12));
     loop {
         snapshot(false);
-        std::thread::sleep(std::time::Duration::from_secs(COLLECT_INTERVAL_SEC as u64));
+        // 每轮醒来重新算一次：界面刚收起就按 10 分钟等，重新打开立刻回到 3 分钟/1 分钟。
+        std::thread::sleep(std::time::Duration::from_secs(collect_interval() as u64));
     }
 }
 

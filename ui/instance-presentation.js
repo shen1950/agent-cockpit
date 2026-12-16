@@ -4,6 +4,10 @@ function isClaudeRuntime(app) {
 }
 
 function isLaunchTool(app) {
+  return !!app?.launch_only || isUtilityProgram(app);
+}
+
+function isUtilityProgram(app) {
   if (!app) return false;
   const key = value => String(value || '').toLowerCase().replace(/[\s_-]/g, '');
   const names = ['agent驾驶舱', 'agentcockpit', 'magpie', 'cockpittools'];
@@ -25,8 +29,12 @@ function productEntries(apps) {
 
 function capabilityLabels(app) {
   if (app.runtimeIds) return ['命令行与桌面端'];
-  if (isLaunchTool(app)) return ['启动工具'];
+  if (isUtilityProgram(app)) return ['启动工具'];
+  if (app.launch_only) return ['仅启动'];
   if (app.id === 'claude-desktop') return ['桌面客户端'];
+  // Trae CN 多开成立后不再有「切换账号」这回事：每个号各开各的窗口，互不覆盖。
+  // 早前 auth_switch 被禁、但 swap_ok 为真，标签被凑成「账号切换」却点不出按钮——死标签。
+  if (app.id === 'traework-cn') return ['支持多开'];
   const dedicatedSwitch = ['zcode', 'antigravity'].includes(app.id);
   const multi = Array.isArray(app.independent_windows) || (!dedicatedSwitch && app.isolatable);
   const labels = [];
@@ -58,6 +66,7 @@ const LAUNCH_TOOL_PURPOSE = {
 };
 
 function launchToolPurpose(app) {
+  if (app?.launch_only && !isUtilityProgram(app)) return '可以从这里打开程序。登录和账号管理请在原程序内完成。';
   const key = String(app?.name || '').toLowerCase().replace(/[\s_-]/g, '');
   return LAUNCH_TOOL_PURPOSE[key] || '启动工具。账号与模型由它自己管理，驾驶舱只负责启动。';
 }
@@ -86,7 +95,7 @@ function launchToolPanel(app, d) {
   const info = el('div', { class: 'launch-block' },
     el('h3', {}, '程序信息'),
     field('程序名称', app.name),
-    field('程序类别', '启动工具'),
+    field('程序类别', isUtilityProgram(app) ? '启动工具' : app.kind === 'cli' ? '命令行 Agent' : '桌面 Agent'),
     field('收录方式', app.discovered ? '自动发现' : (app.custom ? '手动添加' : '内置登记')),
     field('安装状态', app.installed ? '已安装' : '未找到可执行文件'),
     field('可执行文件', exe,
@@ -113,11 +122,17 @@ function launchToolPanel(app, d) {
         '打开这个程序。账号与模型由它自己管理'),
       btn('刷新状态', 'sm', () => load(), '重新读取进程与文件信息')));
 
+  const saved = app.launch_only ? (d?.instances || []).filter(i => i.app === app.id && !i.hidden) : [];
+  const previous = saved.length ? el('details', { class: 'launch-block' },
+    el('summary', {}, '历史账号记录 · ' + saved.length),
+    ...saved.map(i => el('div', { class: 'launch-actions' }, el('span', {}, i.name),
+      btn('查看目录', 'sm', () => run('open_dir', { app: app.id, name: i.name })),
+      btn('删除账号', 'sm', () => del(app.id, i.name))))) : null;
   return el('section', { class: 'panel launch-tool', data: { product: app.id } },
     el('div', { class: 'panelhead' },
-      el('h2', {}, '启动工具'),
+      el('h2', {}, isUtilityProgram(app) ? '启动工具' : '程序入口'),
       el('span', { class: 'sub' }, launchToolPurpose(app))),
-    el('div', { class: 'launch-tool-grid' }, info, status));
+    el('div', { class: 'launch-tool-grid' }, info, status), previous);
 }
 
 function capabilityTone(label) {
@@ -146,15 +161,31 @@ function accountWindowActions(i, app) {
   const native = !bound && current && !existingInstance;
   const payload = { app: i.app, name: i.name };
   if (i.app === 'traework-cn') {
-    // 日常窗口始终使用客户端自己的历史。保留旧独立实例的原启动路径。
-    const start = btn('打开日常窗口', 'primary sm', () => run('launch_app', payload),
-      '继续使用 Trae 原客户端的本地对话。请在客户端内确认当前账号。');
-    const running = !!bound?.running || (!bound && existingInstance && !!i.running);
-    const change = btn(running ? '独立窗口运行中' : '打开独立窗口', 'sm',
-      () => run(!bound && existingInstance ? 'launch' : 'profile_start_account', payload),
-      '多开使用单独的本地历史。以前在独立窗口创建的对话仍在这里。');
-    change.disabled = running;
-    return { start, change, running };
+    // Trae 的登录态是**单点**的：同一个号在别处登录，旧的那份立刻被服务端作废
+    // （401 / code 4014）。所以两种用法分开摆，别再让"打开窗口"猜（2026-12-14 用户报）：
+    //   · 切换账号并打开：把这张卡存过的登录态写回默认客户端并重启——只结束默认窗口
+    //     那批进程，别的多开窗口不受影响。对话历史不跟着换（storage.json 只带登录态）。
+    //   · 多开窗口：这个号自己的 --user-data-dir 窗口，与默认客户端互不影响。
+    const isCurrent = !!i.logged_in;
+    const independentRunning = !!bound?.running;
+    const windowRunning = isCurrent ? !!i.running : independentRunning;
+    const start = btn(windowRunning ? '已启动' : '打开窗口', 'primary sm',
+      () => run(isCurrent ? 'launch_app' : 'profile_start_account', payload),
+      isCurrent
+        ? '默认客户端现在登的就是这个号，直接打开它。'
+        : '打开这个号自己的独立窗口。登录态在它自己的档案里，不需要动默认客户端。');
+    start.disabled = windowRunning;
+    const change = i.auth_pack
+      ? btn('切换账号并打开', 'sm', () => authSwitch('traework-cn', i.name),
+        '把这张卡存过的登录态写回默认客户端并重启。只结束默认窗口那批进程，'
+        + '不影响其它多开窗口；对话历史不跟着换（storage.json 只带登录态）。')
+      : btn('存登录态', 'sm', () => openClient('traework-cn', i.name),
+        '这张卡还没存过登录态。打开客户端登它一次，驾驶舱会自动收下；之后就能一键切。');
+    const extra = btn('多开窗口', 'sm', () => run('profile_start_account', payload),
+      '开这个号自己的窗口，与默认客户端并存。若窗口里显示未登录，说明这个号的登录态'
+      + '被别处登录顶掉了——在窗口里重新登录一次，驾驶舱会收下新的那份。');
+    extra.disabled = independentRunning;
+    return { start, change, extra, running: windowRunning };
   }
   const start = btn('启动', 'primary sm', () => {
     if (native) return openClient(i.app, i.name);

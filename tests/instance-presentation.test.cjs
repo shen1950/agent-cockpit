@@ -87,3 +87,31 @@ test('a launch tool that is not running says so instead of guessing', () => {
   assert.match(body, /未找到可执行文件/);
   assert.match(body, /—/);
 });
+
+/* 玻尔·科学空间：plain（原生 WebView2）+ 登录态就在档案目录里（.cookies）。
+   标签必须是「账号切换」而不是「桌面客户端」——否则界面上没有任何入口告诉人
+   这张卡能换号；同时不能出现「支持多开」（它是单实例产品，实测没接过隔离参数）。 */
+test('bohrium is presented as an account-switch product, not a plain client', () => {
+  const app = {
+    id: 'bohrium', name: '玻尔·科学空间', kind: 'plain', installed: true,
+    swap_ok: true, auth_switch: true, isolation: false, shared_profile: false,
+  };
+  // vm 里造出来的 Array 与宿主不是同一个 realm，deepEqual 要比内容不是比原型
+  const labels = Array.from(ctx.capabilityLabels(app));
+  assert.deepEqual(labels, ['账号切换']);
+  assert.equal(ctx.capabilityLabel(app), '账号切换');
+  // 没有登录态、也换不了号的时候退回普通桌面客户端，不许挂着点不动的标签
+  const bare = { ...app, swap_ok: false, auth_switch: false };
+  assert.deepEqual(Array.from(ctx.capabilityLabels(bare)), ['桌面客户端']);
+});
+
+test('newly inferred CLI uses the launch panel without promising isolation', () => {
+  const app = {id:'auto-inventory-demo',launch_only:true,kind:'cli',isolatable:true};
+  assert.equal(ctx.isLaunchTool(app),true);
+  assert.equal(ctx.capabilityLabel(app),'仅启动');
+  assert.match(ctx.launchToolPurpose(app), /原程序/);
+  assert.match(text(ctx.launchToolPanel(app, {})), /命令行 Agent/);
+  const tool = {id:'auto-magpie', name:'Magpie', launch_only:true};
+  assert.equal(ctx.capabilityLabel(tool),'启动工具');
+  assert.match(ctx.launchToolPurpose(tool), /模型路由/);
+});

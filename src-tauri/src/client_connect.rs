@@ -21,7 +21,7 @@ pub(super) const CLIENTS: &[(&str, &str)] = &[
     ("qoder", "Qoder"),
     ("qoder-cn", "Qoder CN"),
     ("workbuddy", "WorkBuddy"),
-    ("workbuddy-intl", "WorkBuddy 国际版"),
+    ("workbuddy-intl", "WorkBuddy AI"),
     ("opencode", "OpenCode"),
     ("zcode", "ZCode"),
 ];

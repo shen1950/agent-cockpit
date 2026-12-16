@@ -53,6 +53,13 @@ pub const LOCAL_STORES: &[(&str, &str)] = &[
     // **只出账号、不出额度**：签到活动只给 progress.total_amount（累计获得），厂商没有
     // "还剩多少"的接口——所以 left/total 报 None，别把累计值当余额画出来。
     ("doubao", "doubao"),
+    // 玻尔·科学空间（Bohrium / SciX，2026-12-15 实测）：登录态是产品自己的**明文 cookie 罐**
+    //   {LOCALAPPDATA}\com.bohrium.scix\.cookies（JSON 数组，raw_cookie 里 brmToken 是 RS256 JWT，
+    //   payload.identity.userId 就是玻尔用户 id）；额度叫**光子**（1 元 = 100 光子），
+    //   走 www.bohrium.com 的两个平台接口：benefits/quota/info（本月套餐 + 额外）+ membership/info
+    //   （会员等级与到期日）。两档都是**汇总数**，厂商没给逐笔，所以只有 groups 里各一笔。
+    //   登录态就在档案目录里（.cookies），所以**不**进 falls_back_to_default：换号后按账号目录读到各自的号。
+    ("bohrium", "bohrium"),
 ];
 
 pub fn store_for(app_id: &str) -> Option<&'static str> {
@@ -225,7 +232,7 @@ pub fn falls_back_to_default(store: &str, data_dir: &str) -> bool {
     if store == "trae-cn" {
         return true;
     }
-    // WorkBuddy（含国际版）登录态在 %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\*.info，
+    // WorkBuddy（含 WorkBuddy AI）登录态在 %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\*.info，
     // 是整机一份、不在实例目录——始终回落，由 agenthub 读固定位置。
     if store == "workbuddy" || store == "workbuddy-intl" {
         return true;
@@ -290,6 +297,8 @@ fn default_profile(store: &str) -> Option<String> {
     // 2026-10-18 的 antigravity / coze 同理：profile_dir 给的是 {APPDATA}\Antigravity 与
     // {APPDATA}\Coze，agenthub 端各自往下找 User\globalStorage\state.vscdb /
     // Partitions\*\Local Storage\leveldb（换号后这条路径跟着 junction 走，读到的是当前账号）。
+    // 玻尔·科学空间（bohrium）同理：profile 候选是 {LOCALAPPDATA}\com.bohrium.scix，
+    // agenthub 就在那儿找 .cookies；换号后这条路径跟着链接走，读到的就是当前挂着的号。
     crate::registry::profile_dir(store).map(|p| p.to_string_lossy().into_owned())
 }
 
@@ -305,12 +314,227 @@ pub fn fetch_for_account(store: &str, data_dir: &str) -> Result<Quota, String> {
     }
 }
 
+/// TRAE CN 登录态身份直读：storage.json 里 iCubeAuthInfo://icube.cloudide 是 byteCrypto
+/// 信封（AES-128-CBC，密钥由硬编码 qoe/zoe 两段 XOR 派生，不绑机器）。这里只解身份
+/// （userId/昵称/邮箱/host），与 agenthub `_trae_decrypt_blob` 同一套常量与步骤。
+/// 解不开返回 None——调用方据此拒绝把"认不出是谁"的登录态收进卡里。
+pub fn trae_login_identity(storage_bytes: &[u8]) -> Option<(String, String)> {
+    const QOE: [u8; 64] = [82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251,
+        124, 227, 57, 130, 155, 47, 255, 135, 52, 142, 67, 68, 196, 222, 233, 203,
+        84, 123, 148, 50, 166, 194, 35, 61, 238, 76, 149, 11, 66, 250, 195, 78,
+        8, 46, 161, 102, 40, 217, 36, 178, 118, 91, 162, 73, 109, 139, 209, 37];
+    const ZOE: [u8; 64] = [31, 221, 168, 51, 136, 7, 199, 49, 177, 18, 16, 89, 39, 128, 236, 95,
+        96, 81, 127, 169, 25, 181, 74, 13, 45, 229, 122, 159, 147, 201, 156, 239,
+        160, 224, 59, 77, 174, 42, 245, 176, 200, 235, 187, 60, 131, 83, 153, 97,
+        23, 43, 4, 126, 186, 119, 214, 38, 225, 105, 20, 99, 85, 33, 12, 125];
+    let obj: Value = serde_json::from_slice(storage_bytes).ok()?;
+    let blob_b64 = obj.as_object()?.iter()
+        .find(|(k, _)| k.starts_with("iCubeAuthInfo://icube.cloudide"))?
+        .1.as_str()?;
+    let blob = crate::secrets::b64_decode(blob_b64).ok()?;
+    if blob.len() < 6 + 32 + 16 || blob[..6] != [116, 99, 5, 16, 0, 0] {
+        return None;
+    }
+    let r = &blob[6..38];
+    let ct = &blob[38..];
+    if ct.len() % 16 != 0 {
+        return None;
+    }
+    // 密钥派生：o=SHA512(r); c=SHA512(o+A); key=(c+A)[..16]; iv=(c+A)[16..32]
+    let a: Vec<u8> = QOE.iter().zip(ZOE.iter()).map(|(x, y)| x ^ y).collect();
+    let o = crate::secrets::sha512(r).ok()?;
+    let mut oa = o.clone();
+    oa.extend_from_slice(&a);
+    let c = crate::secrets::sha512(&oa).ok()?;
+    let mut ca = c.clone();
+    ca.extend_from_slice(&a);
+    let pt = crate::secrets::aes128_cbc_decrypt(&ca[..16], &ca[16..32], ct).ok()?;
+    // PKCS7 去垫 + 64B SHA-512 校验头
+    let pad = *pt.last()? as usize;
+    if pad == 0 || pad > 16 || pt.len() < 64 + pad {
+        return None;
+    }
+    let plain = &pt[64..pt.len() - pad];
+    let info: Value = serde_json::from_slice(plain).ok()?;
+    let uid = info["userId"].as_str()?.trim().to_string();
+    if uid.is_empty() {
+        return None;
+    }
+    let acct = &info["account"];
+    let name = acct["username"].as_str().or_else(|| acct["name"].as_str()).unwrap_or("");
+    let email = acct["email"].as_str().unwrap_or("");
+    let display = if !name.is_empty() && !email.is_empty() {
+        format!("{name}〈{email}〉")
+    } else if !name.is_empty() {
+        name.to_string()
+    } else {
+        email.to_string()
+    };
+    Some((display, uid))
+}
+
+/// 多开独立档案：这张卡若分配过独立窗口（`--user-data-dir` 指到
+/// `independent-windows/<app>/card-<id>`），它自己的实时登录态就在那份档案里，
+/// 默认档案此刻登的可能是别的号。读这份才读得到这个号自己的余额。
+/// 只认本产品自己的独立档案根：卡上字段被改到别处时不跟着读，仍走默认回落，
+/// 写不写得进这张卡由 userId 绑定守卫把关。
+fn independent_profile_dir_at(root: &Path, app_id: &str, meta: &Value) -> Option<String> {
+    let id = meta["independent_profile_id"].as_str()?.trim();
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dir = root.join(app_id).join(format!("card-{id}"));
+    dir.is_dir().then(|| dir.to_string_lossy().into_owned())
+}
+
+fn independent_profile_dir(app_id: &str, meta: &Value) -> Option<String> {
+    independent_profile_dir_at(&crate::procs::profile_windows::root(), app_id, meta)
+}
+
+/// Trae 服务端回 401（body 里 code=4014）= 这份登录态已被作废，不是网络问题。
+/// 实测（2026-12-12）：同一个号在别处登录、或客户端刷新过令牌之后，旧 access token
+/// 立刻失效，而它 JWT 里的 exp 还显示有效——所以只能看服务端回包，不能拿本地过期时间判断。
+fn trae_auth_revoked(err: &str) -> bool {
+    err.contains("401")
+}
+
+/// 把 Trae 那串 `HTTP 401 {"code":4014,...}` 说成人话；其余错误压成一行带出去。
+fn trae_err_text(err: &str) -> String {
+    if trae_auth_revoked(err) {
+        "登录态已被 Trae 服务端作废（HTTP 401 / code 4014）——同一个号在别处登录、\
+         或客户端刷新过令牌，旧的那份就失效了"
+            .to_string()
+    } else {
+        short_err(err)
+    }
+}
+
+/// Trae CN 按卡读额度（12-02 用户要求："不管本机登录哪个账号，想什么时候刷新哪个
+/// 账号就什么时候刷新"）。读数来源按优先级：
+///   ① 这张卡的独立多开档案（实时登录态就在那份 userData 里）；
+///   ② 这张卡存过的登录态快照（保管箱 authpack，铺成临时目录读）；
+///   ③ 本机默认档案——但只有它此刻登的**正是这张卡的号**才读，顺手把登录态收进卡。
+/// **① 读不通不中断**（2026-12-12 修）：多开窗口那份 storage.json 是登录当时的快照，
+/// 同一个号在别处一登录/刷新，这份令牌就被服务端顶掉、永远停在旧值——实测「古零」卡
+/// 拿着 12-02 的令牌报 HTTP 401/4014，而默认档案里同账号 12-11 的新令牌一读就通。
+/// 所以任一条路失败只记原因、继续试下一条，别让一份过期快照把整张卡锁死。
+/// 每条路读回来的 userId 都必须等于卡上绑的号，不等就报错不写——绝不把别人的数记上来。
+fn trae_fetch_for_card(app_id: &str, meta: &Value) -> Result<Quota, String> {
+    let name = meta["name"].as_str().unwrap_or("");
+    let expected = meta["quota_user_id"].as_str().unwrap_or("").trim();
+    let storage_rel = std::path::Path::new("User").join("globalStorage").join("storage.json");
+    // 每条路失败的原因按顺序攒着：三条都不通时一次说清，别只报最后一条
+    let mut why: Vec<String> = Vec::new();
+
+    // ① 独立多开档案
+    if let Some(dir) = independent_profile_dir(app_id, meta) {
+        let storage = std::path::Path::new(&dir).join(&storage_rel);
+        if storage.is_file() {
+            match fetch("trae-cn", Some(&dir)) {
+                Ok(q) if q.user_id == expected => {
+                    // 独立窗口登的就是这个号：把**这份档案里**的登录态收进卡（不是默认档案那份——
+                    // 默认档案此刻可能登着别的号）。之后窗口关了也读得到这个号自己的数。
+                    if let Ok(bytes) = std::fs::read(&storage) {
+                        let _ = crate::authpack::capture_from_bytes(
+                            app_id,
+                            name,
+                            &q.account,
+                            &q.user_id,
+                            "User/globalStorage/storage.json",
+                            &bytes,
+                        );
+                    }
+                    return Ok(q);
+                }
+                // 独立窗口里登的是别人：这是"窗口串号"，不是令牌问题，照旧当场拦下
+                Ok(q) => return Err(format!(
+                    "「{name}」的独立窗口里现在登的是「{}」，不是这张卡绑的号。\n\
+                     在那个窗口里退出登录、登回「{}」，再刷新。这次没写进卡片。",
+                    q.account, meta["quota_account"].as_str().unwrap_or(name))),
+                Err(e) => why.push(format!("独立窗口档案：{}", trae_err_text(&e))),
+            }
+        }
+    }
+
+    // ② 卡存的登录态快照（保管箱）
+    if crate::authpack::stored(app_id, name).is_some() {
+        let dir = crate::authpack::materialize(app_id, name)?;
+        let result = fetch("trae-cn", Some(&dir.to_string_lossy()));
+        crate::authpack::drop_profile(&dir);
+        match result {
+            Ok(q) if q.user_id == expected => return Ok(q),
+            Ok(q) => why.push(format!(
+                "保管箱里的登录态解出来是「{}」，不是这张卡绑的号", q.account)),
+            Err(e) => why.push(format!("保管箱里的登录态：{}", trae_err_text(&e))),
+        }
+    }
+
+    // ③ 默认档案：只认"此刻登的就是这张卡的号"
+    if let Some(def) = crate::registry::profile_dir(app_id) {
+        let storage = def.join(&storage_rel);
+        if storage.is_file() {
+            if let Ok(bytes) = std::fs::read(&storage) {
+                match trae_login_identity(&bytes) {
+                    Some((_, uid)) if uid == expected => {
+                        match fetch("trae-cn", Some(&def.to_string_lossy())) {
+                            Ok(q) if q.user_id == expected => {
+                                // 这份是新鲜令牌：收进卡，下次 ① ② 就有能用的那份了
+                                crate::authpack::capture_current(app_id, &q.account, &q.user_id);
+                                return Ok(q);
+                            }
+                            Ok(q) => why.push(format!(
+                                "本机默认档案读回来的是「{}」，不是这张卡绑的号", q.account)),
+                            Err(e) => why.push(format!("本机默认档案：{}", trae_err_text(&e))),
+                        }
+                    }
+                    Some((who, _)) => why.push(format!(
+                        "本机默认档案此刻登的是「{who}」，不是这张卡绑的号")),
+                    None => why.push("本机默认档案的登录态解不开".to_string()),
+                }
+            }
+        }
+    }
+
+    if why.is_empty() {
+        return Err(format!(
+            "「{name}」还没有可读的登录态：没分配独立窗口，保管箱里也没存过这个号的登录文件。\n\
+             在 Trae 客户端登它一次，驾驶舱会自动把登录态收下来。"));
+    }
+    Err(format!(
+        "「{name}」的三条读取路径都不通：\n· {}\n\n\
+         怎么办：在 Trae 客户端里用「{name}」登录一次（同一个号在别处登录会把旧的顶掉），再点刷新。",
+        why.join("\n· ")))
+}
+
 /// WorkBuddy credentials live outside the shared profile. Always read the named
 /// card's saved envelope, and verify the response before exposing any balances.
 pub fn fetch_for_instance(store: &str, app_id: &str, meta: &Value) -> Result<Quota, String> {
     if store == "trae-cn" && meta["quota_user_id"].as_str().unwrap_or("").trim().is_empty() {
         let name = meta["name"].as_str().unwrap_or("");
         return Err(format!("「{name}」尚未确认账号身份。请在添加账号时核对客户端读出的身份，再保存已确认的账号。"));
+    }
+    if store == "trae-cn" {
+        return trae_fetch_for_card(app_id, meta);
+    }
+    // 官方登录（浏览器）建的卡（2026-12-17）：玻尔 / 小浣熊 / 妙手 / AStudio / WorkBuddy 系。
+    // 登录态存成这张卡自己的登录包（保管箱里那份登录文件）。刷新额度**先读这张卡自己的包**——
+    // 客户端此刻登的是别的号也读得到这个号的数；包里没有才退回账号目录那份。
+    if matches!(store, "bohrium" | "raccoon" | "catpaw" | "astudio") {
+        let name = meta["name"].as_str().unwrap_or("");
+        let expected = meta["quota_user_id"].as_str().unwrap_or("").trim().to_string();
+        if crate::authpack::stored(app_id, name).is_some() {
+            let dir = crate::authpack::materialize(app_id, name)?;
+            let result = fetch(store, Some(&dir.to_string_lossy()));
+            crate::authpack::drop_profile(&dir);
+            match result {
+                Ok(q) if expected.is_empty() || q.user_id == expected => return Ok(q),
+                Ok(q) => return Err(format!(
+                    "「{name}」存的登录包是「{}」的，不是这张卡绑的号，未写入额度",
+                    q.account)),
+                Err(e) => return Err(format!("读这张卡的登录包失败：{e}")),
+            }
+        }
+        return fetch_for_account(store, meta["data_dir"].as_str().unwrap_or(""));
     }
     if !matches!(store, "workbuddy" | "workbuddy-intl") {
         return fetch_for_account(store, meta["data_dir"].as_str().unwrap_or(""));
@@ -565,8 +789,15 @@ pub fn apply(meta: &Value, q: &Quota) -> Value {
     // 先把档案里已有的逐笔明细回填进台账：厂商一收起某一笔（ZCode 套餐结束、
     // Qoder 到期下架）就再也读不回来，档案里那份是唯一还能抢救的历史。
     // 幂等，所以每轮都调也不会重复记。
+    //
+    // 键用 agenthub 的 **store 名**，不是驾驶舱的 app id：读台账的地方
+    // （`saved_grant`、签到页「累计获得」）都是按 store 名查的。用 app id 写，
+    // 写出来的就是一份没人读的死账——Trae 的 app id 是 traework-cn、store 名是
+    // trae-cn，同一笔包在文件里存了两套、占掉台账 29%（2026-12-13 清掉）。
+    let app_id = meta.get("app").and_then(|v| v.as_str()).unwrap_or("");
+    let store = store_for(app_id).unwrap_or(app_id);
     crate::quota_ledger::backfill(
-        meta.get("app").and_then(|v| v.as_str()).unwrap_or(""),
+        store,
         meta.get("quota_account").and_then(|v| v.as_str()).unwrap_or(""),
         &meta.get("quota_groups").cloned().unwrap_or(Value::Null),
     );
@@ -880,6 +1111,8 @@ mod tests {
         assert_eq!(store_for("dsh"), Some("dsh"));
         assert_eq!(store_for("marvis"), Some("marvis"));
         assert_eq!(store_for("xiaomi-mimo"), Some("xiaomi-mimo"));
+        // 玻尔·科学空间（2026-12-15 实测）：.cookies 里 brmToken（RS256 JWT）+ 平台光子额度接口
+        assert_eq!(store_for("bohrium"), Some("bohrium"));
         // OpenCode 故意不接：本机从未登录过官方账号（opencode.db 的 account 三表 0 行），
         // 产品自身也没有余额接口——登记了档案目录，但没有直读通道。
         assert_eq!(store_for("opencode"), None);
@@ -908,6 +1141,9 @@ mod tests {
         }
         // 但 auth-v2.dat 得被 has_login_data 认出来（resolve_profile 挑档案目录靠它）
         assert!(crate::registry::has_login_data(&tmp), "auth-v2.dat 该算登录标志");
+        // 玻尔相反：登录态 .cookies 就在档案目录里，按账号读**不许**回落——
+        // 回落会让两张卡的"账号"是同一个号（换号后也读默认目录那份旧登录）。
+        assert!(!falls_back_to_default("bohrium", d), "bohrium 的登录态跟着账号目录走");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -919,7 +1155,8 @@ mod tests {
         for name in [
             "Qoder CN", "WorkBuddy", "千问办公", "DeepSeek Harness", "Marvis", "Xiaomi MiMo",
             // 2026-10-18 两家：只读账号的也登记在册，提示文案不能再把它们漏成"没通道"
-            "Antigravity", "Coze",
+            // 2026-12-12 Coze 的显示名改成中文品牌名「扣子」，这份清单是现拼的，跟着变。
+            "Antigravity", "扣子",
         ] {
             assert!(s.contains(name), "清单里该有 {name}：{s}");
         }
@@ -1153,4 +1390,33 @@ mod tests {
         }
     }
 
+    /// 多开版 Qoder 陷阱（12-02）：卡分配过独立窗口后，读额度必须落到它自己的
+    /// 独立档案；没分配/标识坏/目录不在的，一律不认，仍走默认回落。
+    #[test]
+    fn independent_profile_only_resolves_under_own_root() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cockpit-indep-profile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let id = "EB99A4AF92E57525BE0B5A3B3F6A39E1";
+        let card = tmp.join("traework-cn").join(format!("card-{id}"));
+        std::fs::create_dir_all(&card).unwrap();
+        let meta = json!({"independent_profile_id": id});
+        let got = independent_profile_dir_at(&tmp, "traework-cn", &meta);
+        assert_eq!(got.as_deref(), Some(card.to_str().unwrap()));
+        // 别的产品根下同名目录不认（卡字段被改到别处时不跟着读）
+        assert!(independent_profile_dir_at(&tmp, "workbuddy", &meta).is_none());
+        // 没分配过独立窗口的卡：不认
+        assert!(independent_profile_dir_at(&tmp, "traework-cn", &json!({})).is_none());
+        // 坏标识（长度/字符不对）：不认
+        assert!(independent_profile_dir_at(&tmp, "traework-cn",
+            &json!({"independent_profile_id": "zz99A4AF92E57525BE0B5A3B3F6A39E1"})).is_none());
+        assert!(independent_profile_dir_at(&tmp, "traework-cn",
+            &json!({"independent_profile_id": "EB99"})).is_none());
+        // 目录不存在（独立档案被删）：不认，回落默认
+        let gone = json!({"independent_profile_id": "00000000000000000000000000000000"});
+        assert!(independent_profile_dir_at(&tmp, "traework-cn", &gone).is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

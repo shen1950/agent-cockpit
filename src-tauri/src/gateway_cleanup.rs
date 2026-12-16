@@ -162,7 +162,9 @@ fn trae_running(snap: &std::collections::HashMap<u32, procs::ProcInfo>) -> bool 
         .collect();
     for app in TRAE_APPS {
         if let Some(def) = reg::app_def(app) {
-            names.push(reg::exe_name(&def).to_lowercase());
+            if !procs::program_pids_app(&def, snap).is_empty() {
+                return true;
+            }
         }
     }
     names

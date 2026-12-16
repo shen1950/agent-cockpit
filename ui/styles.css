@@ -296,6 +296,10 @@ input:focus, select:focus { border-color: var(--accent) }
 .perk .plink:hover { text-decoration: underline }
 /* 账号卡上的快捷复制：比 sm 按钮矮半档，跟旁边的文字按钮齐平，不抢主按钮的位置 */
 .card .acts .iconbtn { width: 26px; height: 26px }
+/* 福利 / 邀请的填写浮窗：#perk-modal 盖过临期弹窗（60），确认框（10000）仍在它之上 */
+#perk-modal { z-index: 65 }
+#perk-modal .dialog { width: min(560px, 100%) }
+#perk-modal .perkform { margin-top: 0; padding: 0; border: 0 }
 
 /* ---------------- 福利活动面板结束 ---------------- */
 
@@ -744,6 +748,8 @@ html[data-theme="light"] .card.running { border-color: rgba(20, 125, 90, .30) }
 .quota .row .unit { font-size: 11.5px; color: var(--text-muted); flex: none }
 /* 几个档单位不一致 / 官方没给总额这类"缺数说明" */
 .quota .row .unitnote { color: var(--text-faint); white-space: normal; overflow-wrap: anywhere }
+/* 单位不同的余额并排写在大字行（`1,300 积分 · 39.63 元`）：点号只做分隔，别抢数字 */
+.quota .row .qsep { color: var(--text-faint); flex: none }
 .quota .credit .cval.faint { color: var(--text-faint); font-family: var(--font-sans) }
 /* scope 徽章：档名后面只挂两个字（"专属" / "仅星火模型"），完整句子放 title 悬浮。
    从长句子里截半句会变成病句，所以宁可统一成"专属"也不截 */
@@ -777,6 +783,8 @@ html[data-theme="light"] .card.running { border-color: rgba(20, 125, 90, .30) }
 }
 .qbig { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; flex-wrap: wrap; row-gap: 2px }
 .qbig b { font: 650 30px/1.05 var(--font-mono); color: var(--text); font-variant-numeric: tabular-nums }
+/* 另一种单位的余额（`· 39.63 元`）：比主数小一档，但仍是数字不是小字 */
+.qbig .qval { font: 650 18px/1.05 var(--font-mono); color: var(--text); font-variant-numeric: tabular-nums }
 .qbig span { font-size: 11.5px; color: var(--text-faint); white-space: nowrap }
 .qcats { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-5); align-items: end; min-width: 0 }
 .qcat { display: flex; flex-direction: column; gap: 3px; min-width: 0 }
@@ -1207,25 +1215,18 @@ html[data-theme="light"] .modal.blur { background: rgba(80, 72, 60, .30) }
   font-size: 11px; line-height: 1.75; color: var(--text-faint);
 }
 .legend b { color: var(--text-muted); font-weight: 600 }
-/* 侧栏里的全局操作（重新扫描 / 扫描登记）：它们管的是整个列表，不属于某个 Agent 的详情页 */
+/* 扫描与手动添加始终可见，长列表单独滚动。 */
 .sidebtns {
-  display: flex; gap: var(--sp-1);
-  margin: var(--sp-2) var(--sp-3) 0;
+  display: flex; flex: none; flex-wrap: wrap; gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-1) var(--sp-1);
 }
 .sidebtns .btn {
-  flex: 1; min-width: 0; padding: 6px 8px; font-size: 12px; font-weight: 500;
+  flex: 1 0 auto; min-width: 0; padding: 7px 6px; font-size: 12px;
   background: transparent; border-color: var(--line-strong); color: var(--text-muted);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap;
 }
+.sidebtns #btn-scan { background: var(--accent-soft); color: var(--accent); border-color: transparent }
 .sidebtns .btn:hover { border-color: var(--accent); color: var(--accent) }
-/* 侧栏底部的「添加程序」：与自动扫描互补的手动入口，做得比列表项轻一档 */
-.btn.addapp {
-  width: calc(100% - var(--sp-3)); margin: var(--sp-2) var(--sp-3) 0;
-  padding: 6px 10px; font-size: 12.5px; font-weight: 500;
-  background: transparent; border-style: dashed; border-color: var(--line-strong);
-  color: var(--text-muted);
-}
-.btn.addapp:hover { border-color: var(--accent); color: var(--accent) }
 .navtitle.second { margin-top: var(--sp-4) }
 .applist .ico {
   width: 18px; text-align: center; flex: none; color: var(--text-faint);
@@ -1383,8 +1384,14 @@ html[data-theme="light"] .modal.blur { background: rgba(80, 72, 60, .30) }
 /* 站点弹窗：兼容格式动态行（默认四行，行尾加号可无限加，同一格式可并存多条） */
 .sbases { display: flex; flex-direction: column; gap: 6px; min-width: 0 }
 .sbase-row { display: flex; align-items: center; gap: 6px; min-width: 0 }
-.sbase-row .sbase-fmt { width: 208px; flex: none }
 .sbase-row .sbase-url { flex: 1; min-width: 0 }
+.sposts-wrap { display: flex; flex-direction: column; gap: 6px; min-width: 0 }
+.sposthead { display: flex; align-items: center; gap: 8px; min-width: 0 }
+.sposthead .sbase-add { margin-left: auto }
+.sposts { display: flex; flex-direction: column; gap: 6px; min-width: 0 }
+.spost-row { display: flex; align-items: center; gap: 6px; min-width: 0 }
+.spost-row .spost-fmt { width: 208px; flex: none }
+.spost-row .spost-url { flex: 1; min-width: 0 }
 .sbase-add, .sbase-del {
   width: 26px; height: 30px; flex: none; display: grid; place-items: center;
   font-size: 14px; line-height: 1; color: var(--text-muted);
@@ -1752,8 +1759,7 @@ html.rail #viewlist .label { display: none }
 /* 菜单行的图标也钉在展开态的位置（x=33），不用居中——居中会让它横挪 11px，
    而且展开态里它本来就跟 Agent 图标（x=36）差 3px，收起后保持同一差值才叫"没动" */
 html.rail #viewlist button { font-size: 0; flex-wrap: nowrap }
-html.rail .btn.addapp { font-size: 0; margin: var(--sp-2) var(--sp-1) 0; width: calc(100% - var(--sp-2)) }
-html.rail .btn.addapp::after { content: "＋"; font-size: 15px }
+
 /* 图标条模式下两个扫描按钮竖排、只留图标 */
 html.rail .sidehead { justify-content: center }
 html.rail .sidehead.top { margin-right: 0 }
@@ -1761,7 +1767,7 @@ html.rail .sidebtns { flex-direction: column; margin: var(--sp-2) var(--sp-1) 0 
 html.rail .sidebtns .btn { padding: 6px 0; font-size: 0 }
 html.rail .sidebtns .btn::after { font-size: 14px }
 html.rail #btn-scan::after { content: "⟳" }
-html.rail #btn-inv::after { content: "🔍" }
+html.rail #btn-add-app::after { content: "＋" }
 html.rail .layout { grid-template-columns: var(--nav-w) minmax(0, 1fr) }
 @media (max-width: 640px) {
   #btn-nav-toggle { display: none }
@@ -1777,13 +1783,30 @@ html.rail .layout { grid-template-columns: var(--nav-w) minmax(0, 1fr) }
   * { animation: none !important; transition: none !important }
 }
 
-/* 本机 Agent 盘点结果 */
-.invt { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 8px }
-.invline { font-size: 12.5px; line-height: 1.75; padding: 4px 0 4px 10px; border-left: 2px solid var(--line);
-  color: var(--text-muted); word-break: break-all }
-.invline.ok { border-left-color: var(--ok, #16A34A) }
-.invline.warn { border-left-color: #D97706 }
-.invline.bad { border-left-color: #DC2626 }
+/* Agent 发现 */
+.discovery-host, .discovery-review, .discovery-review * { min-width: 0 }
+.discovery-review { display: grid; gap: 14px; overflow-wrap: anywhere; font-size: 13px }
+.discovery-review .panel { margin: 0; padding: 16px }
+.discovery-review .discovery-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+.discovery-review .discovery-title { flex: 1 1 170px; display: grid; gap: 4px }
+.discovery-review .discovery-title strong { font-size: 16px }
+.discovery-review :is(.discovery-note, details, small) { color: var(--text-muted); font-size: 12px; line-height: 1.65 }
+.discovery-review .discovery-summary, .discovery-review .discovery-inbox { display: grid; gap: 12px }
+.discovery-review summary { cursor: pointer; color: var(--text); font-weight: 500 }
+.discovery-review summary:hover { color: var(--accent) }
+.discovery-review .discovery-change { display: grid; grid-template-columns: 6em 1fr; gap: 8px; line-height: 1.6 }
+.discovery-change b { font-weight: 500; color: var(--accent) }
+.discovery-review .discovery-search { flex: 1 1 155px; width: 0 }
+.discovery-review :is(input,select,textarea) { box-sizing: border-box; max-width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 7px; padding: 7px 9px; font: inherit }
+.discovery-review .discovery-candidate { padding: 12px 0; border-top: 1px solid var(--line); display: grid; gap: 6px }
+.discovery-review .discovery-candidate:last-child { padding-bottom: 0 }
+.discovery-review .discovery-candidate strong { flex: 1 1 120px; font-weight: 600 }
+.discovery-review .discovery-error { color: var(--danger, #bd4429); margin: 0 }
+.discovery-review .discovery-rules textarea { width: 100%; font-family: var(--font-data); margin: 8px 0 }
+.discovery-review .discovery-pager { justify-content: flex-end }
+.discovery-review .discovery-note:empty, .discovery-review .discovery-pager:empty { display: none }
+.discovery-review .discovery-path { font-family: var(--font-data); overflow-wrap: anywhere }
+.discovery-review .discovery-product { border-top: 1px solid var(--line); padding: 6px 0; margin-top: 4px }
 
 /* ============================ 协作（AgentHub 看板 iframe） ============================ */
 .collabframe {
@@ -1932,10 +1955,15 @@ svg.wave { display: block; width: 100%; height: 150px }
 .cimark.unreadable { color: var(--danger); background: var(--danger-soft); border-color: var(--danger-line) }
 /* 「未登录」不是故障：跟"活动未开"一样用中性灰，别跟"读不到"抢红色 */
 .cimark.unlogged { color: var(--text-muted); background: var(--bg-sunken) }
-.ci-act .btn.ci-complete:disabled, .ci-used { opacity: 1; color: var(--ok); background: var(--ok-soft) }
-.ci-used { padding: 3px 8px; border-radius: 6px; font-size: 12px }
+/* 完成态与无需领取态都走 .btn 自己的盒模型，这里只换配色——
+   别再给某一档单独写 padding / border-radius，那样同一列会长出两种尺寸（.ci-used 就是这么来的） */
+.ci-act .btn.ci-complete:disabled { opacity: 1; color: var(--ok); background: var(--ok-soft) }
 .ci-act .btn.ci-idle:disabled { opacity: 1; color: var(--text-muted); background: var(--bg-sunken) }
 .ci-local { display: block; color: var(--text-muted); font-size: 10px }
+/* 累计那列的「本机台账」档：不另起一行（行高会被撑起来），改用淡色 + 虚线下划线区分，
+   鼠标停上去有完整说明。云端口径的（WorkBuddy / 豆包）用正常色，不带下划线。 */
+.ci-earned-local { color: var(--text-faint); text-decoration: underline dotted;
+  text-underline-offset: 2px; cursor: help }
 .cinum.wide { width: 70px }
 .ciwarn { accent-color: var(--accent) }
 
@@ -1948,8 +1976,22 @@ svg.wave { display: block; width: 100%; height: 150px }
    说明行与开关条也在同一列宽里，不再上宽下窄 */
 .cipad { width: 100%; max-width: 1100px; margin: 0 auto; padding: 4px 2px 26px }
 .citab { display: grid; column-gap: 0; row-gap: 0;
-  /* 2026-10-17 加第 10 列「刷新」：每行一个 ↻，只重查这一家 */
-  grid-template-columns: minmax(190px, 1.8fr) 86px 66px 72px 64px minmax(84px, .7fr) 96px 48px 44px 40px; }
+  /* 2026-10-17 加第 10 列「刷新」：每行一个 ↻，只重查这一家。
+     2026-12-10 操作列 96 → 130：主按钮旁边要并排一颗「⋯」，太窄会把按钮挤成两行。
+     同一天删掉「活动截止」列（信息挪进产品名后的问号），10 列 → 9 列。
+     同一天收窄产品列：它原来吃 1.8fr，最大化窗口下被拉到 546px，名字只占 100px，
+     右边 380px 全是空的（她 12-10 圈出来的那块）。现在给它 380px 上限，
+     省下的宽度按比例分给状态/连签/每日/累计/操作，列与列之间不再一大片空白。 */
+  grid-template-columns:
+    minmax(190px, 380px)   /* 产品：名字 + N 个账号 + 问号，380 够 */
+    minmax(100px, 1.05fr)  /* 状态：要放得下「已活跃·待到账」 */
+    minmax(70px, .70fr)    /* 连签 */
+    minmax(78px, .78fr)    /* 每日 */
+    minmax(74px, .74fr)    /* 累计 */
+    /* 操作：主按钮 + 行尾「⋯」并排，两边各留 16 给那颗点点。
+       156 是量出来的：WorkBuddy AI「打开客户端并领取」实测 119px，150 时它和 ⋯ 叠了 7px */
+    minmax(156px, 1.25fr)
+    54px 50px 44px;        /* 自动领 / 提醒 / 刷新：固定 */ }
 .citab > * { padding: 11px 8px; min-width: 0 }
 /* 一行一条分隔线，跨满九列。以前是每格各画一条，而 .ci-badge/.ci-act/.cick 带
    align-self:center（盒子只有内容高），线就落在各自文字底下，
@@ -1963,21 +2005,33 @@ svg.wave { display: block; width: 100%; height: 150px }
 .ci-badge { justify-self: center; align-self: center }
 .ci-num { text-align: right; font-variant-numeric: tabular-nums; font-size: 12px;
   color: var(--text-muted) }
-.ci-act { justify-self: center; align-self: center; display: flex; flex-direction: column;
-  align-items: center; gap: 4px }
+/* 主按钮 + 行尾「⋯」横排：低频动作（补记 / 隐藏）收进那颗点点里，
+   不再竖着堆在主按钮下面把整行撑高（她 2026-12-10）。
+   **这一格必须撑满整列**：以前是 justify-self:center + 内容自适应宽度，
+   带「⋯」的行 122px、不带的 99px，各自居中之后主按钮左右差 11px——
+   一列按钮歪歪扭扭（她 12-10 圈出来的"乱七八糟"）。现在格宽固定 = 列宽，
+   主按钮在列中心，⋯ 绝对定位贴右边缘，有没有 ⋯ 都不影响按钮位置。 */
+.ci-act { justify-self: stretch; align-self: center; position: relative;
+  display: flex; align-items: center; justify-content: center; gap: 2px;
+  /* 左右各留 16px：最长的「打开客户端领取」也要和右边的「⋯」隔开，不许压上去 */
+  padding-inline: 16px }
+.ci-more { position: absolute; right: 1px; top: 50%; transform: translateY(-50%);
+  flex: none; border: 0; background: none; padding: 3px 3px 3px 4px; border-radius: 5px;
+  cursor: pointer; color: var(--text-faint); font: 400 13px/1 var(--font-data); letter-spacing: 1px }
+.ci-more:hover { color: var(--text); background: var(--bg-sunken) }
 .btn.ci-ext { padding: 1px 8px; font-size: 11px; font-weight: 400 }
 .cick { justify-self: center; align-self: center }
 .cick input { accent-color: var(--accent); cursor: pointer }
 .cick.no { font-size: 11px; color: var(--text-faint); cursor: default }
 .ci-err { grid-column: 3 / -1; font-size: 11px; color: var(--danger);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-/* 表头跟着所在列的对齐方式走：状态/操作/两个勾选列居中，四个数字列右对齐。
-   每行固定十格（读不到那行也补齐十格），所以 10n+k 能稳定命中列 */
-.citab > .ci-h:nth-child(10n+2), .citab > .ci-h:nth-child(10n+7),
-.citab > .ci-h:nth-child(10n+8), .citab > .ci-h:nth-child(10n+9),
-.citab > .ci-h:nth-child(10n+10) { text-align: center }
-.citab > .ci-h:nth-child(10n+3), .citab > .ci-h:nth-child(10n+4),
-.citab > .ci-h:nth-child(10n+5), .citab > .ci-h:nth-child(10n+6) { text-align: right }
+/* 表头跟着所在列的对齐方式走：状态/操作/两个勾选列/刷新居中，三个数字列右对齐。
+   每行固定九格（读不到那行也补齐九格），所以 9n+k 能稳定命中列 */
+.citab > .ci-h:nth-child(9n+2), .citab > .ci-h:nth-child(9n+6),
+.citab > .ci-h:nth-child(9n+7), .citab > .ci-h:nth-child(9n+8),
+.citab > .ci-h:nth-child(9n+9) { text-align: center }
+.citab > .ci-h:nth-child(9n+3), .citab > .ci-h:nth-child(9n+4),
+.citab > .ci-h:nth-child(9n+5) { text-align: right }
 
 /* ============================================================
    首页（落地页）
@@ -2037,7 +2091,7 @@ svg.wave { display: block; width: 100%; height: 150px }
 
 /* 首页余额汇总：按 Agent 分行，同一 Agent 内才相加。
    改成 fixed 布局是有原因的：原来是 auto + 整行 nowrap，真实数据
-   （"WorkBuddy 国际版"、"4,753.94 积分"）会把表顶到比窗口还宽，而 .homepad
+   （"WorkBuddy AI"、"4,753.94 积分"）会把表顶到比窗口还宽，而 .homepad
    是 flex 子项、默认 min-width:auto，于是父级被一起顶宽、右侧整块推出可视区——
    就是她说的"缩小窗口右边被遮盖"。装控件的列一律 px，装文字的列用 %。 */
 .tbl.homebals { table-layout: fixed; width: 100% }
@@ -2117,6 +2171,11 @@ svg.wave { display: block; width: 100%; height: 150px }
 /* 悬停：没跑的卡换琥珀边；跑着的卡是绿边，只加一圈柔光 */
 .hacard:hover { border-color: var(--accent) }
 .hacard.on:hover { border-color: var(--ok-line) }
+/* 托盘驻留（活着但窗口全收进托盘）：琥珀实线边 + 琥珀圆点，不用流光。
+   绿色流光=看得见的窗口在跑；琥珀=进程活着在后台干活。扫一眼能分出两种状态。 */
+.hacard.resident { border-color: var(--warn-line) }
+.hacard.resident .hacard-dot { background: var(--warn); box-shadow: 0 0 0 2.5px var(--warn-soft) }
+.hacard.resident:hover { border-color: var(--warn-line); box-shadow: 0 0 0 3px var(--warn-soft) }
 .hacard-l { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 4px }
 .hacard-id { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 0 }
 .hacard-n { display: flex; align-items: center; gap: 3px; min-width: 0; width: 100%;
@@ -2178,7 +2237,7 @@ svg.wave { display: block; width: 100%; height: 150px }
    箭头直接放进去会变成块级、独占一行（2026-10-16 实测到） */
 .ci-nmrow { display: flex; align-items: center; gap: 4px; min-width: 0; flex-wrap: wrap }
 .ci-fold {
-  flex: 0 0 auto; border: 0; background: none; color: var(--text-muted);
+  flex: 0 0 auto; width: 15px; text-align: center; border: 0; background: none; color: var(--text-muted);
   cursor: pointer; font: inherit; font-size: 11px; padding: 0; line-height: 1;
 }
 .ci-nmrow .ci-nm { min-width: 0; max-width: calc(100% - 38px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
@@ -2186,6 +2245,10 @@ svg.wave { display: block; width: 100%; height: 150px }
    名字再长也只该让名字自己出省略号（2026-11-03 实测：邮箱名把 ? 挤成了 0 宽） */
 .ci-nmrow > .qhelp, .ci-nmrow > .ci-kids { flex: 0 0 auto }
 .ci-fold:hover { color: var(--text) }
+/* 没有折叠箭头的产品行用它占住那一格：宽度跟箭头**同一个值**（15px），
+   名字才能和上面有箭头的行严格左对齐——不然一多出个小三角就整行右移（她 2026-12-12）。
+   1em 那版差 4px（箭头字符比 1em 宽），实测两行 left 176 / 172 对不齐。 */
+.ci-fold-ph { flex: 0 0 auto; width: 15px }
 .ci-name .ci-nm { display: inline }
 /* 产品名后面那枚「N 个账号」——不是徽章，只是把"下面还有内容"说清楚 */
 .ci-kids {
@@ -2222,6 +2285,21 @@ svg.wave { display: block; width: 100%; height: 150px }
 }
 .ci-ghost { opacity: .5 }
 .ci-ghost:hover { opacity: .78 }
+/* 隐藏行容器的展开/收起（2026-12-02）：height:auto 不能插值，改用 grid 的 0fr↔1fr
+   过渡——浏览器自己算内容高度，不用 JS 测。外层的 .citab 是嵌套网格，列宽模板相同，
+   灰色行和上面的行严格对齐。收起时 inert 由 JS 挂上，键盘不会 Tab 进看不见的按钮。 */
+.citab > .ci-hidwrap {
+  grid-column: 1 / -1;
+  padding: 0;
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows .28s cubic-bezier(.2, .7, .3, 1);
+}
+.citab > .ci-hidwrap.open { grid-template-rows: 1fr }
+.citab > .ci-hidwrap > .ci-hidwrap-in { overflow: hidden; min-height: 0 }
+@media (prefers-reduced-motion: reduce) {
+  .citab > .ci-hidwrap { transition: none }
+}
 .cihid {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   margin-top: 12px; padding: 8px var(--sp-3);
@@ -2810,6 +2888,11 @@ table.tbl td.acts > *:last-child { margin-right: 0 }
 }
 .cpt-settings { display: grid; gap: 18px; min-width: 0; max-width: 100% }
 .cpt-settings > p { margin: 0; line-height: 1.65 }
+.cpt-danger-block { display: grid; gap: 8px; padding-bottom: 18px; border-bottom: 1px solid var(--line) }
+.cpt-danger-block:last-child { padding-bottom: 0; border-bottom: 0 }
+.cpt-danger-block h3 { margin: 0; font: 600 14px/1.5 var(--font-sans); color: var(--text) }
+.cpt-danger-block p { margin: 0; font: 400 13px/1.65 var(--font-sans); color: var(--text-muted) }
+.cpt-danger-block .cpt-actions { margin-top: 2px }
 .cpt-field-label { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 13px }
 .cpt-run { gap: 24px }
 .cpt-run-summary {
@@ -2999,6 +3082,26 @@ table.tbl td.acts > *:last-child { margin-right: 0 }
   display: flex; align-items: center; gap: 10px;
   padding: 9px 10px !important;
 }
+/* 当前所在的那一页要和别的页明显区分开（2026-12-16 老师：「在哪个套餐页，
+   那左边这个目录应该用类似阴影之类的方式和其他套餐页区别开吧」）。
+   原来只改了图标的底色，整行几乎看不出差别。 */
+.plans-nav-item[aria-current="true"] {
+  background: var(--bg-raised);
+  border-color: var(--accent);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .06), 0 4px 12px rgba(0, 0, 0, .08);
+  position: relative;
+}
+/* 左侧一条强调色：阴影之外再给一个不依赖背景色的标记 */
+.plans-nav-item[aria-current="true"]::before {
+  content: ""; position: absolute; left: 0; top: 6px; bottom: 6px;
+  width: 3px; border-radius: 0 3px 3px 0; background: var(--accent);
+}
+/* 拖动排序：可拖的项给手型，拖起来半透明，落点画一条线 */
+.plans-nav li.drag { cursor: grab }
+.plans-nav li.drag:active { cursor: grabbing }
+.plans-nav li.dragging { opacity: .45 }
+.plans-nav li.over-above { box-shadow: 0 -2px 0 0 var(--accent) }
+.plans-nav li.over-below { box-shadow: 0 2px 0 0 var(--accent) }
 .plans-nav-ico {
   width: 28px; height: 28px; border-radius: 8px; flex: none;
   display: grid; place-items: center;
@@ -3036,6 +3139,54 @@ table.tbl td.acts > *:last-child { margin-right: 0 }
   align-items: start;
 }
 .plans.single { grid-template-columns: minmax(0, 1fr); max-width: 920px }
+
+/* ── 概览页：一行两个紧凑卡片 ────────────────────────────────────
+   2026-12-16 老师：「概览页既然都叫概览了，就应该显示的简略一些，信息密度大一些啊…
+   应该像 Agent 页面的实例卡片一样，一行两个卡片，只显示一部分必要内容，
+   单击卡片跳转对应套餐页面」。详情页（.plans.single）不受影响。 */
+.plans.overview {
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
+  gap: var(--sp-3);
+}
+.plan-tile {
+  display: flex; flex-direction: column; gap: 7px;
+  padding: 12px 14px; border-radius: var(--r-md);
+  border: 1px solid var(--line); background: var(--bg-raised);
+  text-align: left; cursor: pointer; min-width: 0;
+  transition: border-color .15s, box-shadow .15s, transform .15s;
+}
+.plan-tile:hover {
+  border-color: var(--accent);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .06), 0 4px 14px rgba(0, 0, 0, .09);
+  transform: translateY(-1px);
+}
+.plan-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+.plan-tile.err { border-left: 2px solid var(--danger) }
+
+.pt-head { display: flex; align-items: center; gap: 8px; min-width: 0 }
+.pt-name {
+  flex: 1; min-width: 0; font: 600 13.5px/1.3 var(--font-sans); color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pt-main { display: flex; align-items: baseline; gap: 5px; flex-wrap: wrap; min-width: 0 }
+.pt-left {
+  font: 600 22px/1.15 var(--font-sans); color: var(--text);
+  font-variant-numeric: tabular-nums; letter-spacing: -.01em;
+}
+.pt-unit, .pt-total { font: 11.5px/1.2 var(--font-sans); color: var(--text-faint) }
+.pt-pct {
+  margin-left: auto; font: 600 11.5px/1.2 var(--font-sans);
+  font-variant-numeric: tabular-nums; color: var(--ok, #2f7a4d);
+}
+.pt-pct.warn { color: var(--warn) }
+.pt-pct.low { color: var(--danger) }
+.pt-meta {
+  display: flex; flex-wrap: wrap; gap: 3px 10px;
+  font: 11.5px/1.4 var(--font-sans); color: var(--text-faint);
+}
+.pt-meta .pt-err { color: var(--danger); font-weight: 500 }
+.pt-meta .pt-full { color: var(--text-muted) }
+.pt-meta .pt-go { color: var(--accent); font-weight: 500 }
 .plan { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0 }
 .planhead {
   display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; min-width: 0;
@@ -3109,6 +3260,46 @@ table.tbl td.acts > *:last-child { margin-right: 0 }
 .planpack.archived { background: var(--bg-sunken); border-left: 2px solid var(--text-faint) }
 .planpack.archived .ppname { color: var(--text-muted); font-weight: 400 }
 .planpack.archived .ppexp { color: var(--text-faint) }
+
+/* ── 补满式签到的额度面板（openminds 这类"补到目标额为止"的站）────────
+   站方页面把额度拆成三段：每日额度剩余 / 今天可领 / 永久额度，这里照那个样子画。
+   别的中转站是固定发放、没有目标额，不画这一块。 */
+.plan-section.topup { gap: 10px }
+.tp-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px }
+.tp-seg {
+  display: flex; flex-direction: column; gap: 3px;
+  padding: 9px 11px; border-radius: var(--r-sm); background: var(--bg-sunken);
+  border-left: 2px solid var(--line);
+}
+.tp-seg .tp-label { font: 12px/1.3 var(--font-sans); color: var(--text-muted) }
+.tp-seg .tp-value {
+  font: 600 19px/1.2 var(--font-sans); color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.tp-seg .tp-hint { font: 11.5px/1.35 var(--font-sans); color: var(--text-faint) }
+/* 三种状态一眼可分：还能领 / 已满 / 今天已领 */
+.tp-seg.go { border-left-color: var(--accent) }
+.tp-seg.go .tp-value { color: var(--accent) }
+.tp-seg.full { border-left-color: var(--text-faint) }
+.tp-seg.full .tp-value { color: var(--text-muted) }
+.tp-seg.done { border-left-color: var(--ok, #2f7a4d) }
+.tp-seg.done .tp-value { color: var(--ok, #2f7a4d) }
+
+.tp-bar-wrap { display: flex; flex-direction: column; gap: 5px }
+.tp-bar {
+  height: 6px; border-radius: 99px; background: var(--bg-sunken); overflow: hidden;
+}
+.tp-bar i { display: block; height: 100%; background: var(--accent); border-radius: 99px }
+.tp-bar-txt { font: 11.5px/1.4 var(--font-sans); color: var(--text-faint); font-variant-numeric: tabular-nums }
+
+.tp-extra {
+  display: flex; flex-wrap: wrap; gap: 6px 14px;
+  padding-top: 8px; border-top: 1px dashed var(--line);
+  font: 12px/1.4 var(--font-sans); color: var(--text-muted);
+}
+@media (max-width: 720px) {
+  .tp-grid { grid-template-columns: minmax(0, 1fr) }
+}
 
 .uplan-details { display: flex; flex-direction: column; gap: 12px; min-width: 0; font-size: 12.5px }
 .uplan-windows {

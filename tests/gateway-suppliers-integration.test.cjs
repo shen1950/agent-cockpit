@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { chromium } = require('playwright');
+const { firefox } = require('playwright');
 
 process.env.NO_PROXY = process.env.no_proxy = '127.0.0.1,localhost';
 const root = path.resolve(__dirname, '../ui');
@@ -52,6 +52,8 @@ async function exercise(browser, viewport) {
   try {
     await page.addInitScript(() => {
       localStorage.setItem('cockpit-toured', '1');
+      const d = new Date(), p = n => String(n).padStart(2, '0');
+      localStorage.setItem('ac.expiringWarnedOn', [d.getFullYear(), p(d.getMonth() + 1), p(d.getDate())].join('-'));
       // Creating a demonstration distribution key should not overwrite the user's clipboard.
       Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => {} } });
     });
@@ -289,7 +291,7 @@ async function exercise(browser, viewport) {
   fs.mkdirSync(evidence, { recursive: true });
   let browser;
   try {
-    browser = await chromium.launch({ channel: 'chrome', headless: true });
+    browser = await firefox.launch({ headless: true });
     for (const viewport of [{ width: 940, height: 620 }, { width: 1320, height: 860 }]) await exercise(browser, viewport);
     console.log(JSON.stringify({ result: 'PASS', evidence }));
   } finally {

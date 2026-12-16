@@ -50,12 +50,15 @@ const cnDate = (s) => `${Number(s.slice(5, 7))}月${Number(s.slice(8, 10))}日`;
       // 先 render 再塞数据：render() 会用 mock 的 state 报文覆盖 S.checkin，反过来会被画回假数据
       S.view = 'checkin'; render();
       const row = { product: 'workbuddy-intl', app: 'workbuddy-intl', today: t, scope: 'product',
-        name: 'WorkBuddy 国际版', supported: true, activity_on: true, signed_today: true, claimable: false };
-      S.checkin = { ok: true, fetched_at: Math.floor(Date.now() / 1000), items: [row],
+        name: 'WorkBuddy AI', supported: true, activity_on: true, signed_today: true, claimable: false,
+        words: { done: '今天已签', done_act: '今天已领完' } };
+      S.checkin = { ok: true, fetched_at: Math.floor(Date.now() / 1000), items: [
+        {...row, product: 'workbuddy-activity', name: 'WorkBuddy 活跃地图'}, row,
+        {...row, scope: 'account', parent: row.product, name: 'Alice', account: 'Alice'}],
         state: { log: [], pending: {
-          [`workbuddy-intl@Gerald Fabinhu|${t}`]: { today: t, label: 'WorkBuddy 国际版 · Gerald Fabinhu', expect: '今天这份积分' },
-          [`workbuddy-intl@Gerald Fabinhu|${y}`]: { today: y, label: 'WorkBuddy 国际版 · Gerald Fabinhu', expect: '今天这份积分' },
-          [`workbuddy-intl@shen1950|${t}`]: { today: t, label: 'WorkBuddy 国际版 · shen1950', expect: '今天这份积分' } } } };
+          [`workbuddy-intl@Gerald Fabinhu|${t}`]: { today: t, label: 'WorkBuddy AI · Gerald Fabinhu', expect: '今天这份积分' },
+          [`workbuddy-intl@Gerald Fabinhu|${y}`]: { today: y, label: 'WorkBuddy AI · Gerald Fabinhu', expect: '今天这份积分' },
+          [`workbuddy-intl@shen1950|${t}`]: { today: t, label: 'WorkBuddy AI · shen1950', expect: '今天这份积分' } } } };
       renderCheckin();
     }, { y, t });
 
@@ -81,11 +84,21 @@ const cnDate = (s) => `${Number(s.slice(5, 7))}月${Number(s.slice(8, 10))}日`;
           { store:'workbuddy-travel', at:localDay(1), settling:true }]).textContent,
       ];
     });
-    assert.deepEqual(sample, ['2 天本机','1 天本机','0 天','—','今天已用过','请在官方客户端使用',
-      '已活跃·待到账','已活跃·推测到账','0 天本机']);
+    assert.deepEqual(sample, ['2 天本机','1 天本机','0 天','—','今天已领完','今天不用领',
+      '今天已签','今天已签','0 天本机']);
     for (const [width, height] of [[940,620], [1320,860]]) {
       await page.setViewportSize({width,height});
-      assert.equal(await page.locator('.ci-used').first().textContent(), '今天已用过');
+      // 三行完成态必须是同一颗按钮：宽高、边框、内边距、底色逐项相等。
+      // WorkBuddy AI 以前是 <span class="ci-used">，尺寸对不上「今天已领完」（2026-12-09 又退回来一次）
+      const completed = page.locator('.ci-act button.ci-complete:disabled');
+      assert.deepEqual(await completed.allTextContents(), ['今天已领完', '今天已领完', '今天已领完']);
+      const sizes = await completed.evaluateAll(buttons => buttons.map(button => {
+        const {width, height} = button.getBoundingClientRect();
+        const style = getComputedStyle(button);
+        return [width.toFixed(2), height.toFixed(2), style.border, style.padding, style.backgroundColor];
+      }));
+      assert.deepEqual(sizes[1], sizes[0]);
+      assert.deepEqual(sizes[2], sizes[0]);
       assert.ok(await page.getByRole('textbox', { name: '自动领取开始时间' }).isVisible());
     }
     const filters = page.locator('.ciloghead .ci-chip');
@@ -108,44 +121,44 @@ const cnDate = (s) => `${Number(s.slice(5, 7))}月${Number(s.slice(8, 10))}日`;
 
     // 厂商短语带数量时要留住："今天这 30 积分" → "昨天这 30 积分"，不是"昨天这份积分"
     await page.evaluate(({ y }) => {
-      S.checkin.state.pending = { 'k1': { today: y, label: 'WorkBuddy 国际版', expect: '今天这 30 积分' } };
+      S.checkin.state.pending = { 'k1': { today: y, label: 'WorkBuddy AI', expect: '今天这 30 积分' } };
       renderCheckin();
     }, { y });
     assert.equal(await page.locator('.cipend .cihit').first().textContent(),
-      'WorkBuddy 国际版：昨天这 30 积分还没到账');
+      'WorkBuddy AI：昨天这 30 积分还没到账');
 
     // expect 里没有日期词时补一个"的"，别写出"昨天奖励积分"这种半截话
     await page.evaluate(({ y }) => {
-      S.checkin.state.pending = { 'k2': { today: y, label: 'WorkBuddy 国际版', expect: '奖励积分' } };
+      S.checkin.state.pending = { 'k2': { today: y, label: 'WorkBuddy AI', expect: '奖励积分' } };
       renderCheckin();
     }, { y });
     assert.equal(await page.locator('.cipend .cihit').first().textContent(),
-      'WorkBuddy 国际版：昨天的奖励积分还没到账');
+      'WorkBuddy AI：昨天的奖励积分还没到账');
 
     // 老数据没有 today 字段：退回原样，不许写成"的这份积分"
     await page.evaluate(() => {
-      S.checkin.state.pending = { 'k3': { label: 'WorkBuddy 国际版 · Gerald Fabinhu', expect: '今天这份积分' } };
+      S.checkin.state.pending = { 'k3': { label: 'WorkBuddy AI · Gerald Fabinhu', expect: '今天这份积分' } };
       renderCheckin();
     });
     assert.equal(await page.locator('.cipend .cihit').first().textContent(),
-      'WorkBuddy 国际版 · Gerald Fabinhu：今天这份积分还没到账');
+      'WorkBuddy AI · Gerald Fabinhu：今天这份积分还没到账');
 
     // 超过前天：报具体日期，不写"大前天"这种没完的相对词
     await page.evaluate(({ d4 }) => {
-      S.checkin.state.pending = { 'k4': { today: d4, label: 'WorkBuddy 国际版', expect: '今天这份积分' } };
+      S.checkin.state.pending = { 'k4': { today: d4, label: 'WorkBuddy AI', expect: '今天这份积分' } };
       renderCheckin();
     }, { d4 });
     assert.equal(await page.locator('.cipend .cihit').first().textContent(),
-      `WorkBuddy 国际版：${cnDate(d4)}这份积分还没到账`);
+      `WorkBuddy AI：${cnDate(d4)}这份积分还没到账`);
 
     // 到期没等来的：从「正在等」里摘出去，但要留下欠的是哪天、什么时候收的手
     const DEADLINE = 1794442074, DROPPED = 1794528474;
     await page.evaluate(({ y, d4, DEADLINE, DROPPED }) => {
-      S.checkin.state.pending = { k: { today: y, label: 'WorkBuddy 国际版 · Gerald Fabinhu', expect: '今天这份积分' } };
+      S.checkin.state.pending = { k: { today: y, label: 'WorkBuddy AI · Gerald Fabinhu', expect: '今天这份积分' } };
       S.checkin.state.expired = [
-        { key: `workbuddy-intl@Gerald Fabinhu|${d4}`, today: d4, label: 'WorkBuddy 国际版 · Gerald Fabinhu',
+        { key: `workbuddy-intl@Gerald Fabinhu|${d4}`, today: d4, label: 'WorkBuddy AI · Gerald Fabinhu',
           expect: '今天这份积分', deadline: DEADLINE, dropped_at: DROPPED },
-        { key: 'old', today: '2026-01-02', label: 'WorkBuddy 国际版 · 老号', expect: '今天这份积分',
+        { key: 'old', today: '2026-01-02', label: 'WorkBuddy AI · 老号', expect: '今天这份积分',
           deadline: DEADLINE - 86400, dropped_at: DROPPED - 86400 },
       ];
       renderCheckin();
@@ -154,7 +167,7 @@ const cnDate = (s) => `${Number(s.slice(5, 7))}月${Number(s.slice(8, 10))}日`;
     const pastRows = await page.locator('.cipend.past .cihit').allTextContents();
     assert.equal(pendRows.length, 1, '到期的不许还挂在「正在等」里');
     assert.equal(pastRows.length, 2);
-    assert.match(pastRows[0], /WorkBuddy 国际版 · Gerald Fabinhu：\d+月\d+日这份积分至今未到账（盯到 \d\d-\d\d \d\d:\d\d）/,
+    assert.match(pastRows[0], /WorkBuddy AI · Gerald Fabinhu：\d+月\d+日这份积分至今未到账（盯到 \d\d-\d\d \d\d:\d\d）/,
       `最新那条该写清哪天欠的、什么时候收手：${pastRows[0]}`);
     assert.match(await page.locator('.cipend.past b').textContent(), /已停止追踪/);
     await page.locator('.cipend.past').screenshot({ path: path.join(out, 'pending-expired.png') });

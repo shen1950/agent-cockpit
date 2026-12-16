@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { chromium } = require('playwright');
+const { firefox } = require('playwright');
 const root = path.resolve(__dirname, '../ui');
 const server = http.createServer((req, res) => {
   const p = path.resolve(root, '.' + (req.url === '/' ? '/index.html' : req.url.split('?')[0]));
@@ -15,7 +15,7 @@ const server = http.createServer((req, res) => {
 });
 (async () => {
   await new Promise(r => server.listen(0, '127.0.0.1', r));
-  const browser = await chromium.launch({channel:'chrome',headless:true});
+  const browser = await firefox.launch({ headless: true });
   try {
     const page = await browser.newPage({viewport:{width:1440,height:1000}});
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
@@ -25,11 +25,11 @@ const server = http.createServer((req, res) => {
       S.view = 'checkin'; render();
       const common = {product:'workbuddy-intl',app:'workbuddy-intl',today:'2026-11-04',
         supported:true,auto:true,activity_on:true,reward:30,note:'每个账号独立追踪到账',
-        signed_today:true,claimable:false,words:{done:'今天已活跃',done_act:'今天已用过'}};
-      S.checkin = {ok:true,items:[{...common,scope:'product',name:'WorkBuddy 国际版'},
+        signed_today:true,claimable:false,words:{done:'今天已签',done_act:'今天已领完',go:'今天可签到',act:'立刻签到'}};
+      S.checkin = {ok:true,items:[{...common,scope:'product',name:'WorkBuddy AI'},
         {...common,scope:'account',parent:'workbuddy-intl',name:'Gerald Fabinhu',account:'Gerald Fabinhu'},
         {...common,scope:'account',parent:'workbuddy-intl',name:'shen1950',account:'shen1950',signed_today:false,claimable:true}],
-        state:{pending:{'workbuddy-intl@Gerald Fabinhu|2026-11-04':{label:'WorkBuddy 国际版 · Gerald Fabinhu',expect:'今天这份积分'}},log:[]}};
+        state:{pending:{'workbuddy-intl@Gerald Fabinhu|2026-11-04':{label:'WorkBuddy AI · Gerald Fabinhu',expect:'今天这份积分'}},log:[]}};
       renderCheckin();
     });
     for (const width of [1440,1280,1080]) {
@@ -39,6 +39,10 @@ const server = http.createServer((req, res) => {
     }
     assert.equal(await page.locator('.cipend .cihit').count(), 1);
     assert.match(await page.locator('.ci-badge').first().textContent(), /1\/2/);
+    // 新版「签到领积分」：可签的号给「立刻签到」按钮，已签的号显示完成态，不再出现旧的「打开客户端领取」
+    const primary = page.locator('.ci-act button.primary');
+    assert.deepEqual(await primary.allTextContents(), ['立刻签到']);
+    assert.equal(await page.getByText('打开客户端领取', { exact: true }).count(), 0);
     await page.setViewportSize({width:1440,height:1000});
     const out = path.resolve(__dirname,'../.agent-sync/workbuddy-evidence');
     fs.mkdirSync(out,{recursive:true});

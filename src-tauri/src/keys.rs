@@ -103,7 +103,7 @@ pub fn norm_base(url: &str) -> String {
     // （单趟不够：如 /openai/v1/chat/completions 需先剥 completions 再剥 chat/v1/openai）
     loop {
         let before = path.len();
-        for suffix in ["chat", "completions", "messages", "v1", "anthropic", "openai", "api"] {
+        for suffix in ["chat", "completions", "messages", "responses", "v1", "anthropic", "openai", "api"] {
             if path.last().map(|s| *s == suffix).unwrap_or(false) {
                 path.pop();
             }
@@ -116,6 +116,95 @@ pub fn norm_base(url: &str) -> String {
         return String::new();
     }
     format!("{}|{}", host, path.join("/"))
+}
+
+/// 新建并入已有站点时的接入点并集：提交的在前，已有的只补不重复的（按协议+地址比）。
+/// 目标站点还不存在时原样返回提交列表。
+fn merge_base_urls(items: &[Value], site_id: &str, sent: &[Value]) -> Vec<Value> {
+    let sig = |b: &Value| {
+        (
+            b["format"].as_str().unwrap_or("openai").trim().to_ascii_lowercase(),
+            b["url"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string(),
+        )
+    };
+    let mut out: Vec<Value> = sent
+        .iter()
+        .filter(|b| !b["url"].as_str().unwrap_or("").trim().is_empty())
+        .cloned()
+        .collect();
+    let known: Vec<(String, String)> = out.iter().map(sig).collect();
+    if let Some(existing) = items
+        .iter()
+        .find(|p| p["id"].as_str() == Some(site_id))
+        .and_then(|p| p["base_urls"].as_array())
+    {
+        for b in existing {
+            if !b["url"].as_str().unwrap_or("").trim().is_empty() && !known.contains(&sig(b)) {
+                out.push(b.clone());
+            }
+        }
+    }
+    out
+}
+
+/// 一个站点「是谁」的地址凭据：站点接入点 + 各密钥自带接入点，逐条归一。
+/// 除了 `norm_base` 的结果，再补一条去掉尾部版本段的族——同一个 Base URL 推出的
+/// `/v1/chat/completions` 与 `/v1/responses` 必须算同一族，否则连点保存时换个
+/// 协议入口就并不回原来的站。
+fn site_families(site: &Value) -> Vec<String> {
+    let mut urls: Vec<String> = site["base_urls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b["url"].as_str())
+        .map(str::to_string)
+        .collect();
+    urls.extend(
+        site["keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| k["base_url"].as_str())
+            .map(str::to_string),
+    );
+    let mut out: Vec<String> = Vec::new();
+    for url in urls {
+        let base = norm_base(&url);
+        if base.is_empty() {
+            continue;
+        }
+        for family in [base.clone(), strip_version_family(&base)] {
+            if !out.contains(&family) {
+                out.push(family);
+            }
+        }
+    }
+    out
+}
+
+/// `norm_base` 把 `/v1/responses` 这类没剥干净的尾巴留在族名里，
+/// 这里把结尾的版本段再去掉一层。
+fn strip_version_family(family: &str) -> String {
+    match family.rsplit_once('|') {
+        Some((host, path)) => {
+            let path = path
+                .rsplit_once('/')
+                .map(|(head, tail)| if is_version_segment(tail) { head } else { path })
+                .unwrap_or(path);
+            format!("{host}|{path}")
+        }
+        None => family.to_string(),
+    }
+}
+
+fn is_version_segment(segment: &str) -> bool {
+    match segment.strip_prefix('v') {
+        Some(rest) => {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            !digits.is_empty() && rest[digits.len()..].chars().all(|c| c.is_ascii_alphabetic())
+        }
+        None => false,
+    }
 }
 
 pub fn sites() -> Vec<Value> {
@@ -458,30 +547,38 @@ fn find_site_mut<'a>(items: &'a mut Vec<Value>, id: &str) -> Option<&'a mut Valu
 
 /// 展示用：站点 + key 都补上打码、倒计时、key 数量
 pub fn list_masked() -> Vec<Value> {
-    let mut out = Vec::new();
-    for mut p in sites() {
-        let keys = p["keys"].as_array().cloned().unwrap_or_default();
-        let mut decorated = Vec::new();
-        for mut k in keys {
-            let plain = k["key"].as_str().unwrap_or("").to_string();
-            // 锁定时补不出明文，就用文档里存着的打码串——至少还认得出是哪条 key
-            k["masked"] = if plain.is_empty() {
-                json!(k["masked"].as_str().unwrap_or("••••"))
-            } else {
-                json!(mask(&plain))
-            };
-            k["secret_locked"] = json!(plain.is_empty());
-            k["days_left"] = json!(days_left(k["expires_on"].as_str().unwrap_or("")));
-            k.as_object_mut().map(|record| record.remove("key"));
-            decorated.push(k);
-        }
-        let n = decorated.len();
-        p["keys"] = json!(decorated);
-        p["key_count"] = json!(n);
-        // 站点级余额汇总（取任一 key 的额度，仅作展示线索）
-        out.push(p);
+    sites().into_iter().map(decorate_site).collect()
+}
+
+fn decorate_site(mut p: Value) -> Value {
+    let keys = p["keys"].as_array().cloned().unwrap_or_default();
+    let mut decorated = Vec::new();
+    for mut k in keys {
+        let plain = k["key"].as_str().unwrap_or("").to_string();
+        // 锁定时补不出明文，就用文档里存着的打码串——至少还认得出是哪条 key
+        k["masked"] = if plain.is_empty() {
+            json!(k["masked"].as_str().unwrap_or("••••"))
+        } else {
+            json!(mask(&plain))
+        };
+        k["secret_locked"] = json!(plain.is_empty());
+        k["days_left"] = json!(days_left(k["expires_on"].as_str().unwrap_or("")));
+        k.as_object_mut().map(|record| record.remove("key"));
+        decorated.push(k);
     }
-    out
+    let n = decorated.len();
+    p["keys"] = json!(decorated);
+    p["key_count"] = json!(n);
+    p
+}
+
+/// 单个站点的展示形态：保存接口带回去给前端立刻重画用，形状与轮询同一份。
+pub fn site_view(id: &str) -> Value {
+    sites()
+        .into_iter()
+        .find(|p| p["id"].as_str() == Some(id))
+        .map(decorate_site)
+        .unwrap_or(Value::Null)
 }
 
 pub fn mask(key: &str) -> String {
@@ -525,25 +622,22 @@ pub fn upsert_site(site: &Value) -> (bool, String, String) {
     if name.is_empty() {
         return (false, "站点名不能为空".into(), String::new());
     }
+    let fresh = id.is_empty();
     let mut items = sites();
     let id = if id.is_empty() {
-        // 同名即同一个站；名字不同但 base_url 归一到同一站点族，也并进已有站点
-        let first_base = site["keys"][0]["base_url"].as_str().unwrap_or("").to_string();
+        // 同名即同一个站；名字不同但接入点归一到同一站点族，也并进已有站点。
+        // 连点保存时弹窗里一直是空 id，站点名又被改过的话，只靠名字并站会建出
+        // 重复的空壳站——接入点族是比名字更稳的「同一个站」凭据。
+        let families: Vec<String> = site_families(site);
         let found = items
             .iter()
             .find(|p| norm_site(p["name"].as_str().unwrap_or("")) == norm_site(&name))
             .or_else(|| {
-                if first_base.trim().is_empty() {
+                if families.is_empty() {
                     return None;
                 }
                 items.iter().find(|p| {
-                    p["keys"].as_array().map(|ks| {
-                        ks.iter().any(|k| {
-                            let b = k["base_url"].as_str().unwrap_or("").trim();
-                            !b.is_empty() && norm_base(b) == norm_base(&first_base)
-                        })
-                    })
-                    .unwrap_or(false)
+                    site_families(p).iter().any(|f| families.contains(f))
                 })
             });
         match found {
@@ -555,6 +649,14 @@ pub fn upsert_site(site: &Value) -> (bool, String, String) {
     };
     let mut v = site.clone();
     v["id"] = json!(id.clone());
+    // 新建并入已有站点：提交方不知道那个站已经存在，它带的接入点只是「至少要有这些」，
+    // 已有的其它协议入口要留着。带 id 的编辑是完整列表，用户删掉的条目就该删。
+    if fresh {
+        if let Some(sent) = v["base_urls"].as_array().cloned() {
+            let merged_bases = merge_base_urls(&items, &id, &sent);
+            v["base_urls"] = json!(merged_bases);
+        }
+    }
     let new_keys: Vec<Value> = v["keys"]
         .as_array()
         .cloned()

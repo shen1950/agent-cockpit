@@ -200,6 +200,67 @@ pub fn dpapi_open(b64: &str) -> Result<Vec<u8>, String> {
     unprotect(b64.trim(), &[])
 }
 
+/// SHA-512（Trae byteCrypto 密钥派生用）。
+/// 纯 Rust 实现：早先走 .NET（每个调用起一个 powershell 进程，实测 1121 ms），
+/// Trae 解密要连算两次 SHA-512，冷启读 10 张卡光进程开销就 22 秒——改成进程内算。
+pub fn sha512(data: &[u8]) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha512};
+    Ok(Sha512::digest(data).to_vec())
+}
+
+/// AES-128-CBC 解密（NoPadding，调用方自己去 PKCS7 垫）。Trae byteCrypto 登录态用。
+/// 同样改成纯 Rust：早先起 powershell 跑 .NET 的 AES，单张卡再多一个 1.1 秒。
+/// CBC 手写循环（逐块解密再异或前一块），不用 cipher 的 padding 类型——
+/// 我们本来就要 NoPadding，少一层 feature 依赖。
+pub fn aes128_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, String> {
+    use aes::cipher::{Block, BlockDecrypt, KeyInit};
+    if key.len() != 16 || iv.len() != 16 {
+        return Err("AES-128-CBC 需要 16 字节 key 与 iv".into());
+    }
+    if ct.is_empty() || ct.len() % 16 != 0 {
+        return Err("AES-128-CBC 密文长度必须是 16 的倍数".into());
+    }
+    let cipher = aes::Aes128::new_from_slice(key).map_err(|e| format!("AES 密钥无效：{e}"))?;
+    let mut out = Vec::with_capacity(ct.len());
+    let mut prev = iv.to_vec();
+    for chunk in ct.chunks_exact(16) {
+        let mut block = Block::<aes::Aes128>::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        // 解密块与前一块密文异或；首块与 iv 异或
+        for (i, byte) in block.iter_mut().enumerate() {
+            *byte ^= prev[i];
+        }
+        prev.copy_from_slice(chunk);
+        out.extend_from_slice(&block);
+    }
+    Ok(out)
+}
+
+/// AES-128-CBC 加密（NoPadding，调用方自己垫 PKCS7）。与上面那条解密严格对称：
+/// Trae 的浏览器授权拿到的 token 要写成客户端认的 storage.json，就必须能加密回去。
+pub fn aes128_cbc_encrypt(key: &[u8], iv: &[u8], pt: &[u8]) -> Result<Vec<u8>, String> {
+    use aes::cipher::{Block, BlockEncrypt, KeyInit};
+    if key.len() != 16 || iv.len() != 16 {
+        return Err("AES-128-CBC 需要 16 字节 key 与 iv".into());
+    }
+    if pt.is_empty() || pt.len() % 16 != 0 {
+        return Err("AES-128-CBC 明文长度必须是 16 的倍数".into());
+    }
+    let cipher = aes::Aes128::new_from_slice(key).map_err(|e| format!("AES 密钥无效：{e}"))?;
+    let mut out = Vec::with_capacity(pt.len());
+    let mut prev = iv.to_vec();
+    for chunk in pt.chunks_exact(16) {
+        let mut block = Block::<aes::Aes128>::clone_from_slice(chunk);
+        for (i, byte) in block.iter_mut().enumerate() {
+            *byte ^= prev[i];
+        }
+        cipher.encrypt_block(&mut block);
+        prev.copy_from_slice(&block);
+        out.extend_from_slice(&block);
+    }
+    Ok(out)
+}
+
 fn derive(pwd: &str, salt_b64: &str, rounds: i64) -> Result<Vec<u8>, String> {
     let out = run_ps(
         PS_DERIVE,
@@ -583,6 +644,77 @@ mod tests {
         let b2 = protect(b"sk-test-1234", b"entropy-from-password").unwrap();
         assert!(unprotect(&b2, b"wrong-entropy").is_err());
         assert_eq!(unprotect(&b2, b"entropy-from-password").unwrap(), b"sk-test-1234");
+    }
+
+    /// 纯 Rust 的 SHA-512 + AES-128-CBC 必须与 agenthub 用的 Python `cryptography`
+    /// 逐字节一致——Trae 登录态是它加密的，两边解不出同一份就等于读不到号。
+    /// 测试向量由 `cryptography`（本机 ~/.agenthub/venv 那份）离线生成后钉在这里。
+    #[test]
+    fn trae_bytecrypto_vector_matches_python_cryptography() {
+        // r = 0x00..0x1f
+        let r: Vec<u8> = (0u8..32).collect();
+        let qoe: [u8; 64] = [
+            82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251, 124, 227,
+            57, 130, 155, 47, 255, 135, 52, 142, 67, 68, 196, 222, 233, 203, 84, 123, 148, 50,
+            166, 194, 35, 61, 238, 76, 149, 11, 66, 250, 195, 78, 8, 46, 161, 102, 40, 217, 36,
+            178, 118, 91, 162, 73, 109, 139, 209, 37,
+        ];
+        let zoe: [u8; 64] = [
+            31, 221, 168, 51, 136, 7, 199, 49, 177, 18, 16, 89, 39, 128, 236, 95, 96, 81, 127,
+            169, 25, 181, 74, 13, 45, 229, 122, 159, 147, 201, 156, 239, 160, 224, 59, 77, 174,
+            42, 245, 176, 200, 235, 187, 60, 131, 83, 153, 97, 23, 43, 4, 126, 186, 119, 214,
+            38, 225, 105, 20, 99, 85, 33, 12, 125,
+        ];
+        let a: Vec<u8> = qoe.iter().zip(zoe.iter()).map(|(x, y)| x ^ y).collect();
+
+        // 密钥派生：o=SHA512(r); c=SHA512(o+A); n=c+A; key=n[..16]; iv=n[16..32]
+        let o = sha512(&r).unwrap();
+        assert_eq!(o.len(), 64);
+        let mut oa = o.clone();
+        oa.extend_from_slice(&a);
+        let c = sha512(&oa).unwrap();
+        let mut n = c;
+        n.extend_from_slice(&a);
+        let key = &n[..16];
+        let iv = &n[16..32];
+        // 与 Python 侧算出来的 key/iv 一致
+        assert_eq!(b64_encode(key), "cL8ETShT8KUd3pJ2r3Iwlg==");
+        assert_eq!(b64_encode(iv), "2J5APbmnmqtv5DU5m+6KDQ==");
+
+        // Python 用同一套派生加密的密文（cryptography 生成）
+        let ct = b64_decode("DfnO7TM2DBqmj/iJaHuO3L7oe2srSFLawooW5m5AhirWkd7huDCXEYBTFa3yW3Qpy9lx8sZu1zTzN3921DI2TRXsRLAuSqyUKyWTVTqmvg/8D21efCm+h+I6j7KtvP+cxXaNsZisTgZiQ3SjoUIc+Q==").unwrap();
+        let plain = aes128_cbc_decrypt(key, iv, &ct).unwrap();
+        // 明文 = 64B SHA-512 校验头 + 正文(35B) + PKCS7 垫(13B) = 112
+        assert_eq!(plain.len(), 112);
+        assert_eq!(&plain[..64], &sha512(&r).unwrap()[..]);
+        assert_eq!(
+            b64_encode(&plain[64..64 + 35]),
+            "eyJ1c2VySWQiOiJ1LTEyMyIsInRva2VuIjoidGstYWJjIn0="
+        );
+        assert_eq!(plain[plain.len() - 1], 13, "PKCS7 垫长度");
+        assert!(plain[99..].iter().all(|b| *b == 13), "垫字节要全一样");
+    }
+
+    /// 长度不对时必须报出来，不能悄悄解出个垃圾
+    #[test]
+    fn aes_rejects_bad_lengths_instead_of_guessing() {
+        assert!(aes128_cbc_decrypt(&[0u8; 8], &[0u8; 16], &[0u8; 16]).is_err());
+        assert!(aes128_cbc_decrypt(&[0u8; 16], &[0u8; 8], &[0u8; 16]).is_err());
+        assert!(aes128_cbc_decrypt(&[0u8; 16], &[0u8; 16], &[0u8; 5]).is_err());
+        assert!(aes128_cbc_decrypt(&[0u8; 16], &[0u8; 16], &[]).is_err());
+    }
+
+    /// 损坏的密文不能解出"看起来像明文"的东西——解不开就报出来，
+    /// 调用方据此拒绝把"认不出是谁"的登录态收进卡里。
+    #[test]
+    fn aes_on_corrupt_ciphertext_does_not_panic() {
+        let key = [7u8; 16];
+        let iv = [9u8; 16];
+        let garbage = [0xffu8; 64];
+        let out = aes128_cbc_decrypt(&key, &iv, &garbage).expect("长度对就该解得动");
+        assert_eq!(out.len(), 64);
+        // 全 0xff 的密文解出来不会是全 0xff（真解密会打散）
+        assert!(out.iter().any(|b| *b != 0xff));
     }
 
     #[test]

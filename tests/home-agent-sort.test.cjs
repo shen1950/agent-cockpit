@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const { chromium } = require('playwright');
+const launchChromium = require('./chromium-guard.cjs');
 const root = path.resolve(__dirname, '../ui');
 const evidence = path.resolve(__dirname, '../.agent-sync/codex-home-card-sort-20261117-231152-de95-evidence');
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
@@ -47,7 +48,7 @@ const server = http.createServer((req, res) => {
   fs.mkdirSync(evidence, { recursive: true });
   let browser;
   try {
-    browser = await chromium.launch({ channel: 'chrome', headless: true });
+    browser = await launchChromium(chromium, 'home-agent-sort', { headless: true });
     for (const viewport of [{ width: 1320, height: 860 }, { width: 940, height: 620 }]) {
       const page = await browser.newPage({ viewport });
       const errors = [];

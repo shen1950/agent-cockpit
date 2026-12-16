@@ -22,7 +22,7 @@ flowchart LR
 
 每个 Agent 详情页也提供同一套「接入本地网关」设置。模型来源、模型测试、上游组和密钥统一在模型反代总页维护；无需把来源产品选作下游客户端。
 
-目前自动写入覆盖 Codex CLI/桌面版、Claude Code、Claude 桌面版、Qoder 国内/国际版、WorkBuddy 国内/国际版、OpenCode 和 ZCode 的已适配配置格式。客户端版本、自定义路径或 JSONC 等格式可能需要手工设置；界面会说明，不应把“已选择 Agent”理解为“已经写入成功”。
+目前自动写入覆盖 Codex CLI/桌面版、Claude Code、Claude 桌面版、Qoder 国内/国际版、WorkBuddy 国内版 / WorkBuddy AI、OpenCode 和 ZCode 的已适配配置格式。客户端版本、自定义路径或 JSONC 等格式可能需要手工设置；界面会说明，不应把“已选择 Agent”理解为“已经写入成功”。
 
 网关保存接入前的配置，提供「断开并恢复」。如果客户端期间改写了同一配置且无法安全合并，恢复会提示冲突；先核对配置，不要直接覆盖。
 

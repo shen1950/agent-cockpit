@@ -268,7 +268,7 @@ function openChatgptAdd(app, options = {}) {
 
 const CHATGPT_DETAIL_SECTIONS = [
   ['info', '账号概览'], ['auth', '登录管理'], ['run', '运行管理'], ['quota', '额度与用量'],
-  ['history', '对话与项目'], ['data', '文件位置'], ['danger', '移除账号']
+  ['history', '对话与项目'], ['data', '文件位置'], ['danger', '移除账号 / 实例']
 ];
 const chatgptQuotaRequests = new Map();
 const chatgptQuotaAttempts = new Set();
@@ -446,9 +446,40 @@ function chatgptSettingsPanel(app, name, instance, detail) {
       count > 0 ? chatgptInfoRow('项目检查', `${count} 个项目可修正`) : null,
       el('div', { class: 'cpt-actions' }, fix, qhelp('仅修正异常项目登记，保留项目文件和对话。运行中将在下次启动时应用。')), status));
   }
-  if (detail.sec === 'danger') return secPanel('移除账号', el('div', { class: 'cpt-settings' },
-    el('p', {}, '仅移除账号登记，保留对话、项目和登录数据。'),
-    el('div', { class: 'cpt-actions' }, btn('移除账号', 'danger sm', async () => { if (await del(app, name)) closeDetailNow(); }))));
+  if (detail.sec === 'danger') return secPanel('移除账号 / 移除实例', el('div', { class: 'cpt-settings' },
+    el('div', { class: 'cpt-danger-block' },
+      el('h3', {}, '移除账号'),
+      el('p', {}, '只退出登录：删掉这个账号的登录凭据，实例目录和账号登记都保留。之后可以在同一客户端直接登录新账号，历史对话不受影响。'),
+      el('div', { class: 'cpt-actions' }, btn('移除账号', 'danger sm', async () => {
+        let plan = null;
+        try { plan = await invoke('action', { payload: { action: 'chatgpt_unlogin_plan', app, name } }); }
+        catch (e) { toast('无法读取待清理内容：' + (e?.message || e), false); return; }
+        const items = plan?.items || [];
+        const lines = items.map(it => `· ${it.label}`).join('\n') || '（没有找到登录凭据）';
+        const ok = await askConfirm(
+          `将退出登录并清除该账号的登录凭据：\n${lines}\n\n实例目录与账号登记保留，可直接在此客户端登录新账号。此操作不可撤销。`,
+          { okText: '退出登录', danger: true });
+        if (!ok) return;
+        const r = await run('chatgpt_unlogin_apply', { app, name });
+        if (r) { toast(r.msg || '已退出登录', true); closeDetailNow(); }
+      }))),
+    el('div', { class: 'cpt-danger-block' },
+      el('h3', {}, '完全移除客户端实例'),
+      el('p', {}, '删除这个账号的浏览器资料、插件缓存和登录凭据，并从驾驶舱登记里移除。共享的对话历史会保留。'),
+      el('div', { class: 'cpt-actions' }, btn('完全移除客户端实例', 'danger sm', async () => {
+        let plan = null;
+        try { plan = await invoke('action', { payload: { action: 'chatgpt_purge_plan', app, name } }); }
+        catch (e) { toast('无法读取待清理内容：' + (e?.message || e), false); return; }
+        const items = plan?.items || [];
+        const mb = ((plan?.bytes || 0) / 1048576).toFixed(1);
+        const lines = items.map(it => `· ${it.label}：${(it.bytes / 1048576).toFixed(1)} MB`).join('\n');
+        const ok = await askConfirm(
+          `即将清理该账号的数据，共约 ${mb} MB：\n${lines}\n\n共享的对话历史会保留。此操作不可撤销。`,
+          { okText: '确认完全移除', danger: true });
+        if (!ok) return;
+        const r = await run('chatgpt_purge_apply', { app, name });
+        if (r) { toast(r.msg || '已清理账号数据', true); closeDetailNow(); }
+      })))));
   return secPanel('账号概览', el('div', { class: 'cpt-settings' },
     el('div', { class: 'cpt-account-head' }, el('strong', { class: name.includes('@') ? 'account-email' : 'account-title' }, name), el('span', { class: `cpt-status ${auth.has_auth ? 'is-ready' : ''}` }, auth.has_auth ? '登录信息已保存' : '尚未登录')),
     chatgptInfoRow('登录方式', mode),

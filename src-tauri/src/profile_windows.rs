@@ -352,8 +352,41 @@ fn account_folder(app_id: &str, name: &str) -> Result<String, String> {
     Ok(format!("card-{id}"))
 }
 
-pub fn open(app_id: &str, name: &str, action: &str) -> Result<String, String> {
-    let _guard = OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+/// 这张卡的独立档案目录（`independent-windows/<app>/card-<id>`）。没有分配过就先分配
+/// 一个 32 位十六进制 id 写回卡片——浏览器授权登录要用它把登录态落到"这个号自己的窗口"里。
+pub fn card_dir(app_id: &str, name: &str) -> Result<PathBuf, String> {
+    let app = reg::app_def(app_id).ok_or("程序未登记")?;
+    let leaf = account_folder(app_id, name)?;
+    let dir = folder(&app).join(leaf);
+    fs::create_dir_all(&dir).map_err(|e| format!("建独立窗口目录失败：{e}"))?;
+    safe_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Trae CN 的"默认启动窗口"写在档案自己的 `User/settings.json` 里
+/// （`window.startupWindowType`：`agent` / `ide`）。不带这个键的新档案会落到
+/// solo|IDE 窗口——2026-12-14 用户报的就是这个。只在缺失时补，用户自己改成 IDE
+/// 之后不会被每次打开又掰回来。
+pub fn ensure_trae_agent_window(dir: &Path) -> Result<(), String> {
+    let file = dir.join("User").join("settings.json");
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("建设置目录失败：{e}"))?;
+    }
+    let mut obj: serde_json::Map<String, Value> = fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if obj.contains_key("window.startupWindowType") {
+        return Ok(());
+    }
+    obj.insert("window.startupWindowType".into(), json!("agent"));
+    let text = serde_json::to_vec_pretty(&Value::Object(obj))
+        .map_err(|e| format!("序列化 settings.json 失败：{e}"))?;
+    fs::write(&file, text).map_err(|e| format!("写 settings.json 失败：{e}"))
+}
+
+pub fn open(app_id: &str, name: &str, action: &str) -> Result<String, String> {    let _guard = OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let app = reg::app_def(app_id).ok_or("程序未登记")?;
     let exe = reg::resolve_exe(&app).ok_or("未找到客户端")?;
     let kind = client(&app, &exe).ok_or("此版本没有独立登录窗口")?;
@@ -395,6 +428,11 @@ pub fn open(app_id: &str, name: &str, action: &str) -> Result<String, String> {
         })?;
     }
     safe_dir(&dir)?;
+    if kind == Client::Trae {
+        // 新档案默认开 Agent 窗口（2026-12-14 用户要求）：缺 window.startupWindowType
+        // 的新档案会落到 solo|IDE 窗口，看着像"没登录"
+        let _ = ensure_trae_agent_window(&dir);
+    }
     let browser = browser_dir(kind, &dir);
     if running(&exe, &browser, &snapshot_fresh()) {
         return Ok(format!("「{name}」已在运行"));

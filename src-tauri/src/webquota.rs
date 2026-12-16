@@ -23,7 +23,7 @@ pub fn set_app(h: tauri::AppHandle) {
     let _ = APP.set(h);
 }
 
-fn app_handle() -> Result<&'static tauri::AppHandle, String> {
+pub(crate) fn app_handle() -> Result<&'static tauri::AppHandle, String> {
     APP.get().ok_or_else(|| "程序还在启动中，稍等几秒再试".to_string())
 }
 
@@ -443,21 +443,51 @@ fn session_cookie(store: &str, slot: &str) -> Result<(String, String), String> {
     cookie_of(store, slot, true)
 }
 
-/// 这个号自己的官网窗口里有没有登录会话——只翻 cookie 罐、不发任何请求。
-/// 给「她登录成功 → 自动补一次取数」那条轮询用。
+/// 这个号自己的官网窗口里是不是真的登录上了。给「她登录成功 → 自动补一次取数」那条轮询用。
 pub fn has_session(app_id: &str, meta: &Value) -> bool {
     if crate::qoder_account::supports(app_id) {return false;}
     let Ok(s) = store_of(app_id) else { return false };
     let slot = slot_of(meta);
     match site_for(s).map(|x| x.parser) {
-        // 妙手：cookie 罐里有任何会话就算登了（具体认不认由取数时的身份接口判）
-        Some(Parser::Catpaw) => cookie_jar(s, &slot, false)
-            .map(|(_, j)| !j.trim().is_empty())
-            .unwrap_or(false),
+        // 妙手：罐里"有 cookie"**不等于**"登进来了"——窗口刚打开、她还在扫码的时候，
+        // 站点就已经种了设备/语言那一类 cookie。早先拿"罐非空"当判据，打开窗口 4 秒后
+        // 必然被误判成"登录上了"，前端当场自动取数、当场 401、又弹一次登录框；等她真登完，
+        // 那次该成功的取数反而没人再检测（2026-12-04 实测：连环弹窗 + 登录白登）。
+        // 唯一可信的判据是官网自己认人：带着整罐 cookie 调 get-current-user，
+        // 认得出 userId 才算登进来。这只是条只读 GET，不写任何东西。
+        Some(Parser::Catpaw) => catpaw_signed_in(s, &slot),
         _ => cookie_of(s, &slot, false)
             .map(|(_, c)| !c.trim().is_empty())
             .unwrap_or(false),
     }
+}
+
+/// 这个号的官网窗口还开着没有。她可能自己把窗口关了：那就别再来回问官网了，
+/// 前端的轮询靠这个字段收尾（不然关了窗口还要空转六分钟、每 4 秒打一趟接口）。
+pub fn login_window_open(app_id: &str, meta: &Value) -> bool {
+    let Ok(store) = store_of(app_id) else { return false };
+    let Ok(app) = app_handle() else { return false };
+    app.get_webview_window(&label_for(store, &slot_of(meta))).is_some()
+}
+
+/// 妙手：官网认不认这个号。认人失败一律当"还没登进来"，让前端继续等。
+fn catpaw_signed_in(store: &str, slot: &str) -> bool {
+    let Ok((host, jar)) = cookie_jar(store, slot, false) else { return false };
+    if jar.trim().is_empty() {
+        return false;
+    }
+    let referer = site_for(store).map(|s| s.usage_page(&host)).unwrap_or_default();
+    catpaw_identity_ok(&host, &jar, &referer)
+}
+
+fn catpaw_identity_ok(host: &str, jar: &str, referer: &str) -> bool {
+    get_json(
+        &format!("https://{host}/api/passport/get-current-user"),
+        jar,
+        referer,
+    )
+    .map(|me| catpaw_identity_valid(me.get("data").unwrap_or(&me)))
+    .unwrap_or(false)
 }
 
 /// 妙手用：读这个号窗口里**整罐** cookie（不猜单枚名字），拼成 Cookie 头。
@@ -487,9 +517,10 @@ fn cookie_jar(store: &str, slot: &str, ensure: bool) -> Result<(String, String),
                         .map(|(n, v)| format!("{n}={v}"))
                         .collect();
                     if !pairs.is_empty() {
-                        let jar = pairs.join("; ");
-                        catpaw_session_save(&crate::registry::base_dir(), store, slot, &jar);
-                        return Ok((host.to_string(), jar));
+                        // 这里**只读不存**：窗口刚开、她还没登录时，这一罐里也有设备/语言类
+                        // cookie，当成"会话"存下来会在窗口关掉后被拿去调接口（401→清档→
+                        // 又提示登录，来回打转）。存档改由 fetch_catpaw 在官网认人成功后写。
+                        return Ok((host.to_string(), pairs.join("; ")));
                     }
                     // cookie 罐是空的=这个窗口没登录：不建新窗口、不傻等，回落存档
                     break;
@@ -530,9 +561,10 @@ fn cookie_jar(store: &str, slot: &str, ensure: bool) -> Result<(String, String),
                         .map(|(n, v)| format!("{n}={v}"))
                         .collect();
                     if !pairs.is_empty() {
-                        let jar = pairs.join("; ");
-                        catpaw_session_save(&crate::registry::base_dir(), store, slot, &jar);
-                        return Ok((host.to_string(), jar));
+                        // 这里**只读不存**：窗口刚开、她还没登录时，这一罐里也有设备/语言类
+                        // cookie，当成"会话"存下来会在窗口关掉后被拿去调接口（401→清档→
+                        // 又提示登录，来回打转）。存档改由 fetch_catpaw 在官网认人成功后写。
+                        return Ok((host.to_string(), pairs.join("; ")));
                     }
                     return Err(format!(
                         "这个号的官网会话还没登录：{host} 的 cookie 罐是空的。\
@@ -632,6 +664,114 @@ unsafe fn start_cookie_read(
     _controller: (),
     _uri: &str,
     _tx: mpsc::Sender<Result<Vec<(String, String)>, String>>,
+) -> Result<(), String> {
+    Err("只有 Windows 上的 WebView2 能读登录窗口".to_string())
+}
+
+/// 窗口里取到的一枚 cookie，连 WebView2 给的域 / 路径 / 过期时间一起带回来。
+/// 官网登录（weblogin）要把窗口里的会话写成客户端自己的 cookie 罐，光有 name/value 不够。
+#[derive(Clone, Debug)]
+pub struct WindowCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    /// Unix 秒；<= 0 表示会话 cookie（WebView2 给 -1）
+    pub expires: f64,
+    pub http_only: bool,
+    pub secure: bool,
+}
+
+/// 读某个 WebView2 窗口里、对 `uri` 生效的整罐 cookie（含属性）。
+/// 和 `once` 同一条路：在 UI 线程发起、回调派发回来，调用方在线程外等。
+pub(crate) fn read_window_cookies(label: &str, uri: &str) -> Result<Vec<WindowCookie>, String> {
+    let app = app_handle()?;
+    let win = app
+        .get_webview_window(label)
+        .ok_or("登录窗口没建起来：先点「打开官网登录窗口」")?;
+    let (tx, rx) = mpsc::channel::<Result<Vec<WindowCookie>, String>>();
+    let url = uri.to_string();
+    win.with_webview(move |pw| {
+        let _ = unsafe { start_cookie_read_full(pw.controller(), &url, tx) };
+    })
+    .map_err(|e| format!("读不到登录窗口：{e}"))?;
+    rx.recv_timeout(Duration::from_secs(6))
+        .map_err(|_| "等 cookie 超时（窗口还没起来）".to_string())?
+        .map_err(|e| format!("取 cookie 失败：{e}"))
+}
+
+#[cfg(windows)]
+unsafe fn start_cookie_read_full(
+    controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    uri: &str,
+    tx: mpsc::Sender<Result<Vec<WindowCookie>, String>>,
+) -> Result<(), String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_2, ICoreWebView2CookieList,
+    };
+    use webview2_com::{take_pwstr, GetCookiesCompletedHandler};
+    use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
+    let webview: ICoreWebView2_2 = controller
+        .CoreWebView2()
+        .map_err(|e| format!("窗口还没就绪：{e}"))?
+        .cast()
+        .map_err(|e| format!("这个 WebView2 版本取不到 cookie：{e}"))?;
+    let manager = webview.CookieManager().map_err(|e| format!("CookieManager：{e}"))?;
+    let h = HSTRING::from(uri);
+    manager.GetCookies(
+        PCWSTR::from_raw(h.as_ptr()),
+        &GetCookiesCompletedHandler::create(Box::new(
+            move |code, list: Option<ICoreWebView2CookieList>| {
+                let out = (|| -> Result<Vec<WindowCookie>, String> {
+                    code.map_err(|e| format!("{e}"))?;
+                    let list = list.ok_or("没有返回 cookie 列表")?;
+                    let mut count: u32 = 0;
+                    list.Count(&mut count).map_err(|e| format!("{e}"))?;
+                    let mut v = Vec::with_capacity(count as usize);
+                    for i in 0..count {
+                        let c = list.GetValueAtIndex(i).map_err(|e| format!("{e}"))?;
+                        let mut name = PWSTR::null();
+                        c.Name(&mut name).map_err(|e| format!("{e}"))?;
+                        let name = take_pwstr(name);
+                        let mut value = PWSTR::null();
+                        c.Value(&mut value).map_err(|e| format!("{e}"))?;
+                        let value = take_pwstr(value);
+                        let mut domain = PWSTR::null();
+                        let domain = if c.Domain(&mut domain).is_ok() { take_pwstr(domain) } else { String::new() };
+                        let mut path = PWSTR::null();
+                        let path = if c.Path(&mut path).is_ok() { take_pwstr(path) } else { "/".into() };
+                        let mut expires: f64 = -1.0;
+                        let _ = c.Expires(&mut expires);
+                        let mut http_only = windows::core::BOOL(0);
+                        let _ = c.IsHttpOnly(&mut http_only);
+                        let mut secure = windows::core::BOOL(0);
+                        let _ = c.IsSecure(&mut secure);
+                        v.push(WindowCookie {
+                            name,
+                            value,
+                            domain,
+                            path,
+                            expires,
+                            http_only: http_only.as_bool(),
+                            secure: secure.as_bool(),
+                        });
+                    }
+                    Ok(v)
+                })();
+                let _ = tx.send(out);
+                Ok(())
+            },
+        )),
+    )
+    .map_err(|e| format!("GetCookies：{e}"))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+unsafe fn start_cookie_read_full(
+    _controller: (),
+    _uri: &str,
+    _tx: mpsc::Sender<Result<Vec<WindowCookie>, String>>,
 ) -> Result<(), String> {
     Err("只有 Windows 上的 WebView2 能读登录窗口".to_string())
 }
@@ -1097,6 +1237,10 @@ fn fetch_catpaw(host: &str, hdr: &str, referer: &str, slot: &str) -> Value {
     if !catpaw_identity_valid(identity) {
         return json!({"ok": false, "msg": "官网未返回账号身份，本次保留已有额度与账号绑定"});
     }
+    // 官网认下这个人了，才把这份 cookie 存成 7 天兜底存档（窗口关掉、驾驶舱重启后
+    // 靠它顶住）。以前在读罐时就无条件存，把"还没登录"的那一罐设备 cookie 也存成了
+    // 会话，之后拿着它去调接口必然 401，清了又提示登录——这就是"登了也白登"的一半。
+    catpaw_session_save(&crate::registry::base_dir(), "catpaw", slot, hdr);
     // availableCredits 在 2026-11-18 真机上是字符串 "2170.50"，
     // 必须走 num_of；直接 as_f64 会把权威余额读成空。
     let available = bal.get("data").and_then(|d| d.get("availableCredits")).and_then(num_of);

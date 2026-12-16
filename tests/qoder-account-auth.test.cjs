@@ -66,7 +66,13 @@ test('identity mismatch from backend never reaches finish', async()=>{
   assert.deepEqual(f.refreshed,[]);
 });
 
-const refreshSource = source.slice(source.indexOf('async function refreshQuota('), source.indexOf('const qoderLogins ='));
+// refreshQuota 现在是「单飞包装 + refreshQuotaOnce」两段（2026-12-06），
+// 切片要带上两段，否则 askConfirm 根本不在这个上下文里。
+const refreshStart = Math.min(
+  ...['function refreshQuota(', 'async function refreshQuota(']
+    .map((needle) => source.indexOf(needle))
+    .filter((index) => index >= 0));
+const refreshSource = source.slice(refreshStart, source.indexOf('const qoderLogins ='));
 for (const app of ['qoder', 'qoder-cn']) {
   test(app + ' legacy card opens its own website session only on confirmation', async () => {
     for (const consent of [false, true]) {
@@ -74,6 +80,8 @@ for (const app of ['qoder', 'qoder-cn']) {
       const context = {
         isQoderAccount: id => id === app,
         toast() {},
+        // 单飞表是 refreshQuota 的一部分，切片里要带上
+        quotaRefreshes: new Map(),
         invoke: async (_, {payload}) => {
           calls.push(payload.action);
           return {ok: false, need_login: true};

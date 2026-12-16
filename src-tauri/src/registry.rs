@@ -74,13 +74,13 @@ pub fn apps() -> Vec<AppDef> {
               "{LOCALAPPDATA}/LenovoSoftstore/Install/WorkBuddy/WorkBuddy.exe",
               "{SYSTEMDRIVE}/LenovoSoftstore/Install/WorkBuddy/WorkBuddy.exe"],
             "", Some(".workbuddy"), false),
-        // WorkBuddy 国际版是**独立的一份安装**，不是国内版的另一张卡。
+        // WorkBuddy AI 是**独立的一份安装**，不是国内版的另一张卡。
         // 两个安装的 exe 只差一个 "AI" 后缀，站点、档案（~/.workbuddy vs ~/.workbuddy-ai）
         // 和登录态文件都各存各的。早先这条 curated 的 exe 和 profile 全抄了国内版，
-        // 真正的国际版安装被自动发现收成第三条 auto-workbuddyai，用户因此看到
-        // 「WorkBuddy 国际版」和「WorkBuddy AI」并存——那是登记错了，不是重复收录。
-        // 现在 exe/profile/lockers 三处都必须只认国际版自己那套（见 lockers() 的 workbuddy-intl）。
-        curated("workbuddy-intl", "WorkBuddy 国际版", "electron",
+        // 真正的 WorkBuddy AI 安装被自动发现收成第三条 auto-workbuddyai，用户因此看到
+        // 两张同名的「WorkBuddy AI」卡并存——那是登记错了，不是重复收录。
+        // 现在 exe/profile/lockers 三处都必须只认 WorkBuddy AI 自己那套（见 lockers() 的 workbuddy-intl）。
+        curated("workbuddy-intl", "WorkBuddy AI", "electron",
             &["{LOCALAPPDATA}/Programs/WorkBuddyAI/WorkBuddyAI.exe",
               "{PROGRAMFILES}/WorkBuddyAI/WorkBuddyAI.exe"],
             "", Some(".workbuddy-ai"), false),
@@ -237,7 +237,11 @@ pub fn apps() -> Vec<AppDef> {
         // 且 userData 在 {APPDATA}\Coze。登录态读得到（分区 localStorage 里的 userId），
         // 没有余额接口——照 MiMo 的规矩只出账号，见 local_quota::LOCAL_STORES 注释。
         // isolatable=false：没实测 --user-data-dir 对这个壳生不生效，按规矩先收 false。
-        curated("coze", "Coze", "electron",
+        // 显示名用中文品牌名「扣子」（2026-12-12 用户要求）：注册表 DisplayName 是
+        // "Coze 1.1.53"，快捷方式是「扣子」，两者指向同一个 Coze.exe。分类器现在按
+        // **产品身份**归并（见 discovery_classifier::classify），卡片显示名取这里的规范名，
+        // 于是版本号不再进卡片、中文名也不会被英文名顶掉。
+        curated("coze", "扣子", "electron",
             &["{LOCALAPPDATA}/Programs/Coze/Coze.exe",
               "{PROGRAMFILES}/Coze/Coze.exe"], "",
             Some("{APPDATA}/Coze"), false),
@@ -338,6 +342,38 @@ pub fn apps() -> Vec<AppDef> {
             &["{LOCALAPPDATA}/Programs/TRAE SOLO CN/TRAE SOLO CN.exe",
               "{PROGRAMFILES}/TRAE SOLO CN/TRAE SOLO CN.exe"], "",
             Some("{APPDATA}/TRAE SOLO CN"), true),
+        // OfficePLUS 的旧开始菜单项可能仍指向旧版本的安装引导程序。
+        // 仅登记独立助手启动器，不接管 Office 登录态。
+        curated("officeplus-agent", "OfficePLUS AI 助手", "plain",
+            &["{LOCALAPPDATA}/OfficePLUSAgent/launcher/OfficePLUS.AgentLauncher.exe"], "", None, false),
+        // 玻尔·科学空间（Bohrium / SciX，深势科技 DP Technology）：Tauri + WebView2 原生客户端，
+        // 不是 Electron（安装目录没有 resources.pak/locales，跑的是 WebView2 的 EBWebView），按 plain 登记。
+        // 2026-12-15 本机实测（装于 D:\Apps\玻尔·科学空间，NSIS 安装包，v0.11.8）：
+        //   - 顶层 `scix-launcher.exe` 只是事务启动器（FileDescription "SciX transactional launcher"）：
+        //     读 `active-version` → `versions\<版本>\scix-version.json` → 校验哈希后拉起真主程序
+        //     `versions\<版本>\scix.exe`（ProductName 才是「玻尔·科学空间」）。所以**启动入口只登记启动器**，
+        //     版本目录不写进 exes（直接跑 scix.exe 绕过了启动器校验，升级换目录还会失配）。
+        //   - 进程认领靠词根：exe_name=scix-launcher.exe → product_root 剥掉 launcher → ["scix"]，
+        //     正好命中真主进程 `scix.exe`（实测有主窗口的那个）；`scix-launcher.exe` 本身命 L1。
+        //   - 登录态（明文 cookie 罐，不是 SQLite/os_crypt）：
+        //       {LOCALAPPDATA}\com.bohrium.scix\.cookies —— JSON 数组，raw_cookie 带
+        //       brmToken / sso-brmToken / sessionId / muse-refresh-token（domain=bohrium.com，2027 年到期）。
+        //     同目录 EBWebView\ 是 WebView2 的 userData；{APPDATA}\com.bohrium.scix 是文档/阅读器/导航的
+        //     sqlite（与登录无关）；~/.bohrium 是 brain.db（会话/工作区）+ skills/plugins。
+        //     换号档案候选以 {LOCALAPPDATA}\com.bohrium.scix 为主（cookie 在那儿）。
+        //   - 安装器默认位置没在安装包外留下证据，候选按 NSIS 常见落点写 ProgramFiles / LOCALAPPDATA Programs 两处；
+        //     本机装在 D 盘，由盘点/快捷方式修复写 exe-overrides（和豆包/妙手/小浣熊同一套路）。
+        //   - 额度直读已接（local_quota::LOCAL_STORES 的 bohrium）：.cookies 里的 brmToken 认人，
+        //     平台接口给「光子」两档汇总（本月套餐 + 额外）+ 会员到期日；换号凭据包只收 .cookies。
+        //   - 不做多开：单实例产品，实测没有 --user-data-dir；BOHR_CONFIG_DIR / BRAIN_DATA_DIR 是
+        //     brain sidecar 的（brain.db/skills），套在 scix.exe 上没验证过，不写进登记表。
+        //   - isolatable=false：未实测多开/--user-data-dir 隔离性，按规矩先收 false。
+        curated("bohrium", "玻尔·科学空间", "plain",
+            &["{PROGRAMFILES}/玻尔·科学空间/scix-launcher.exe",
+              "{LOCALAPPDATA}/Programs/玻尔·科学空间/scix-launcher.exe",
+              "{PROGRAMFILES}/SciX/scix-launcher.exe",
+              "{LOCALAPPDATA}/Programs/SciX/scix-launcher.exe"], "",
+            Some("{LOCALAPPDATA}/com.bohrium.scix|.bohrium"), false),
     ]
 }
 
@@ -371,8 +407,8 @@ pub fn discovered_seen() -> Vec<AppDef> {
 /// 自动条目，跟内置条目抢同一个程序。
 /// 判据是**双键**：① 归一化显示名 + 归一化主 exe 文件名；② 全部 exe 候选解析后的
 /// **绝对路径**（大小写、分隔符归一）。第二把键是给"名字键认不出来"的场景兜底的：
-/// WorkBuddy 国际版（内置显示名归一化 `workbuddy国际版`）对 WorkBuddy AI（快捷方式名
-/// 归一化 `workbuddyai`）靠的是 exe 键 `workbuddyai.exe`；千问办公的启动壳 Launcher.exe
+/// 快捷方式名（"WorkBuddy AI" → `workbuddyai`）与内置显示名未必是同一个写法，
+/// 靠 exe 键 `workbuddyai.exe` 才认得出同一个程序；千问办公的启动壳 Launcher.exe
 /// 文件名太通用、不能按裸文件名全局认领（会误吞别家恰好叫 Launcher.exe 的程序），
 /// 但它落在候选里——按解析后的绝对路径认领，既摘掉快照里的 auto-千问办公，
 /// 又不动别的路径上的同名壳。
@@ -433,40 +469,15 @@ pub(crate) fn adoption_target(
     name: &str,
     exe: &str,
 ) -> Option<String> {
-    let name_key = crate::discover::norm(name);
-    let exe_file = Path::new(exe)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let exe_key = crate::discover::norm(&exe_file);
-    let cli_script = Path::new(exe)
-        .extension()
-        .and_then(|x| x.to_str())
-        .map(|x| matches!(x.to_ascii_lowercase().as_str(), "cmd" | "bat"))
-        .unwrap_or(false);
-    // 先认显示名，再认 exe 文件名；只认本机还没装上的内置条目。
-    // id 兜底只给 CLI：codex / claude 这种盘点名和显示名（Codex CLI）不同；
-    // 不能拿 id 去认桌面版，否则 Claude.exe 会被塞进 Claude Code CLI。
-    if !name_key.is_empty() {
-        if let Some(a) = curated.iter().find(|a| {
-            !installed(a)
-                && (crate::discover::norm(&a.name) == name_key
-                    || (a.kind == "cli"
-                        && cli_script
-                        && crate::discover::norm(&a.id) == name_key))
-        }) {
-            return Some(a.id.clone());
-        }
-    }
-    if !exe_key.is_empty() {
-        if let Some(a) = curated
-            .iter()
-            .find(|a| !installed(a) && crate::discover::norm(&exe_name(a)) == exe_key)
-        {
-            return Some(a.id.clone());
-        }
-    }
-    None
+    use crate::inventory::classifier::{known_match, KnownProduct, ProgramTrace};
+    let trace = ProgramTrace { name: name.into(), path: exe.into(), executable: true, ..Default::default() };
+    let products = curated.iter().map(|a| {
+        let mut exe_names = a.exes.clone();
+        if a.kind == "cli" { exe_names.push(format!("{}.cmd", a.id)); }
+        KnownProduct { id:a.id.clone(), name:a.name.clone(), exe_names }
+    }).collect::<Vec<_>>();
+    let (id, _) = known_match(&trace, &products)?;
+    curated.iter().any(|a| a.id == id && !installed(a)).then_some(id)
 }
 
 fn save_discovered_seen(list: &[AppDef]) {
@@ -492,7 +503,31 @@ pub fn set_discovered(fresh: Vec<AppDef>) {
     let _ = set_discovered_checked(fresh);
 }
 
+/// 历史快照里的这条记录是不是已经被手工适配（内置/手动登记）认领了。
+///
+/// 通用发现的条目（`auto-inventory-`）原来是**无条件**豁免的，理由是"共享宿主的两条
+/// 快捷方式不能因 exe 同名互吞"。可这条豁免也放过了另一种情况：内置产品已经通过
+/// 本机路径覆盖认回了这个 exe（Coze 装在 D 盘就是），历史里那两张 auto 卡却永远摘不掉，
+/// 侧栏就一直挂着"Coze 1.1.53"和「扣子」两张指向同一个 exe 的卡（2026-12-12 用户报的）。
+///
+/// 现在 auto 条目按**绝对路径或显示名**认领（不看裸 exe 文件名）：共享宿主上没有任何
+/// 内置产品认领那个路径时，两条入口照旧各自留着；一旦内置产品接管了这个 exe，
+/// 历史里的重复卡就跟着退出——与 `merge_extra_apps` 对非 auto 条目的判据保持一致。
+fn claimed_history_entry(claimed: &std::collections::HashSet<String>, a: &AppDef) -> bool {
+    if a.id.starts_with("auto-inventory-") {
+        return claimed.contains(&crate::discover::norm(&a.name))
+            || a.exes.first().is_some_and(|x| claimed.contains(&crate::discover::norm_path(x)));
+    }
+    claimed.contains(&crate::discover::norm(&exe_name(a)))
+        || a.exes.first().is_some_and(|x| claimed.contains(&crate::discover::norm_path(x)))
+}
+
 pub(crate) fn set_discovered_checked(fresh: Vec<AppDef>) -> Result<(), String> {
+    reconcile_discovered(fresh, &Default::default())
+}
+
+// 一次合并本轮收录、人工排除与历史记录，只写一次配置。
+pub(crate) fn reconcile_discovered(fresh: Vec<AppDef>, rejected: &std::collections::HashSet<String>) -> Result<(), String> {
     let now = now_secs();
     // 手工适配已认领的 exe（主文件名或解析后的绝对路径）：历史快照里撞上的条目不再保留。
     // 这种条目本来就被 all_apps_raw 的同名去重遮蔽（界面上看不见），留着只会在 config 里堆僵尸——
@@ -502,19 +537,9 @@ pub(crate) fn set_discovered_checked(fresh: Vec<AppDef>) -> Result<(), String> {
     // 主文件名按 norm 比、绝对路径按归一化（大小写/分隔符）比；不按显示名，
     // 同名不同 exe 的程序（便携版等）是两个东西，别误删。
     let claimed = local_claimed_names();
-    let claimed_entry = |a: &AppDef| -> bool {
-        if a.id.starts_with("auto-inventory-") { return false; }
-        if claimed.contains(&crate::discover::norm(&exe_name(a))) {
-            return true;
-        }
-        match a.exes.first() {
-            Some(x) => claimed.contains(&crate::discover::norm_path(x)),
-            None => false,
-        }
-    };
     let mut prev: std::collections::HashMap<String, AppDef> = discovered_seen()
         .into_iter()
-        .filter(|a| !claimed_entry(a))
+        .filter(|a| !rejected.contains(&a.id) && !claimed_history_entry(&claimed, a))
         .map(|a| {
             let key = discovery_history_key(&a);
             (key, a)
@@ -544,6 +569,8 @@ pub(crate) fn set_discovered_checked(fresh: Vec<AppDef>) -> Result<(), String> {
         Err(p) => p.into_inner(),
     };
     *g = out;
+    drop(g);
+    crate::appcache::invalidate();
     Ok(())
 }
 
@@ -648,16 +675,17 @@ pub fn custom_id(name: &str) -> String {
 
 /// 按可执行文件同目录的特征判断能不能用 --user-data-dir 多开
 pub fn make_custom(name: &str, exe: &str) -> AppDef {
-    let chromium = crate::discover::is_chromium(std::path::Path::new(exe));
+    let cli = Path::new(exe).extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let chromium = !cli && crate::discover::is_chromium(Path::new(exe));
     AppDef {
         id: custom_id(name),
         name: name.to_string(),
-        kind: if chromium { "electron" } else { "plain" }.to_string(),
+        kind: if cli { "cli" } else if chromium { "electron" } else { "plain" }.to_string(),
         exes: vec![exe.to_string()],
         env: String::new(),
         discovered: false,
         isolatable: crate::discover::can_auto_isolate(name, exe, chromium),
-        profile: if crate::discover::is_xiaoai(name, exe) {
+        profile: if cli || crate::discover::is_xiaoai(name, exe) {
             None
         } else {
             crate::discover::detect_profile(name)
@@ -667,7 +695,7 @@ pub fn make_custom(name: &str, exe: &str) -> AppDef {
     }
 }
 
-pub fn save_custom(def: &AppDef) {
+pub fn save_custom(def: &AppDef) -> Result<(), String> {
     let mut cfg = load_config();
     let mut list = cfg
         .get("custom_apps")
@@ -684,7 +712,7 @@ pub fn save_custom(def: &AppDef) {
         "isolatable": def.isolatable, "profile": def.profile,
     }));
     cfg["custom_apps"] = json!(list);
-    save_config(&cfg);
+    save_config_checked(&cfg)
 }
 
 /// 只从列表里摘掉，账号目录与实例档案一律不动
@@ -759,7 +787,8 @@ fn merge_extra_apps(
             .first()
             .map(|x| taken.contains(&crate::discover::norm_path(x)))
             .unwrap_or(false);
-        if !path_hit && taken.insert(exe_name(&d).to_lowercase()) {
+        let filename = exe_name(&d).to_lowercase();
+        if !path_hit && (crate::discover::generic_exe(&filename) || taken.insert(filename)) {
             out.push(d);
         }
     }
@@ -933,8 +962,8 @@ pub(crate) fn worth_showing(a: &AppDef) -> bool {
     if a.discovered {
         return true;
     }
-    if resolve_exe(a).is_some() {
-        return true;
+    if let Some(path) = resolve_exe(a) {
+        if a.id != "github-copilot" || has_copilot(&path) { return true; }
     }
     if std::fs::read_dir(instances_dir(&a.id))
         .map(|rd| {
@@ -993,6 +1022,7 @@ pub fn short_name(app_id: &str) -> &'static str {
         // 2026-10-16 补齐的那批：首字母会撞（T/C/Q 各三家），所以都留两三个字母
         "antigravity" => "AG",
         "coze" => "CZ",
+        "bohrium" => "玻尔",
         "raccoon" => "小浣熊",
         "cursor" => "CU",
         "kiro" => "KI",
@@ -1155,12 +1185,21 @@ fn resolve_exe_uncached(app: &AppDef) -> Option<PathBuf> {
     Some(newest_update(&base).unwrap_or(base))
 }
 
+// 路径覆盖和历史启动入口都要过同一个检查，避免修好了主程序却仍启动旧宿主。
+pub(crate) fn wrong_host(id: &str, path: &Path) -> bool {
+    let leaf = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    matches!((id, leaf.as_str()),
+        ("codex-desktop", "firefox.exe" | "chrome.exe" | "msedge.exe" | "brave.exe" | "opera.exe")
+        | ("workbuddy", "workbuddysharetarget.exe"))
+}
+
 fn select_exe(app: &AppDef, saved: Option<&Path>, registered: &impl Fn(&Path) -> bool) -> Option<PathBuf> {
     // 本机修过的路径优先：内置候选写的是官方默认位置，换台机器/换安装盘后
     // 由盘点或手动添加写一条覆盖，不必去改共享的内置清单。
     let mut saved_pattern = None;
     let mut saved_fallback = None;
-    if let Some(exe) = saved {
+    // 旧扫描可能仅凭快捷方式标题认领了浏览器或分享组件。保留原配置供回退。
+    if let Some(exe) = saved.filter(|p| !wrong_host(&app.id, p)) {
         let store = exe.ancestors().find(|dir| dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("WindowsApps")));
         if let Some(root) = store.filter(|_| app.id == "codex-desktop") {
             if let Some(package) = codex_package_for_exe(root, exe).filter(|_| exe.is_file()) {
@@ -1282,7 +1321,78 @@ pub(crate) fn set_exe_override_checked(app_id: &str, exe: &str) -> Result<(), St
     Ok(())
 }
 
-fn invalidate_app_paths() {
+// 扩展可能随当前 VS Code 内置，也可能由用户安装。只读清单和入口，
+// 不启动编辑器，不读取账号，不把旧版本目录或 PATH 中的 copilot-shim 当作证明。
+fn copilot_manifest(dir: &Path) -> bool {
+    let manifest = dir.join("package.json");
+    if !fs::metadata(&manifest).is_ok_and(|m| m.is_file() && m.len() <= 4 * 1024 * 1024) { return false; }
+    let Some(data) = fs::read(manifest).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return false };
+    if !data["publisher"].as_str().is_some_and(|p| p.eq_ignore_ascii_case("github"))
+        || !matches!(data["name"].as_str(), Some("copilot" | "copilot-chat")) { return false; }
+    let Some(main) = data["main"].as_str().filter(|m| !m.is_empty()) else { return false };
+    if !Path::new(main).components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+        return false;
+    }
+    dir.join(main).is_file() || dir.join(format!("{main}.js")).is_file()
+}
+
+fn detect_copilot(code: &Path, user_extensions: &Path) -> bool {
+    let Some(root) = code.parent() else { return false; };
+    if !code.file_name().is_some_and(|s| s.eq_ignore_ascii_case("Code.exe")) { return false; }
+    let layout = fs::read_to_string(root.join("Code.VisualElementsManifest.xml")).unwrap_or_default();
+    let version = layout.split_whitespace().find_map(|s| s.strip_prefix("Square150x150Logo=\""))
+        .and_then(|s| s.split_once(['\\','/']))
+        .map(|(dir, _)| dir).filter(|s| (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let bundled = version.map_or_else(|| root.to_owned(), |dir| root.join(dir)).join("resources/app/extensions");
+    if ["copilot","github.copilot","github.copilot-chat"].iter().any(|n| copilot_manifest(&bundled.join(n))) {
+        return true;
+    }
+    let obsolete = fs::read(user_extensions.join(".obsolete")).ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+    let Ok(entries) = fs::read_dir(user_extensions) else { return false };
+    entries.flatten().take(2048).any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        name.starts_with("github.copilot-") && obsolete[&name] != true && copilot_manifest(&entry.path())
+    })
+}
+
+static COPILOT_CACHE: OnceLock<Mutex<Option<(PathBuf, Instant, bool)>>> = OnceLock::new();
+pub(crate) fn has_copilot(code: &Path) -> bool {
+    let mut cache = COPILOT_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, at, found)) = cache.as_ref() {
+        if path == code && at.elapsed() < RESOLVE_TTL { return *found; }
+    }
+    let found = detect_copilot(code, &home().join(".vscode/extensions"));
+    *cache = Some((code.to_owned(), Instant::now(), found));
+    found
+}
+
+#[test]
+fn copilot_needs_current_github_extension_and_real_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let code = root.join("Code.exe");
+    let user = root.join("extensions");
+    let pkg = root.join("b0a88f1ae0/resources/app/extensions/copilot");
+    fs::create_dir_all(pkg.join("dist")).unwrap();
+    fs::write(&code, b"x").unwrap();
+    let manifest = root.join("Code.VisualElementsManifest.xml");
+    fs::write(&manifest, r#"<VisualElements ShowNameOnSquare150x150Logo="on" Square150x150Logo="b0a88f1ae0\resources\a.png" />"#).unwrap();
+    fs::write(pkg.join("package.json"), br#"{"publisher":"GitHub","name":"copilot-chat","main":"./dist/extension"}"#).unwrap();
+    assert!(!detect_copilot(&code, &user));
+    fs::write(pkg.join("dist/extension.js"), b"x").unwrap();
+    assert!(detect_copilot(&code, &user));
+    fs::write(&manifest, r#"<VisualElements Square150x150Logo="c0ffee1234\resources\a.png" />"#).unwrap();
+    assert!(!detect_copilot(&code, &user));
+    fs::create_dir(&user).unwrap();
+    fs::rename(&pkg, user.join("github.copilot-chat-1.2")).unwrap();
+    assert!(detect_copilot(&code, &user));
+    fs::write(user.join(".obsolete"), br#"{"github.copilot-chat-1.2":true}"#).unwrap();
+    assert!(!detect_copilot(&code, &user));
+}
+
+pub(crate) fn invalidate_app_paths() {
+    if let Some(cache) = COPILOT_CACHE.get() { *cache.lock().unwrap_or_else(|e| e.into_inner()) = None; }
     if let Some(cache) = RESOLVE_CACHE.get() {
         cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
@@ -1316,19 +1426,13 @@ pub fn clear_exe_override(app_id: &str) {
 
 /// 盘点/快捷方式找回一个 exe：如果它对应某个本机还没装上的内置产品，
 /// 就写成该产品的本机路径覆盖，返回内置 id；否则返回 None 交给调用方登记成自定义程序。
-pub fn adopt_exe_for_candidate(name: &str, exe: &str) -> Option<String> {
-    // 先保留已有自定义条目的 id、账号与档案设置，只修它已经失效的启动路径。
-    let target = adoption_target(&custom_apps(), &|a| resolve_exe(a).is_some(), name, exe)
-        .or_else(|| adoption_target(&apps(), &|a| resolve_exe(a).is_some(), name, exe))?;
-    set_exe_override(&target, exe);
-    Some(target)
-}
-
-pub fn adopt_discovered(d: &AppDef) -> Option<String> {
-    // 通用候选的产品关联必须由完整分类证据决定，不能退回裸 exe 名吸收共享宿主。
-    if d.id.starts_with("auto-inventory-") { return None; }
-    let exe = d.exes.first()?;
-    adopt_exe_for_candidate(&d.name, exe)
+pub fn adopt_exe_for_candidate(name: &str, exe: &str) -> Result<Option<String>, String> {
+    let all: Vec<_> = custom_apps().into_iter().chain(apps()).collect();
+    let Some(target) = adoption_target(&all, &|a| resolve_exe(a).is_some(), name, exe) else {
+        return Ok(None);
+    };
+    set_exe_override_checked(&target, exe)?;
+    Ok(Some(target))
 }
 
 /// MSIX 的启动身份独立于版本目录。由 Windows 激活已注册主应用，
@@ -1782,6 +1886,8 @@ pub fn has_login_data(dir: &Path) -> bool {
         || dir.join("mobile_address.json").is_file()
         || dir.join("agent").join("config").join("auth.json").is_file()
         || dir.join(".box-agent").join("config").join("auth.json").is_file()
+        // 玻尔·科学空间：明文 cookie 罐就在档案根下（brmToken 在里面）
+        || dir.join(".cookies").is_file()
         || (dir.join("Local State").is_file()
             && dir.join("User").join("globalStorage").join("state.vscdb").is_file())
         || minimax_credential_files(dir).next().is_some()
@@ -1848,8 +1954,23 @@ pub fn auth_pack_files(app_id: &str) -> &'static [&'static str] {
         "workbuddy-intl" => &[
             "{LOCALAPPDATA}/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info",
         ],
-        // TRAE CN 故意不做：它的秘密都在 User/globalStorage/state.vscdb 那个 868 KB 的
-        // SQLite 里，登录只是其中一小块，整份换会把对话、插件、设置一起换走。
+        // TRAE CN：登录态在 User/globalStorage/storage.json 的 iCubeAuthInfo://icube.cloudide
+        // （byteCrypto 静态密钥，不绑机器）。只收这一个文件——state.vscdb 那个 868 KB 的
+        // SQLite 里登录只是其中一小块，整份换会把对话、插件、设置一起换走，故不入包。
+        // 收包让"按卡刷新额度/签到"成为可能：本机此刻登着别的号也读得到这个号自己的数。
+        "traework-cn" => &["User/globalStorage/storage.json"],
+        // 玻尔·科学空间：登录态就是档案根下那个明文 cookie 罐（brmToken 是 RS256 JWT）。
+        // 只收 .cookies 这一个文件——EBWebView（WebView2 的 userData）、brain.db、阅读器库
+        // 都与"登的是谁"无关，整份收进去只会让包里带上图纸、文献与聊天记录。
+        "bohrium" => &[".cookies"],
+        // 2026-12-17 官方登录（浏览器）新增四家：登录包就是客户端自己那份登录文件，
+        // 之后按卡刷新额度 / 换号都认这一个条目。
+        // 商汤小浣熊：明文 JWT 落在 <档案>/agent/config/auth.json（profile-overrides 可搬走档案）。
+        "raccoon" => &["agent/config/auth.json"],
+        // 妙手 CatPaw：明文 accessToken 落在 <档案>/auth.json。
+        "catpaw" => &["auth.json"],
+        // AStudio：网页会话 + 模型凭据落在 <档案>/astron-session.json。
+        "astudio" => &["astron-session.json"],
         _ => &[],
     }
 }
@@ -1869,7 +1990,12 @@ pub fn auth_pack_path(app_id: &str, entry: &str) -> Option<PathBuf> {    let e =
     Some(dir.join(e))
 }
 
-/// 这个产品能不能一键换号（登记表里有文件、且路径解析得出来）
+/// 这个产品能不能一键换号（登记表里有文件、且路径解析得出来）。
+/// TRAE CN 也走这条路（2026-12-14 用户要求「切换账号」）：它的 storage.json 是全机一份，
+/// 写回默认档案再重启默认窗口，就等于"默认客户端换成了这个号"；多开窗口各用各的档案，
+/// 不受影响（`auth_switch` 只结束默认窗口那批进程）。
+/// 玻尔·科学空间同理：登录态是档案根下那个明文 `.cookies`，换号＝把另一个号的罐子写回去
+/// 再重开客户端（它是单实例产品，没有多开窗口要照顾）。
 pub fn auth_switch_ok(app_id: &str) -> bool {
     auth_pack_files(app_id)
         .iter()
@@ -1908,8 +2034,8 @@ pub fn lockers(app_id: &str) -> &'static [&'static str] {
         "qoder-cn" | "qoder-cn-ide" => &["qoder cn.exe", "qoder-cn.exe", "qoder cn ide.exe"],
         "codex" => &["chatgpt.exe", "codex.exe"],
         "workbuddy" => &["workbuddy.exe"],
-        // 国际版是另一个 exe（WorkBuddyAI.exe）：绝不能把国内版的 workbuddy.exe 算成
-        // 国际版的占用者——Qoder 系就踩过这个坑（CN 开着就永远换不动国际版）。
+        // WorkBuddy AI 是另一个 exe（WorkBuddyAI.exe）：绝不能把国内版的 workbuddy.exe 算成
+        // WorkBuddy AI 的占用者——Qoder 系就踩过这个坑（CN 开着就永远换不动 WorkBuddy AI）。
         "workbuddy-intl" => &["workbuddyai.exe"],
         "astudio" => &["astudio.exe"],
         "minimax" => &["minimax code.exe", "minimax.exe"],
@@ -1929,6 +2055,9 @@ pub fn lockers(app_id: &str) -> &'static [&'static str] {
         // 豆包：主进程和它自己拉起的渲染/GPU/工具进程都叫 Doubao.exe（Chromium 那套
         // --type=xxx 子进程同名），所以只认这一个名字就够。
         "doubao" => &["doubao.exe"],
+        // 玻尔·科学空间：真主进程 scix.exe（启动器 scix-launcher.exe 是短命的），
+        // 另有随包的原生助手 bohr.exe / brain-node.exe（brain sidecar）。
+        "bohrium" => &["scix.exe", "scix-launcher.exe", "bohr.exe", "brain-node.exe"],
         _ => &[],
     }
 }
@@ -2285,6 +2414,32 @@ mod tests {
         assert_ne!(discovery_history_key(&merged[0]), discovery_history_key(&merged[1]));
     }
 
+    /// 内置产品已经认回本机 exe 之后，历史里指向同一个 exe 的通用条目要跟着退出。
+    /// 原来的实现给 `auto-inventory-` 开了无条件豁免，于是 Coze 装在 D 盘时，
+    /// "Coze 1.1.53" 和「扣子」两张 auto 卡永远摘不掉（2026-12-12 用户报的重复卡）。
+    /// 豁免本身要留着：共享宿主上没有任何内置产品认领时，两条入口必须各自留着。
+    #[test]
+    fn auto_inventory_history_is_claimed_once_the_curated_entry_adopts_that_exe() {
+        let exe = r"D:\Apps\Coze\Coze.exe";
+        let claimed = std::collections::HashSet::from([
+            crate::discover::norm_path(exe),
+            crate::discover::norm("扣子"),
+        ]);
+        assert!(claimed_history_entry(&claimed, &fake_app("auto-inventory-7ab3", "Coze 1.1.53", exe, true)), "同一路径的旧卡该被认领");
+        assert!(claimed_history_entry(&claimed, &fake_app("auto-inventory-eeb7", "扣子", exe, true)), "名字命中的旧卡也该被认领");
+        // 共享宿主：内置产品没认领这个路径时，两条入口照旧都留着
+        let host = r"C:\Program Files\MI\HyperConnect\hyperConnect.exe";
+        assert!(!claimed_history_entry(&claimed, &fake_app("auto-inventory-x", "小米互联服务", host, true)));
+        assert!(!claimed_history_entry(&claimed, &fake_app("auto-inventory-y", "超级小爱", host, true)));
+    }
+
+    /// 内置条目显示名改用中文品牌名之后，额度/账号页的文案要跟着变（同一份真值）。
+    #[test]
+    fn coze_uses_chinese_brand_name_as_its_canonical_name() {
+        let app = apps().into_iter().find(|a| a.id == "coze").expect("coze 该在登记表里");
+        assert_eq!(app.name, "扣子", "显示名该是中文品牌名，注册表那个带版本号的名字不能进卡片");
+    }
+
     fn store_fixture(root: &Path, full_name: &str, seconds: u64) -> PathBuf {
         let package = root.join(full_name);
         let app = package.join("app");
@@ -2394,6 +2549,18 @@ mod tests {
     }
 
     /// 新 exe 优先收进本机没装上的内置条目，而不是再造一张重复卡。
+    #[test]
+    fn false_shortcut_names_cannot_override_known_programs() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (id, name, wrong) in [("codex-desktop","ChatGPT","firefox.exe"),("workbuddy","WorkBuddy","WorkBuddyShareTarget.exe")] {
+            let exe = tmp.path().join(wrong);
+            fs::write(&exe, b"x").unwrap();
+            let app = fake_app(id, name, &format!("{name}.exe"), false);
+            assert_eq!(select_exe(&app, Some(&exe), &|_| true), None);
+            assert_eq!(adoption_target(&[app], &|_| false, name, exe.to_str().unwrap()), None);
+        }
+    }
+
     #[test]
     fn uninstalled_curated_adopts_matching_candidate() {
         let app = fake_app(
@@ -2976,8 +3143,8 @@ mod tests {
     /// 结果"强制换号"杀不掉真正的占用者，rename 照样拒绝访问。
     /// 反过来也不能串：qoder 和 qoder-cn 共用一张名单时，给国际版换号会把正在跑的
     /// 12 个 `qoder cn.exe` 全列成占用者——CN 开着就永远换不动国际版。
-    /// WorkBuddy 与国内版/国际版也不能互串：国际版的 exe 是 WorkBuddyAI.exe，
-    /// **绝不能把国内版的 WorkBuddy.exe 算成国际版的占用者**（这条 curated 早先整条
+    /// WorkBuddy 与国内版/WorkBuddy AI 也不能互串：WorkBuddy AI 的 exe 是 WorkBuddyAI.exe，
+    /// **绝不能把国内版的 WorkBuddy.exe 算成 WorkBuddy AI 的占用者**（这条 curated 早先整条
     /// 抄了国内版，就是这个坑的档案版；现在三处——exes / profile / lockers——全部拆开）。
     /// 新登记的四家（qwenwork/dsh/marvis/xiaomi-mimo）也各自只认自家 exe。
     #[test]
@@ -3022,13 +3189,13 @@ mod tests {
         }
         let d = profile_dir("xiaomi-mimo").expect("xiaomi-mimo 该有档案目录");
         assert_eq!(d, PathBuf::from(&ad).join("Xiaomi MiMo"), "实际：{d:?}");
-        // 国际版档案解析到 .workbuddy-ai，和国内版 .workbuddy 不撞车
+        // WorkBuddy AI 档案解析到 .workbuddy-ai，和国内版 .workbuddy 不撞车
         assert_eq!(profile_dir("workbuddy-intl").as_deref(), Some(home().join(".workbuddy-ai").as_path()));
         assert_eq!(profile_dir("workbuddy").as_deref(), Some(home().join(".workbuddy").as_path()));
     }
 
-    /// WorkBuddy 国内版与国际版的占用者名单互不越界：
-    /// 国际版换号绝不能把国内版的 WorkBuddy.exe 列成占用者（反之亦然）。
+    /// WorkBuddy 国内版与 WorkBuddy AI 的占用者名单互不越界：
+    /// WorkBuddy AI 换号绝不能把国内版的 WorkBuddy.exe 列成占用者（反之亦然）。
     #[test]
     fn workbuddy_intl_does_not_claim_domestic_exe_as_locker() {
         let intl = lockers("workbuddy-intl");
@@ -3036,7 +3203,7 @@ mod tests {
         assert!(!intl.contains(&"workbuddy.exe"), "workbuddy-intl 不该把国内版进程算成占用者：{intl:?}");
         let dom = lockers("workbuddy");
         assert!(dom.contains(&"workbuddy.exe"), "workbuddy 该认自己的 exe：{dom:?}");
-        assert!(!dom.contains(&"workbuddyai.exe"), "workbuddy 不该把国际版进程算成占用者：{dom:?}");
+        assert!(!dom.contains(&"workbuddyai.exe"), "workbuddy 不该把 WorkBuddy AI 进程算成占用者：{dom:?}");
     }
 
     /// 新登记的四家（qwenwork/dsh/marvis/xiaomi-mimo）各自只认自家 exe，互不越界；
@@ -3061,17 +3228,17 @@ mod tests {
         }
     }
 
-    /// WorkBuddy 国际版与国内版的档案目录不共用：
+    /// WorkBuddy AI与国内版的档案目录不共用：
     /// 早先 workbuddy-intl 的 profile 整条抄了国内版的 .workbuddy，于是两张卡
     /// 指向同一份档案，自动发现又把真正的 .workbuddy-ai 收成 auto-workbuddyai，
     /// 用户因此看到"两条 WorkBuddy"。这条钉死判据：两者 profile 不同、
-    /// 国际版的档案目录就是 .workbuddy-ai（账号用户目录 示例用户 B 确实在它下面）。
+    /// WorkBuddy AI 的档案目录就是 .workbuddy-ai（账号用户目录 示例用户 B 确实在它下面）。
     #[test]
     fn workbuddy_intl_and_domestic_have_separate_profiles() {
         let dom = app_def("workbuddy").expect("workbuddy 该在 curated 里");
         let intl = app_def("workbuddy-intl").expect("workbuddy-intl 该在 curated 里");
         assert_eq!(dom.profile.as_deref(), Some(".workbuddy"));
-        assert_eq!(intl.profile.as_deref(), Some(".workbuddy-ai"), "国际版该指自己的档案");
+        assert_eq!(intl.profile.as_deref(), Some(".workbuddy-ai"), "WorkBuddy AI 该指自己的档案");
         // 两者档案目录归一化后不能相同（不共用）
         let k = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
         assert_ne!(k(dom.profile.as_deref().unwrap()), k(intl.profile.as_deref().unwrap()));
@@ -3081,7 +3248,7 @@ mod tests {
         // claimed_profile_dirs 必须同时认下两个目录（发现条目不能抢任何一个）
         let claimed = claimed_profile_dirs();
         assert!(claimed.iter().any(|p| p.ends_with("/.workbuddy")), "国内版档案该被认领");
-        assert!(claimed.iter().any(|p| p.ends_with("/.workbuddy-ai")), "国际版档案该被认领");
+        assert!(claimed.iter().any(|p| p.ends_with("/.workbuddy-ai")), "WorkBuddy AI 档案该被认领");
     }
 }
 
@@ -3164,5 +3331,37 @@ mod msix_tests {
         assert_eq!(profile_override_in(&file, "gone"), None);
         assert_eq!(profile_override_in(&file, "rel"), None);
         assert_eq!(profile_override_in(&file, "unregistered"), None);
+    }
+
+    /// 玻尔·科学空间（bohrium / SciX，2026-12-15 收录）：
+    /// - 原生 WebView2 壳，按 plain 登记、不可多开；
+    /// - 启动入口只认顶层启动器 scix-launcher.exe（真主程序在 versions\<版本>\scix.exe，
+    ///   由启动器按 active-version 校验后拉起），词根剥掉 launcher 后正好是 "scix"，
+    ///   能认领正在跑的主进程 scix.exe；
+    /// - 登录 cookie 罐在 {LOCALAPPDATA}\com.bohrium.scix\.cookies，档案首选就是它。
+    #[test]
+    fn bohrium_is_curated_plain_and_launches_through_its_launcher() {
+        let def = app_def("bohrium").expect("玻尔·科学空间必须在内置登记表里");
+        assert_eq!(def.name, "玻尔·科学空间");
+        assert_eq!(def.kind, "plain");
+        assert!(!def.discovered && !def.isolatable);
+        assert_eq!(exe_name(&def).to_lowercase(), "scix-launcher.exe");
+        assert!(def.exes.iter().all(|p| p.ends_with("scix-launcher.exe")), "不得把 versions 里的主程序登记成启动入口：{:?}", def.exes);
+        // 词根认领（procs::product_root 剥掉 launcher 后是 "scix"）由 procs 侧的单测守，
+        // 这里只钉住登记表这边的契约：主文件名必须就是启动器。
+        assert_eq!(short_name("bohrium"), "玻尔");
+        let lock = lockers("bohrium");
+        assert!(lock.contains(&"scix.exe") && lock.contains(&"scix-launcher.exe"));
+        let spec = def.profile.expect("应登记档案候选");
+        assert!(spec.split('|').next().unwrap().contains("com.bohrium.scix"), "首选档案应是登录 cookie 所在目录：{spec}");
+        // 档案解析不依赖本机有没有装：两个候选都不存在时也落到首选 com.bohrium.scix
+        let first = one_profile(spec.split('|').next().unwrap());
+        assert!(first.to_string_lossy().to_lowercase().ends_with("com.bohrium.scix"));
+        // 登录态就一个文件：换号凭据包只收 .cookies（EBWebView / brain.db / 阅读器库都不进包）
+        assert_eq!(auth_pack_files("bohrium"), &[".cookies"]);
+        assert!(auth_switch_ok("bohrium"), "本机 .cookies 在 → 必须给得出「切换账号」");
+        // 额度直读登记（local_quota::LOCAL_STORES）与内置登记表必须同时存在，
+        // 只收程序不接直读的话，卡片上永远是"读不到登录态"
+        assert!(crate::local_quota::store_for("bohrium").is_some(), "bohrium 没接额度直读");
     }
 }

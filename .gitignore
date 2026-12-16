@@ -63,3 +63,7 @@ release-private/
 
 # Playwright 运行产物
 test-results/
+
+# 本地临时产物与交付物目录（不进版本库、不进公开源码包）
+_scratch/
+output/

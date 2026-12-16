@@ -20,6 +20,20 @@
     return { date, dateOnly, clock: `${pad(h)}:${pad(m)}:${pad(s)}` };
   }
 
+  function localDateTime(value) {
+    if (value == null || value === '') return '';
+    const numeric = Number(value);
+    const date = Number.isFinite(numeric) ? new Date(numeric < 1e12 ? numeric * 1000 : numeric) : new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    return `${localDay(date)} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
+  function rowStatus(dayOffset, expired, resettable) {
+    const verb = resettable ? '重置' : '过期';
+    if (expired) return dayOffset === -1 ? `昨天已${verb}` : `今天已${verb}`;
+    return dayOffset === 0 ? `今天将${verb}` : `${dayOffset} 天后${verb}`;
+  }
+
   function expiryGroup(dayOffset, expired) {
     if (expired) return dayOffset < 0 ? 'yesterday' : 'expired-today';
     if (dayOffset === 0) return 'today';
@@ -111,6 +125,75 @@
       } else if (!useAccountSummary) {
         add(quota, '积分', '积分', { summary: true });
       }
+      // ChatGPT (codex-desktop) 把 5 小时 / 每周额度窗口存在 chatgpt_quota.windows，
+      // 订阅截止日存在 chatgpt_auth.subscription_active_until，不走 instance.quota。
+      const chatgptQuota = instance.chatgpt_quota || instance.chatgpt_auth?.quota;
+      const chatgptAuth = instance.chatgpt_auth || {};
+      const chatgptAccountId = chatgptAuth.account_id || quota.user_id || '';
+      const chatgptFresh = chatgptQuota?.state === 'live';
+      for (const win of chatgptQuota?.windows || []) {
+        const expiresAt = localDateTime(win.reset_at);
+        const end = expiry(expiresAt);
+        if (!end) continue;
+        const dayOffset = dayNumber(end.date) - today;
+        if (dayOffset < -1 || dayOffset > warnDays) continue;
+        let used = number(win.used_percent);
+        let remaining = number(win.remaining_percent);
+        if (remaining == null && used != null) remaining = 100 - used;
+        if (used == null && remaining != null) used = 100 - remaining;
+        if (remaining == null) continue;
+        remaining = Math.max(0, Math.min(100, remaining));
+        used = Math.max(0, Math.min(100, used ?? (100 - remaining)));
+        const type = win.label === '5 小时' ? '5 小时限额'
+          : win.label === '每周' ? '每周限额'
+          : (win.label || (win.id === 'weekly' ? '每周限额' : win.id === '5h' ? '5 小时限额' : '使用限额'));
+        const identity = ['chatgpt-window', win.id || type, expiresAt];
+        const key = JSON.stringify([instance.app, chatgptAccountId || instance.name, identity]);
+        const altKey = chatgptAccountId ? JSON.stringify([instance.app, instance.name, identity]) : null;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const expired = end.date.getTime() <= now.getTime();
+        rows.push({
+          key, altKey, appId: instance.app, app: names.get(instance.app) || instance.app,
+          account: instance.name, type, label: type, resourceId: '',
+          group: expiryGroup(dayOffset, expired), dayOffset, expired, fresh: chatgptFresh, summary: false,
+          resettable: true,
+          status: rowStatus(dayOffset, expired, true),
+          expires: expiresAt, expiresTime: end.date.getTime(),
+          date: localDay(end.date), clock: end.clock, dateOnly: false,
+          used, total: 100, usageEstimated: false,
+          amount: remaining, amountKind: 'remaining', snapshot: null, unit: '%',
+          manual: false, estimated: false,
+        });
+      }
+      if (chatgptAuth.mode === 'chatgpt' && chatgptAuth.has_auth && chatgptAuth.subscription_active_until) {
+        const subExpires = localDateTime(chatgptAuth.subscription_active_until);
+        const end = expiry(subExpires);
+        if (end) {
+          const dayOffset = dayNumber(end.date) - today;
+          if (dayOffset >= -1 && dayOffset <= warnDays) {
+            const identity = ['chatgpt-subscription', subExpires];
+            const key = JSON.stringify([instance.app, chatgptAccountId || instance.name, identity]);
+            const altKey = chatgptAccountId ? JSON.stringify([instance.app, instance.name, identity]) : null;
+            if (!seen.has(key)) {
+              seen.add(key);
+              const expired = end.date.getTime() <= now.getTime();
+              rows.push({
+                key, altKey, appId: instance.app, app: names.get(instance.app) || instance.app,
+                account: instance.name, type: '本期订阅', label: '本期订阅', resourceId: '',
+                group: expiryGroup(dayOffset, expired), dayOffset, expired, fresh: true, summary: false,
+                subscription: true,
+                status: rowStatus(dayOffset, expired, false),
+                expires: subExpires, expiresTime: end.date.getTime(),
+                date: localDay(end.date), clock: end.clock, dateOnly: false,
+                used: null, total: null, usageEstimated: false,
+                amount: null, amountKind: 'unknown', snapshot: null, unit: '',
+                manual: false, estimated: false,
+              });
+            }
+          }
+        }
+      }
     }
     // 订阅套餐（百炼 Token Plan / 龙猫 Token 资源包）：和账号额度一起进同一个徽章与弹窗。
     // 数据来自 state.plans（plans.rs），这里只负责摊成同一种行——
@@ -162,14 +245,20 @@
       || a.app.localeCompare(b.app) || a.account.localeCompare(b.account) || a.key.localeCompare(b.key));
   }
 
-  function countdownText(expiresTime, now = Date.now()) {
+  function countdownText(expiresTime, now = Date.now(), resettable = false) {
     const remaining = expiresTime - now;
     if (remaining <= 0 || remaining > 48 * 60 * 60 * 1000) return null;
     const seconds = Math.ceil(remaining / 1000);
-    return `${Math.floor(seconds / 3600)}小时${Math.floor(seconds % 3600 / 60)}分${seconds % 60}秒后过期`;
+    return `${Math.floor(seconds / 3600)}小时${Math.floor(seconds % 3600 / 60)}分${seconds % 60}秒后${resettable ? '重置' : '过期'}`;
   }
 
   function usageLine(row, el) {
+    if (row.subscription) {
+      return el('div', { class: 'expiry-usage' },
+        el('span', { class: 'expiry-remaining' }, '订阅有效期截至'),
+        el('time', { class: 'expiry-when', title: row.expires, dateTime: `${row.date}T${row.clock}` },
+          `${row.date.slice(5)} ${row.clock}`));
+    }
     const value = n => n == null ? '—' : format(n);
     return el('div', { class: 'expiry-usage' },
       el('span', { class: 'expiry-used' }, '已使用 ',
@@ -284,7 +373,7 @@
         return;
       }
       for (const { row, node } of countdownNodes) {
-        const label = countdownText(row.expiresTime, now.getTime()) ?? row.status;
+        const label = countdownText(row.expiresTime, now.getTime(), row.resettable) ?? row.status;
         if (node.textContent !== label) node.textContent = label;
       }
     }
@@ -352,8 +441,8 @@
         const dateNote = row.manual ? '手动日期' : row.estimated ? '推算日期' : '';
         const extra = [row.summary ? '汇总记录' : '', dateNote, row.usageEstimated ? '已用为推算值' : '', !row.fresh ? '数据待刷新' : '',
           row.gone ? '厂商已不再返回这一笔 · 数字是过期前最后一次读到的' : '',
-          quantityNote, row.used == null ? '已用未提供' : ''].filter(Boolean).join(' · ');
-        const countdownLabel = countdownText(row.expiresTime, now);
+          quantityNote, !row.subscription && row.used == null ? '已用未提供' : ''].filter(Boolean).join(' · ');
+        const countdownLabel = countdownText(row.expiresTime, now, row.resettable);
         const countdown = el('span', { class: countdownLabel ? 'expiry-state expiry-countdown' : 'expiry-state', aria: { live: 'off' } },
           countdownLabel ?? row.status);
         countdownNodes.push({ row, node: countdown });
@@ -395,9 +484,26 @@
     };
   }
 
+  /* 「今天已经提醒过」不能只认浏览器存储：WebView2 那份 Local Storage 是个 LevelDB，
+     进程被强杀（部署脚本的 Stop-Process）时最后一批写入只落半条，下次启动恢复时报
+     "checksum mismatch" 把日志尾部整段丢掉——这条标记正好写在尾部，于是每次启动都被
+     当成"今天还没提醒过"（2026-12-03 实测：一天写了 7 次、弹了 7 次）。
+     跨启动的依据放后端设置（settings.general.expiry_warned_on），浏览器这份只当缓存：
+     任一处说"今天提醒过"就不再弹。 */
+  const WARN_KEY = 'ac.expiringWarnedOn';
+  function warnedOn(settings, storage, today) {
+    const saved = settings?.general?.expiry_warned_on;
+    if (typeof saved === 'string' && saved === today) return true;
+    try { return storage.getItem(WARN_KEY) === today; } catch { return false; }
+  }
+
   function shouldNotify(row) {
+    if (row.resettable && row.amount === 100) return false;
     return !row.expired && row.fresh && row.dayOffset <= 7 && row.amount !== 0;
   }
 
-  globalThis.ExpiryAlerts = { expiry, shouldNotify, collect, countdownText, usageLine, createHiddenStore, create, localDay };
+  globalThis.ExpiryAlerts = {
+    expiry, shouldNotify, collect, countdownText, usageLine, createHiddenStore, create, localDay,
+    warnedOn, WARN_KEY,
+  };
 })();

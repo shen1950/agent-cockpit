@@ -535,10 +535,41 @@ fn normalized(fw: &Framework, body: &Value, base: &str, month: &str) -> Value {
     //   canClaim = enabled && !claimed_today && available >= 0.01
     // 余额已满（available≈0）时按钮也是灰的（「用掉一些再来领」）。
     // 不带上这条，就会出现「明明显示可领却领不到」——余额满了还去 POST 一次。
+    let available = num_at(body, "available");
     let claimable = if fw.id == "claim-page" {
-        enabled && !signed && num_at(body, "available").unwrap_or(0.0) >= 0.01
+        enabled && !signed && available.unwrap_or(0.0) >= 0.01
     } else {
         enabled && !signed
+    };
+    // 补满式签到（claim-page）要把「额度构成」整份带出去，界面才能像站方页面那样
+    // 画出「每日额度剩余 / 今天可领 / 永久额度」三段，并说清「满了」还是「还能领」。
+    // 别的框架没有这些字段，带出去也是 null，界面按 null 不画。
+    let topup = if fw.id == "claim-page" {
+        json!({
+            "mode": "topup",                       // 补满式：领到 target_usd 为止，不累积
+            "target_usd": num_at(body, "target_usd"),
+            "available": available,
+            "claimed_amount": num_at(body, "claimed_amount"),
+            "prev_amount": num_at(body, "prev_amount"),
+            "balance": num_at(body, "balance"),
+            "bonus_left": num_at(body, "bonus_left"),
+            "used_today": num_at(body, "used_today"),
+            "cap_usd": num_at(body, "cap_usd"),
+            "days_done": num_at(body, "days_done"),
+            "need_days": num_at(body, "need_days"),
+            "next_usd": num_at(body, "next_usd"),
+            "rewards": {
+                "count": body["rewards"]["count"].as_i64(),
+                "usd": num_at(body, "rewards.usd"),
+            },
+            "invite_enabled": body["invite"]["enabled"].as_bool(),
+            "invite_usd": num_at(body, "invite.usd"),
+            // 满了 = 今天可领不足一分钱。界面据此显示「余额已满」，
+            // **不去 POST**（老师 2026-12-15：满了就该说满了，别一味尝试签到）。
+            "is_full": enabled && !signed && available.unwrap_or(0.0) < 0.01,
+        })
+    } else {
+        Value::Null
     };
     json!({
         "ok": true,
@@ -552,6 +583,7 @@ fn normalized(fw: &Framework, body: &Value, base: &str, month: &str) -> Value {
         "unit": fw.unit,
         "period": if month.len() == 7 { month.to_string() } else { chrono::Local::now().format("%Y-%m").to_string() },
         "source": source,
+        "topup": topup,
     })
 }
 

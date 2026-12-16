@@ -1,9 +1,18 @@
-/* Actual browser fonts and menu alignment. Uses only the local preview bridge. */
+/* Actual browser fonts and menu alignment. Uses only the local preview bridge.
+
+   【唯一允许启动 Chromium 的用例 · 白名单见 tests/lint-no-chromium.cjs】
+   它要的是「这段文字最终由哪个字体渲染出来」，靠 CDP 的 CSS.getPlatformFontsForNode
+   取实际字形字体名；Firefox 没有等价能力（Playwright 不暴露实际渲染字体），
+   换成 Firefox 只能降级成「font-family 声明对不对」，那就验不到当初出问题的东西了。
+   所以这条保留 Chromium，代价是：跑之前必须先核对 Windows 安全日志的 4625/4740 基线，
+   确认没有正在累积的失败登录再跑一次，绝不重试。
+   规则：~/.agents/rules/windows-chromium-account-lockout.md */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const { chromium } = require('playwright');
+const launchChromium = require('./chromium-guard.cjs');
 const root = path.resolve(__dirname, '../ui');
 const artifacts = path.resolve(__dirname, '../.agent-sync/typography-evidence');
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
@@ -156,7 +165,7 @@ async function inspectHome(page, cdp) {
   fs.mkdirSync(artifacts, { recursive: true });
   let browser;
   try {
-    browser = await chromium.launch({ channel: 'chrome', headless: true });
+    browser = await launchChromium(chromium, 'typography-layout', { headless: true });
     const page = await browser.newPage();
     const errors = []; page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(() => localStorage.setItem('cockpit-toured', '1'));

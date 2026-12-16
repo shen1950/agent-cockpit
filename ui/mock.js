@@ -281,7 +281,7 @@ const DATA = {
       dist: { id: 'dk-wb', name: 'WorkBuddy 接入', masked: 'ac-b523••••4560', calls: 10 },
       accounts: [
         { app: 'workbuddy', app_name: 'WorkBuddy', name: 'demo_account_c', region: 'cn', region_label: '国内版', state: 'ok', masked: 'wb-du••••k3', user: 'demo_account_c', expires_days: 27, today_credit: 0, today_tokens: 78, today_calls: 6, calls: 6, ok: 6, fail: 0, in_pool: true },
-        { app: 'workbuddy-intl', app_name: 'WorkBuddy 国际版', name: 'demo_account_b', region: 'global', region_label: '国际版', state: 'ok', masked: 'wb-sh••••9a', user: 'demo_account_b', expires_days: 362, today_credit: 0, today_tokens: 0, today_calls: 4, calls: 4, ok: 4, fail: 0, in_pool: true },
+        { app: 'workbuddy-intl', app_name: 'WorkBuddy AI', name: 'demo_account_b', region: 'global', region_label: '国际版', state: 'ok', masked: 'wb-sh••••9a', user: 'demo_account_b', expires_days: 362, today_credit: 0, today_tokens: 0, today_calls: 4, calls: 4, ok: 4, fail: 0, in_pool: true },
       ],
       models: [
         { app: 'workbuddy', region: 'cn', region_label: '国内版', allow_paid: false, fetched_at: Math.floor(now) - 3600, error: null,
@@ -506,9 +506,10 @@ const CI_ITEMS = [
       arrive_badge: '猫猫到了，待领取', home_badge: '猫猫在家，可派出' },
     note: '1~4 小时一趟、每天一趟；先派、到点再领。今天已领过一趟（领的可能是昨晚那趟），眼前这趟照领不误' },
   { product: 'workbuddy-intl', account: 'demo_account_b', supported: true, auto: true, activity_on: true,
-    mode: 'activity', signed_today: false, claimable: true, streak: 0, reward: 30, unit: '积分',
-    words: { done: '今天已到账', go: '今天还没到账', act: '发一句对话', done_act: '今天已领完' },
-    note: '30 积分/天是服务端按天结算的基础权益（历史发放时刻 00:20~08:02 不等）' },
+    mode: 'checkin', signed_today: false, claimable: true, streak: 1, reward: 25, today_credit: 25,
+    total: 25, days_signed: 1, unit: '积分',
+    words: { done: '今天已签', go: '今天可签到', act: '立刻签到', done_act: '今天已领完' },
+    note: '每天签到领固定积分，当月累计签到满 3、7、14 天额外加赠；签到积分当月有效，次月 1 日清零。' },
   { product: 'trae-cn', account: 'demo_account_a', supported: true, auto: true, activity_on: true,
     signed_today: true, claimable: false, reward: 50, extra: 0, unit: '积分' },
   { product: 'minimax', supported: true, auto: true, activity_on: true, signed_today: true,
@@ -536,11 +537,11 @@ const CI_ITEMS = [
     streak: 1, reward: 100, unit: '积分', ends_on: '2026-12-14 11:32' },
   { product: 'qoder', supported: true, auto: false, activity_on: false, signed_today: null,
     claimable: false, unit: '积分',
-    note: '国际版只有活动开关，领取在网页里点，程序不代点' },
+    note: 'WorkBuddy AI 只有活动开关，领取在网页里点，程序不代点' },
 ];
 /* 后端现在把显示名与本机时间一起带回来（提醒文案、卡片角标都读它），mock 照同一形状 */
 const CI_LABEL = {
-  workbuddy: 'WorkBuddy', 'workbuddy-intl': 'WorkBuddy 国际版', 'trae-cn': 'Trae CN',
+  workbuddy: 'WorkBuddy', 'workbuddy-intl': 'WorkBuddy AI', 'trae-cn': 'Trae CN',
   minimax: 'MiniMax Code', 'qoder-cn': 'Qoder CN', qoder: 'Qoder', astudio: 'AStudio',
   'workbuddy-activity': 'WorkBuddy 活跃地图', 'workbuddy-travel': 'WorkBuddy 旅行猫',
 };
@@ -563,9 +564,7 @@ DATA.checkin = {
   ok: true, items: CI_ITEMS, fetched_at: Date.now() / 1000,
   state: { done: { workbuddy: CI_ITEMS[0].today }, reminded: '',
     // 正在等到账 + 已到账的提示：首页与签到页都要看这两段
-    pending: { 'workbuddy-intl': { since: Date.now() / 1000 - 3600,
-      today: CI_ITEMS[0].today, label: 'WorkBuddy 国际版', expect: '今天这 30 积分',
-      until: Date.now() / 1000 + 86400 } },
+    pending: {},
     arrived: [],
     // 领取日志：跨几天造几条，验证"今天 / 近 7 天 / 近 30 天 / 全部"这四档真能筛出不同条数
     log: (() => {
@@ -630,7 +629,7 @@ if (new URLSearchParams(location.search).has('expiry-preview')) {
     ['soon-a', 'workbuddy', '长账号名称测试 abcdefghijklmnopqrstuv', '平台奖励积分', 0, '23:59:59', 41, { used: 59, total: 100 }],
     ['soon-b', 'qoder', '演示账号 B', '签到积分', 1, '00:00', 616.29, { used: 383.71, total: 1000 }],
     ['soon-c', 'zcode', '演示 token 账号', '平台奖励积分', 1, '09:00', 414062629, { used: 85937371, total: 500000000, unit: 'token' }],
-    ['soon-d', 'workbuddy', '演示国际版账号', '平台奖励积分', 1, '09:58', 30, { used: 0, total: 30 }],
+    ['soon-d', 'workbuddy', '演示 WorkBuddy AI 账号', '平台奖励积分', 1, '09:58', 30, { used: 0, total: 30 }],
     ['soon-e', 'qoder', '演示账号 C', '平台奖励积分', 1, '14:57', 100, { used: 0, total: 100 }],
     ['later-a', 'qoder', '演示账号 D', '通用积分', 2, '15:06', 29, { used: 1, total: 30 }],
     ['later-b', 'qoder-cn', '演示账号 E', '平台奖励积分', 3, '13:20', 2, { used: 98, total: 100 }],
@@ -691,6 +690,18 @@ function mockProviderPool(row) {
   if (index >= 0) DATA.proxy.pools[index] = pool; else DATA.proxy.pools.push(pool);
 }
 
+const mockDiscovery = {
+  ok: true, scanned_at: new Date().toISOString(),
+  products: [{ id: 'chatgpt', name: 'ChatGPT', path: 'C:/Apps/ChatGPT.exe' },
+    { id: 'workbuddy', name: 'WorkBuddy', path: 'D:/Apps/WorkBuddy.exe' }],
+  report: { first_run: false, added: [{ name: 'ChatGPT' }], repaired: [{ name: 'WorkBuddy' }], missing: [{ name: '豆包' }] },
+  candidates: [
+    { id: 'demo-ai', name: 'Example AI', path: 'C:/Apps/ExampleAI.exe', sources: ['shortcut','registry'],
+      executable: true, status: 'pending', suggested: true, reasons: ['名称含 AI 相关词'], publisher: 'Example' },
+    { id: 'demo-app', name: 'Example Editor', path: 'C:/Apps/Editor.exe', sources: ['directory'],
+      executable: true, status: 'pending', suggested: false },
+  ],
+};
 window.__TAURI__ = {
   core: {
     invoke(cmd, args = {}) {
@@ -722,18 +733,19 @@ window.__TAURI__ = {
         return Promise.resolve({ ok: true, msg: args.enable ? '已开启开机自启' : '已关闭开机自启' });
       }
       if (cmd === 'scan_inventory') {
-        return Promise.resolve({
-          ok: true, detected: 12, first_run: false,
-          new: ['astudio'], gone: ['qodercnide'],
-          catalog: { loaded: 12, path: 'C:/Users/x/.agents/catalog.json' },
-          stale_paths: [
-            { id: 'qoder', name: 'Qoder', recorded: ['{LOCALAPPDATA}/Programs/Qoder/Qoder.exe'],
-              found_at: ['C:/Apps/Qoder/Qoder.exe'], has_profile: true },
-            { id: 'qoder-cn-ide', name: 'Qoder CN IDE', recorded: ['C:/Apps/Qoder CN IDE/Qoder CN IDE.exe'],
-              found_at: [], has_profile: false },
-          ],
-          detail: {},
-        });
+        mockDiscovery.scanned_at = new Date().toISOString();
+        return Promise.resolve({ ok: true, discovery: structuredClone(mockDiscovery) });
+      }
+      if (cmd === 'action' && args.payload?.action?.startsWith('discovery_')) {
+        const { id, decision } = args.payload;
+        const item = mockDiscovery.candidates.find(c => c.id === id);
+        if (item) {
+          item.decision = decision === 'reset' ? '' : decision;
+          item.status = decision === 'include' ? 'recognized' : decision === 'exclude' ? 'excluded' : 'pending';
+          mockDiscovery.products = mockDiscovery.products.filter(p => p.id !== id);
+          if (decision === 'include') mockDiscovery.products.push(item);
+        }
+        return Promise.resolve(structuredClone(mockDiscovery));
       }
       if (cmd === 'get_key_plain') {
         for (const p of DATA.keys) {

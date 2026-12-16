@@ -1774,7 +1774,7 @@ impl Proxy {
                 Err(e) => {
                     // 账号级错误（没令牌 / 护栏 / 冷却 / 被拦）换号确实可能好。
                     // **模型不在本区目录里也是「换个号可能好」** —— 池子里国内+国际混着，
-                    // 而 `kimi-k3.1-pro` / `step-5-preview` 这些只有国际版有；
+                    // 而 `kimi-k3.1-pro` / `step-5-preview` 这些只有 WorkBuddy AI 有；
                     // 抽到国内号时直接回 400 会让明明能用的请求失败。
                     // 只有「body 本身不合法」才立刻回，剩下的都先换号试完再报。
                     let fatal = matches!(e, crate::wbproxy::PrepError::MalformedBody(_));

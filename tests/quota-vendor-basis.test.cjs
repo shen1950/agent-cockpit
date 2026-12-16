@@ -46,6 +46,8 @@ const quotaGroupsSrc = extract('quotaGroups');
 const quotaAggSrc = extract('quotaAgg');
 const unitPlanSrc = extract('unitPlan');
 const usedPctSrc = extract('usedPct');
+const nfmtSrc = extract('nfmt');
+const otherLeftsSrc = extract('otherLefts');
 
 const sandbox = {
   console,
@@ -64,13 +66,14 @@ const sandbox = {
 sandbox.globalThis = sandbox;
 
 const code = [
-  numvSrc, unitCnSrc, utxtSrc, diffSrc, unitPlanSrc, quotaAggSrc, usedPctSrc, quotaGroupsSrc,
-  `module.exports = { quotaGroups, quotaAgg, usedPct };`,
+  numvSrc, unitCnSrc, utxtSrc, diffSrc, unitPlanSrc, nfmtSrc, otherLeftsSrc,
+  quotaAggSrc, usedPctSrc, quotaGroupsSrc,
+  `module.exports = { quotaGroups, quotaAgg, usedPct, otherLefts };`,
 ].join('\n\n');
 
 vm.createContext(sandbox);
 vm.runInContext(code, sandbox, { filename: 'quota-basis.js' });
-const { quotaGroups, quotaAgg } = sandbox.module.exports;
+const { quotaGroups, quotaAgg, otherLefts } = sandbox.module.exports;
 
 let pass = 0, fail = 0;
 function check(name, cond, extra) {
@@ -126,6 +129,62 @@ const a2 = quotaAgg(g1);
 check('厂商口径下汇总 left = 15824', a2.left === 15824, `实际 ${a2.left}`);
 const allUnknown = g1.every((g) => g.used_known === false);
 check('所有档位都标明厂商没给已用', allUnknown);
+
+// ⑤ 混合单位（Trae 0998：两档积分 + 一档元）
+//   大字只能加积分（不能把 39.63 元并进 1,300 积分），元那一份要单列成 `· 39.63 元`
+console.log('# 混合单位：积分照加，元另列一份（不加"另有"之类虚词）');
+const mixed = {
+  quota: {
+    groups: [
+      { name: '每日签到', unit: '积分', total: 800, left: 800, used: 0, items: [] },
+      { name: '每月登录赠送', unit: '积分', total: 500, left: 500, used: 0, items: [] },
+      { name: '席位额度', unit: '元', total: 40, left: 39.63, used: 0.37, items: [] },
+    ],
+  },
+};
+const g3 = quotaGroups(mixed);
+const a3 = quotaAgg(g3);
+check('大字只加积分 1300（不含 39.63 元）', a3.left === 1300, `实际 ${a3.left}`);
+check('元档落进 other', a3.other.length === 1 && a3.other[0].unit === '元');
+const o3 = otherLefts(a3);
+check('元那一份单列成 39.63 元',
+  o3.length === 1 && o3[0].unit === '元' && o3[0].left === 39.63,
+  `实际 ${JSON.stringify(o3)}`);
+// 元档没给剩余时不能编出「0 元」，只能记成 miss
+const g4 = quotaGroups({
+  quota: { groups: [
+    { name: '积分', unit: '积分', total: 100, left: 100, used: 0, items: [] },
+    { name: '席位额度', unit: '元', left: null, items: [] },
+  ] },
+});
+const o4 = otherLefts(quotaAgg(g4));
+check('元档没给剩余时不摆假数（left=null、记 miss）',
+  o4.length === 1 && o4[0].left === null && o4[0].miss === 1, `实际 ${JSON.stringify(o4)}`);
+
+console.log('# 玻尔到期作废与官方剩余');
+const photon = quotaGroups({ app: 'bohrium', quota: { groups: [{
+  name: '额外光子', unit: '光子', left: 66258, total: 82600, used: null, official_pool: true,
+  items: [
+    { total: 300, left: 0, used: 39, voided: 261, expired: true },
+    { total: 300, left: 300, used: 0 },
+    { total: 300, left: 0, left_alloc: true },
+    { total: 5000, left: null, used: null },
+    { total: 300, left: 0, expired: true, used: null },
+  ],
+}] } })[0];
+check('差额不推成用量', photon.used === null && !photon.used_known);
+check('过期 261 不算已用', photon.items[0].used === 39 && photon.items[0].voided === 261);
+check('新包一分未用', photon.items[1].used === 0 && photon.items[1].left === 300);
+check('旧摊分不能冒充已用', photon.items[2].used === null && photon.items[2].left === null);
+check('未核包保留空值', photon.items[3].used === null && photon.items[4].used === null);
+
+// 非摊分笔（厂商真给了逐笔扣减）行为不变：仍允许 total−left 兜底
+const realCase = quotaGroups({
+  quota: { groups: [{ name: '积分', unit: '积分', left: 10, total: 100, used_known: true,
+    items: [{ label: '真实包', total: 100, left: 10, unit: '积分' }] }] },
+})[0];
+check('非摊分笔仍按 total−left 兜底（别把别的产品改坏）', realCase.items[0].used === 90,
+  String(realCase.items[0].used));
 
 console.log(`\n# 通过 ${pass}，失败 ${fail}`);
 process.exit(fail ? 1 : 0);

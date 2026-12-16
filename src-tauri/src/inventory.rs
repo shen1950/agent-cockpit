@@ -1,10 +1,10 @@
 // 程序盘点与 AI 分类分离：先保留线索，再由可解释的本地规则/人工决定收录。
-// 不启动候选、不读取登录态、不上传软件清单；未知产品只进入待确认区。
+// 不启动候选、不读取登录态、不上传软件清单；陌生程序须由用途说明和安装入口相互印证才能自动收录。
 #[path = "discovery_classifier.rs"]
 pub(crate) mod classifier;
 
 use crate::discover::norm;
-use crate::registry::{self as reg, home, AppDef};
+use crate::registry::{self as reg, AppDef};
 use classifier::{Candidate, KnownProduct, ProgramTrace, RuleSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 static DISCOVERY_IO: Mutex<()> = Mutex::new(());
-const MAX_TRACES: usize = 20000;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,210 +22,172 @@ struct DiscoveryStore {
     scanned_at: String,
     traces: Vec<ProgramTrace>,
     decisions: BTreeMap<String, String>,
+    aliases: BTreeMap<String, String>,
     launchers: BTreeMap<String, String>,
+    launcher_keys: BTreeMap<String, String>,
     probe_error: String,
+    // 旧 inventory.json 按线索计数，含目录、图标及宿主，不能当作产品历史。
+    // 保留原文件供旧版回退。新基准与最近一次成功报告同文件原子替换。
+    products: Option<Products>,
+    report: Option<ScanReport>,
 }
 
-pub fn snapshot_file() -> PathBuf { reg::base_dir().join("inventory.json") }
+type Products = BTreeMap<String, Product>;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Product {
+    id: String,
+    name: String,
+    path: String,
+    hidden: bool,
+    #[serde(default)]
+    extension_verified: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ScanReport {
+    first_run: bool,
+    added: Vec<Product>,
+    missing: Vec<Product>,
+    #[serde(default)]
+    reclassified: Vec<Product>,
+    changed: Vec<Product>,
+    repaired: Vec<Product>,
+}
+
+// 历史手工条目可以是任意文件，不能仅凭路径仍在就推断为 Agent。
+impl Product {
+    fn is_tool(&self) -> bool {
+        let exe = Path::new(&self.path).file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        matches!(exe.as_str(), "magpie.exe" | "cockpit-tools.exe" | "agentcockpit.exe" | "agent-cockpit.exe")
+            || exe.starts_with("magpie-windows-")
+    }
+
+    fn is_agent(&self) -> bool {
+        !self.is_tool() && (self.id != "github-copilot" || self.extension_verified)
+            && !classifier::maintenance_entry(&self.name, &self.path)
+    }
+}
+
+fn compare(previous: Option<&Products>, current: &Products, repaired: &HashSet<String>) -> ScanReport {
+    let mut report = ScanReport { first_run: previous.is_none(), ..Default::default() };
+    for (id, product) in current {
+        if !product.is_agent() { continue; }
+        if repaired.contains(id) {
+            report.repaired.push(product.clone());
+        } else if let Some(before) = previous {
+            match before.get(id).filter(|p| p.is_agent()) {
+                None => report.added.push(product.clone()),
+                Some(old) if crate::discover::norm_path(&old.path) != crate::discover::norm_path(&product.path)
+                    => report.changed.push(product.clone()),
+                _ => {}
+            }
+        }
+    }
+    if let Some(before) = previous {
+        for (id, old) in before {
+            if !old.is_agent() || current.get(id).is_some_and(Product::is_agent) { continue; }
+            // 同名入口发生替换时显示为一次变化，不把它推断为安装/卸载。
+            // 保持两份真实安装的独立 id，不转移人工选择、账号或启动入口。
+            if let Some(index) = report.added.iter().position(|p| norm(&p.name) == norm(&old.name)) {
+                report.changed.push(report.added.remove(index));
+            } else {
+                report.missing.push(old.clone());
+            }
+        }
+    }
+    report
+}
+
+// 与侧栏共用解析和去重逻辑。已隐藏的产品仍计入，但标明其状态。
+fn installed_products(store: &DiscoveryStore) -> Products {
+    let hidden = reg::hidden();
+    reg::all_apps_raw().into_iter().filter_map(|app| {
+        let path = reg::resolve_exe(&app)?;
+        if classifier::maintenance_entry(&app.name, &path.to_string_lossy()) { return None; }
+        if store.launchers.get(&app.id).is_some_and(|entry|
+            !valid_package_entry(entry) && !valid_shortcut(entry)) { return None; }
+        let product = Product { hidden: hidden.contains(&app.id), id: app.id.clone(),
+            extension_verified: app.id == "github-copilot" && reg::has_copilot(&path),
+            name: app.name, path: path.to_string_lossy().into_owned() };
+        Some((app.id, product))
+    }).collect()
+}
+
+// 文件仍然存在、但用途判断有变化时，说明重新分类的原因，避免误报为程序消失。
+fn separate_reclassified(report: &mut ScanReport, candidates: &[Candidate]) {
+    let present: HashSet<_> = candidates.iter().filter(|c| c.executable && c.status != "recognized")
+        .map(|c| c.id.as_str()).collect();
+    let (changed, missing) = std::mem::take(&mut report.missing).into_iter()
+        .partition(|p| present.contains(p.id.as_str()));
+    report.reclassified = changed;
+    report.missing = missing;
+}
+
 fn state_file() -> PathBuf { reg::base_dir().join("discovery-state.json") }
 fn rules_file() -> PathBuf { reg::base_dir().join("discovery-rules.json") }
 
-// 一次受限只读探测。每条 JSON 都保留来源、产品元数据及原快捷方式入口。
-// 参数只形成摘要作为身份键，绝不将原始命令行（可能包含令牌）持久化。
-fn probe_script() -> &'static str {
-    r#"[Console]::OutputEncoding = [Text.Encoding]::UTF8
-$ErrorActionPreference='SilentlyContinue'
-$seen=@{}; $meta=@{}; $count=0
-function Emit($kind,$name,$path,$launch='',$entry='',$publisher='',$package='') {
-  if (-not $name -or -not $path -or $script:count -ge 20000) { return }
-  $key=($kind+'|'+$name+'|'+$path+'|'+$entry).ToLowerInvariant()
-  if ($script:seen.ContainsKey($key)) { return }; $script:seen[$key]=1
-  $description=''; $product=''
-  if ([IO.Path]::GetExtension($path) -ieq '.exe' -and [IO.File]::Exists($path)) {
-    if (-not $script:meta.ContainsKey($path)) {
-      try { $v=[Diagnostics.FileVersionInfo]::GetVersionInfo($path); $script:meta[$path]=@($v.FileDescription,$v.CompanyName,$v.ProductName) } catch { $script:meta[$path]=@('','','') }
-    }
-    $v=$script:meta[$path]; $description=[string]$v[0]; $product=[string]$v[2]
-    if (-not $publisher) { $publisher=[string]$v[1] }
-  }
-  $script:count++
-  [pscustomobject]@{source=$kind;name=[string]$name;path=[string]$path;launch=[string]$launch;entry_key=[string]$entry;description=($description+' '+$product).Trim();publisher=[string]$publisher;package_id=[string]$package;executable=$false} | ConvertTo-Json -Compress
-}
-$roots=@('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
-foreach ($root in $roots) {
-  Get-ItemProperty $root | ForEach-Object {
-    $n=$_.DisplayName
-    if ($n) { Emit 'registry' $n $_.DisplayIcon '' '' $_.Publisher; if ($_.InstallLocation) { Emit 'registry' $n $_.InstallLocation '' '' $_.Publisher } }
-  }
-}
-$sh=$null
-try { $sh=New-Object -ComObject WScript.Shell -ErrorAction Stop } catch { [pscustomobject]@{source='error';name='快捷方式来源不可用';path=$_.Exception.Message} | ConvertTo-Json -Compress }
-if ($sh) {
-  $dirs=@("$env:APPDATA\Microsoft\Windows\Start Menu\Programs","$env:ProgramData\Microsoft\Windows\Start Menu\Programs","$env:PUBLIC\Desktop",[Environment]::GetFolderPath('Desktop')) | Select-Object -Unique
-  foreach ($dir in $dirs) {
-    $linkParams=@{LiteralPath=$dir;Filter='*.lnk';File=$true}
-    if ($dir -like '*Start Menu\Programs') { $linkParams.Recurse=$true }
-    Get-ChildItem @linkParams | Select-Object -First 4000 | ForEach-Object {
-      try {
-        $s=$sh.CreateShortcut($_.FullName); $target=[string]$s.TargetPath; $entry=''
-        if ($s.Arguments) { $sha=[Security.Cryptography.SHA256]::Create(); try { $entry=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes([string]$s.Arguments)))).Replace('-','') } finally { $sha.Dispose() } }
-        Emit 'shortcut' $_.BaseName $target $_.FullName $entry
-      } catch {}
-    }
-  }
-}
-$extra=@($env:COCKPIT_SCAN_ROOTS | ConvertFrom-Json)
-$installRoots=@("$env:LOCALAPPDATA\Programs","$env:LOCALAPPDATA\LenovoSoftstore\Install","$env:SystemDrive\LenovoSoftstore\Install",$env:ProgramFiles,${env:ProgramFiles(x86)})+$extra
-foreach ($dir in ($installRoots | Select-Object -Unique)) {
-  if (-not $dir -or -not [IO.Directory]::Exists($dir)) { continue }
-  Get-ChildItem -LiteralPath $dir -Directory | Select-Object -First 500 | ForEach-Object { Emit 'directory' $_.Name $_.FullName }
-  if ($extra -contains $dir) { Get-ChildItem -LiteralPath $dir -Filter '*.exe' -File | Select-Object -First 500 | ForEach-Object { Emit 'portable' $_.BaseName $_.FullName } }
-}
-Get-ChildItem -LiteralPath "$env:APPDATA\npm" -Filter '*.cmd' -File | Select-Object -First 1000 | ForEach-Object { Emit 'cli' $_.BaseName $_.FullName }
-# 仅枚举用户 PATH 的启动脚本；不执行 Get-Command 命中的程序，也不遍历系统目录。
-foreach ($dir in (($env:PATH -split ';') | Select-Object -Unique | Select-Object -First 64)) {
-  if (-not $dir -or $dir -like "$env:WINDIR*" -or -not [IO.Directory]::Exists($dir)) { continue }
-  Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Extension -in '.cmd','.bat','.exe' } | Select-Object -First 100 | ForEach-Object { Emit 'path' $_.BaseName $_.FullName }
-}
-Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path } | Select-Object -First 300 | ForEach-Object { Emit 'process' $_.ProcessName $_.Path }
-Get-AppxPackage | Select-Object -First 500 | ForEach-Object {
-  $pkg=$_; Emit 'package' $pkg.Name $pkg.InstallLocation '' '' $pkg.Publisher $pkg.PackageFamilyName
-  try {
-    $manifest=Join-Path $pkg.InstallLocation 'AppxManifest.xml'
-    [xml]$xml=[IO.File]::ReadAllText($manifest)
-    foreach ($app in $xml.Package.Applications.Application) {
-      if (-not $app.Executable -or -not $app.Id) { continue }
-      $exe=Join-Path $pkg.InstallLocation ([string]$app.Executable)
-      $n=[string]$app.VisualElements.DisplayName
-      if (-not $n -or $n -like 'ms-resource:*') { $n=$pkg.Name }
-      Emit 'package-entry' $n $exe ('shell:AppsFolder\'+$pkg.PackageFamilyName+'!'+$app.Id) ([string]$app.Id) $pkg.Publisher $pkg.PackageFamilyName
-    }
-  } catch {}
-}
-"#
-}
+pub(crate) use crate::software_probe::{trace_exe, valid_package_entry};
+use crate::software_probe::{self, valid_shortcut};
 
-pub(crate) fn trace_exe(raw: &str) -> Option<PathBuf> {
-    let mut s = raw.trim().trim_matches('"').trim().to_string();
-    if let Some((head, tail)) = s.rsplit_once(',') {
-        if tail.trim().parse::<i32>().is_ok() { s = head.trim().trim_matches('"').to_string(); }
-    }
-    let p = PathBuf::from(s);
-    if !p.is_absolute() || !p.is_file() { return None; }
-    let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-    matches!(ext.as_str(), "exe" | "cmd" | "bat").then_some(p)
-}
-
-fn directory_exe(name: &str, raw: &str) -> Option<PathBuf> {
-    let root = PathBuf::from(raw.trim().trim_matches('"'));
-    if !root.is_absolute() || !root.is_dir() || reg::is_reparse_point(&root) { return None; }
-    let mut stems = vec![norm(name)];
-    if let Some(leaf) = root.file_name().and_then(|s| s.to_str()) { stems.push(norm(leaf)); }
+fn directory_hints() -> software_probe::DirectoryHints {
+    let mut hints = software_probe::DirectoryHints::new();
     for app in reg::apps() {
-        if stems.contains(&norm(&app.name)) || stems.contains(&norm(&app.id)) {
-            if let Some(stem) = Path::new(&reg::exe_name(&app)).file_stem().and_then(|s| s.to_str()) { stems.push(norm(stem)); }
-        }
+        let filename = reg::exe_name(&app);
+        let Some(stem) = Path::new(&filename).file_stem().and_then(|s| s.to_str()) else { continue };
+        for key in [&app.name, &app.id] { hints.entry(norm(key)).or_default().push(norm(stem)); }
     }
-    let mut dirs = std::collections::VecDeque::from([(root, 0)]);
-    let mut budget = 512;
-    while let Some((dir, depth)) = dirs.pop_front() {
-        let Ok(entries) = fs::read_dir(dir) else { continue };
-        for entry in entries.flatten() {
-            if budget == 0 { return None; } budget -= 1;
-            let p = entry.path();
-            if reg::is_reparse_point(&p) { continue; }
-            if p.is_dir() {
-                if depth < 2 { dirs.push_back((p, depth + 1)); }
-            } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-                && p.file_stem().is_some_and(|s| stems.contains(&norm(&s.to_string_lossy()))) {
-                return Some(p);
-            }
-        }
-    }
-    None
+    hints
 }
-
-fn parse_probe(text: &str) -> Result<(Vec<ProgramTrace>, String), String> {
-    let mut traces = Vec::new();
-    let mut warnings = Vec::new();
-    let mut directories: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
-    let mut directory_budget = 128usize;
-    for line in text.lines().take(MAX_TRACES + 100) {
-        let Ok(mut t) = serde_json::from_str::<ProgramTrace>(line.trim()) else { continue };
-        if t.source == "error" { warnings.push(t.name); continue; }
-        if t.name.is_empty() || t.path.is_empty() || t.name.len() > 1024 || t.path.len() > 32768 { continue; }
-        // 无论是否像 AI 都保留；目录线索不伪装为可执行程序。
-        let executable = trace_exe(&t.path).or_else(|| {
-            if let Some(saved) = directories.get(&t.path) { return saved.clone(); }
-            if directory_budget == 0 { return None; }
-            directory_budget -= 1;
-            let found = directory_exe(&t.name, &t.path);
-            directories.insert(t.path.clone(), found.clone());
-            found
-        });
-        if let Some(exe) = executable { t.path = exe.to_string_lossy().into_owned(); t.executable = true; }
-        if !t.launch.is_empty() && !valid_shortcut(&t.launch) && !valid_package_entry(&t.launch) {
-            t.launch.clear();
-            // 不得丢掉参数后把宿主 exe 当成等价入口自动执行。
-            if !t.entry_key.is_empty() { t.executable = false; }
-        }
-        traces.push(t);
-    }
-    if traces.is_empty() { return Err("程序来源未返回可用记录，保留上次结果，不报告为全部卸载".into()); }
-    Ok((traces, warnings.join("；")))
-}
-
 fn probe() -> Result<(Vec<ProgramTrace>, String), String> {
-    let mut c = std::process::Command::new("powershell");
-    c.env("COCKPIT_SCAN_ROOTS", json!(crate::discover::ai_install_roots()).to_string());
-    // 脚本只有固定 ASCII 代码，中文来自系统返回值；不拼用户命令。
-    c.args(["-NoProfile", "-NonInteractive", "-Command", probe_script()]);
-    #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
+    software_probe::collect(&crate::discover::ai_install_roots(), &directory_hints())
+}
+#[cfg(test)]
+fn parse_probe(text: &str) -> Result<(Vec<ProgramTrace>, String), String> {
+    software_probe::parse_probe(text,&directory_hints())
+}
+#[cfg(test)]
+fn directory_exe(name: &str, raw: &str) -> Option<PathBuf> {
+    software_probe::directory_exe(name,raw,&directory_hints())
+}
+
+fn discard_wrong_hosts(store: &mut DiscoveryStore) {
+    for id in ["codex-desktop", "workbuddy"] {
+        let Some(entry) = store.launchers.get(id) else { continue };
+        let wrong_package = id == "workbuddy" && entry.to_ascii_lowercase()
+            .starts_with(r"shell:appsfolder\workbuddysharetarget_");
+        let wrong_target = store.traces.iter().any(|t|
+            t.launch.eq_ignore_ascii_case(entry) && reg::wrong_host(id, Path::new(&t.path)));
+        if wrong_package || wrong_target {
+            store.launchers.remove(id);
+            store.launcher_keys.remove(id);
+        }
     }
-    use std::io::Read;
-    c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-    let mut child = c.spawn().map_err(|e| format!("程序盘点无法启动：{e}"))?;
-    let stdout = child.stdout.take().ok_or("无法读取盘点结果")?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.take(32 * 1024 * 1024).read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed().as_secs() < 45 => std::thread::sleep(std::time::Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill(); let _ = child.wait(); let _ = reader.join();
-                return Err("程序盘点超时或被系统中止，保留上次结果".into());
+}
+
+fn migrate_legacy(store:&mut DiscoveryStore, prior:&HashSet<String>) {
+    if prior.is_empty() && store.decisions.is_empty() {return;}
+    for (new, old_ids) in store.traces.iter().filter_map(classifier::legacy_binding) {
+        if store.decisions.contains_key(&new) {continue;}
+        for old in old_ids {
+            if store.decisions.get(&old).is_some_and(|s| s=="exclude") {
+                store.aliases.insert(new.clone(),old);
+            } else if prior.contains(&old) || store.decisions.contains_key(&old) {
+                store.aliases.entry(new.clone()).or_insert(old);
             }
         }
-    };
-    let stdout = reader.join().map_err(|_| "盘点结果读取中止")?.map_err(|e| e.to_string())?;
-    if !status.success() || stdout.len() >= 32 * 1024 * 1024 { return Err("程序盘点未完整完成，保留上次结果".into()); }
-    parse_probe(&String::from_utf8_lossy(&stdout))
-}
-
-pub(crate) fn valid_package_entry(raw: &str) -> bool {
-    let Some(id) = raw.strip_prefix("shell:AppsFolder\\") else { return false };
-    id.len() <= 512 && id.matches('!').count() == 1
-        && id.split('!').all(|s| !s.is_empty())
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '!'))
-}
-
-fn valid_shortcut(raw: &str) -> bool {
-    let path = Path::new(raw);
-    path.is_absolute() && path.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
+    }
 }
 
 fn read_store() -> Result<DiscoveryStore, String> {
     let path = state_file();
     if !path.exists() { return Ok(DiscoveryStore { version: 1, ..Default::default() }); }
     let bytes = fs::read(&path).map_err(|e| format!("发现记录读取失败：{e}"))?;
-    let store: DiscoveryStore = serde_json::from_slice(&bytes).map_err(|_| "发现记录格式损坏，未覆盖原文件".to_string())?;
+    let mut store: DiscoveryStore = serde_json::from_slice(&bytes).map_err(|_| "发现记录格式损坏，未覆盖原文件".to_string())?;
     if store.version != 1 { return Err("发现记录版本不支持，未覆盖原文件".into()); }
+    discard_wrong_hosts(&mut store);
+    let prior:HashSet<_> = reg::discovered_seen().into_iter().map(|a| a.id).collect();
+    migrate_legacy(&mut store,&prior);
     Ok(store)
 }
 
@@ -271,9 +232,48 @@ fn classify_store(store: &DiscoveryStore, rules: &RuleSet) -> Vec<Candidate> {
     // 分类器只看身份元数据；真实入口是路径/包标识，不是待拆分的命令行。
     // 防止 C:\\ProgramData\\...\\Start Menu\\... 被空格切断，或原参数进入候选缓存。
     let mut metadata = store.traces.clone();
-    for trace in &mut metadata { trace.launch.clear(); }
-    let mut candidates = classifier::classify(&metadata, &known_products(), rules, &store.decisions);
+    for trace in &mut metadata {
+        trace.launch.clear();
+        if !trace.executable { continue; }
+        let path = Path::new(&trace.path);
+        if path.file_name().is_some_and(|s| s.eq_ignore_ascii_case("Code.exe"))
+            && trace.entry_key.is_empty()
+            && matches!(trace.source.as_str(), "registry" | "shortcut")
+            && matches!(trace.name.as_str(), "Visual Studio Code" | "Microsoft Visual Studio Code (User)" | "Microsoft Visual Studio Code")
+            && trace.publisher.eq_ignore_ascii_case("Microsoft Corporation") && reg::has_copilot(path) {
+            trace.name = "GitHub Copilot".into();
+        }
+        // 豆包运行时和安装根下的启动器同名。只在父级有同厂同名入口时合并进程证据。
+        if trace.source == "process" && !trace.publisher.is_empty()
+            && crate::discover::norm_path(&trace.path).ends_with("/app/doubao.exe") {
+            if let Some(root) = path.parent().and_then(Path::parent) {
+                let launcher = crate::discover::norm_path(&root.join("Doubao.exe").to_string_lossy());
+                if let Some(parent) = store.traces.iter().find(|t| t.executable
+                    && matches!(t.source.as_str(), "shortcut" | "registry")
+                    && !classifier::maintenance_entry(&t.name, &t.path)
+                    && t.publisher.eq_ignore_ascii_case(&trace.publisher)
+                    && crate::discover::norm_path(&t.path) == launcher) {
+                    trace.path = parent.path.clone();
+                }
+            }
+        }
+    }
+    let known = known_products();
+    let mut choices = store.decisions.clone();
+    for (stable, original) in &store.aliases {
+        if let Some(choice) = store.decisions.get(original) { choices.insert(stable.clone(),choice.clone()); }
+    }
+    let mut candidates = classifier::classify(&metadata, &known, rules, &choices);
+    for c in &mut candidates {
+        if let Some(original) = store.aliases.get(&c.id) { c.id = original.clone(); }
+    }
     let legacy = reg::discovered();
+    // 以实际路径、入口键取回原始快捷方式，避免按规范名反查丢失中英文别名。
+    let mut launches = BTreeMap::new();
+    for t in store.traces.iter().filter(|t| !t.launch.is_empty()) {
+        let key = (crate::discover::norm_path(&t.path), t.entry_key.to_ascii_lowercase());
+        launches.entry(key).or_insert_with(Vec::new).push(t);
+    }
     for candidate in &mut candidates {
         if candidate.status == "pending" && candidate.decision.is_empty() && legacy.iter().any(|a|
             !a.id.starts_with("auto-inventory-") && a.name == candidate.name
@@ -281,12 +281,21 @@ fn classify_store(store: &DiscoveryStore, rules: &RuleSet) -> Vec<Candidate> {
             candidate.status = "recognized".into();
             candidate.reasons.push("沿用历史已收录记录；未新增账号隔离能力".into());
         }
-        candidate.launch = store.traces.iter().filter(|t|
-            norm(&t.name) == norm(&candidate.name)
-            && crate::discover::norm_path(&t.path) == crate::discover::norm_path(&candidate.path)
-            && (candidate.entry_key.is_empty() || t.entry_key.eq_ignore_ascii_case(&candidate.entry_key)))
-            .find(|t| !t.launch.is_empty())
+        let key = (crate::discover::norm_path(&candidate.path), candidate.entry_key.to_ascii_lowercase());
+        candidate.launch = launches.get(&key).and_then(|items| items.iter()
+            .filter(|t| t.executable && !classifier::maintenance_entry(&t.name, &t.path))
+            .filter(|t| match &candidate.known_id {
+                Some(id) => classifier::known_match(t, &known).is_some_and(|(owner, _)| owner == *id),
+                None => norm(&t.name) == norm(&candidate.name),
+            })
+            .min_by_key(|t| (norm(&t.name) != norm(&candidate.name), &t.launch)))
             .map(|t| t.launch.clone()).unwrap_or_default();
+        if !candidate.entry_key.is_empty() && candidate.launch.is_empty() {
+            candidate.executable = false;
+        }
+        if !candidate.executable && candidate.status == "recognized" {
+            candidate.status = "pending".into();
+        }
     }
     candidates
 }
@@ -296,13 +305,8 @@ fn candidate_app(c: &Candidate, previous: &[AppDef]) -> AppDef {
     let old = previous.iter().find(|a| a.id == c.id).or_else(|| previous.iter().find(|a|
         !a.id.starts_with("auto-inventory-") && a.name == c.name
         && a.exes.first().is_some_and(|p| crate::discover::norm_path(p) == crate::discover::norm_path(&c.path))));
-    AppDef {
-        id: old.map(|a| a.id.clone()).unwrap_or_else(|| c.id.clone()),
-        name: c.name.clone(),
-        kind: if Path::new(&c.path).extension().is_some_and(|x| x.eq_ignore_ascii_case("cmd") || x.eq_ignore_ascii_case("bat")) { "cli" } else { "plain" }.into(),
-        exes: vec![c.path.clone()], env: String::new(), discovered: true,
-        isolatable: false, profile: None, first_seen: 0, seen: false,
-    }
+    crate::agent_capabilities::new_entry(old.map(|a| a.id.clone()).unwrap_or_else(|| c.id.clone()),
+        c.name.clone(), c.path.clone())
 }
 
 fn apps_for(candidates: &[Candidate], skip: &HashSet<String>, previous: &[AppDef]) -> Vec<(AppDef, String)> {
@@ -314,60 +318,118 @@ fn apps_for(candidates: &[Candidate], skip: &HashSet<String>, previous: &[AppDef
         .map(|c| (candidate_app(c, previous), c.launch.clone())).collect()
 }
 
-fn forget_rejected(candidates: &[Candidate]) -> Result<(), String> {
-    for app in reg::discovered() {
-        if candidates.iter().any(|c| c.status != "recognized" && (c.id == app.id
-            || (!app.id.starts_with("auto-inventory-") && app.name == c.name
-                && app.exes.first().is_some_and(|p| crate::discover::norm_path(p) == crate::discover::norm_path(&c.path))))) {
-            // 只摘发现记录，不删除软件、账号或档案。缺失但未被排除的历史记录仍保留。
-            reg::forget_discovered_checked(&app.id)?;
-        }
-    }
-    Ok(())
+fn rejected_ids(candidates: &[Candidate], previous: &[AppDef]) -> HashSet<String> {
+    candidates.iter().filter(|c| c.status == "excluded" || (c.status == "pending" && c.executable))
+        .map(|c| candidate_app(c, previous).id).collect()
 }
 
-fn repair_known(store: &mut DiscoveryStore, candidates: &[Candidate]) -> Result<Vec<Value>, String> {
-    let mut repaired = Vec::new();
+/// 这个内置产品在本机到底有几处**安装**（按 exe 绝对路径归一后去重）。
+///
+/// "多入口或多安装不能随意挑一个顶掉内置条目"这条保护要按安装位置算，不能按卡片数算：
+/// 分类器改动前，同一个 exe 会被两种叫法（"Coze 1.1.53" 与「扣子」）拆成两张卡，
+/// 用卡片数判就变成"有两份安装"，本机路径覆盖永远写不进去，内置卡也就一直找不到 exe
+/// （2026-12-12 用户报的重复卡就是这么卡住的）。同一路径的多张卡只是一份安装，
+/// 真有两份安装（便携版 + 安装版）时仍然拒绝自动挑一个。
+fn single_install<'a>(matches: &[&'a Candidate]) -> Option<&'a Candidate> {
+    let installs: BTreeMap<(String, String), &'a Candidate> = matches
+        .iter()
+        .map(|c| ((crate::discover::norm_path(&c.path), c.entry_key.to_ascii_lowercase()), *c))
+        .collect();
+    if installs.len() != 1 {
+        return None;
+    }
+    // 同一路径有多张卡时挑哪张不能取决于插入顺序（BTreeMap 同键后写覆盖前写）：
+    // 按显示名排序取第一张，结果可复现。
+    let path = installs.keys().next()?;
+    matches
+        .iter()
+        .filter(|c| crate::discover::norm_path(&c.path) == path.0)
+        .min_by_key(|c| c.name.to_lowercase())
+        .copied()
+}
+
+// 旧版没有保存参数摘要时，仅允许原产品专用 exe 原地更名的无参数快捷方式。
+// 安装记录、旧名称、当前路径、新快捷方式四项必须一致。共享宿主绝不推断。
+fn can_rebind(store: &DiscoveryStore, app: &AppDef, current: Option<&Path>, candidate: &Candidate) -> bool {
+    if candidate.launch.is_empty() { return false; }
+    let same_path = |path: &Path| crate::discover::norm_path(&path.to_string_lossy())
+        == crate::discover::norm_path(&candidate.path);
+    if current.is_some_and(|p| !same_path(p)) { return false; }
+    if let Some(key) = store.launcher_keys.get(&app.id) { return key == &candidate.entry_key; }
+    let Some(old) = store.launchers.get(&app.id).map(Path::new) else { return false };
+    let Some(exe) = current.and_then(Path::file_name) else { return false };
+    if !old.extension().is_some_and(|s| s.eq_ignore_ascii_case("lnk"))
+        || !old.file_stem().is_some_and(|s| norm(&s.to_string_lossy()) == norm(&app.name))
+        || app.id.starts_with("custom-") || classifier::generic_exe(&candidate.path)
+        || !app.exes.iter().any(|p| Path::new(p).file_name().is_some_and(|s| s.eq_ignore_ascii_case(exe)))
+        || !candidate.entry_key.is_empty() || !valid_shortcut(&candidate.launch) {
+        return false;
+    }
+    let matching = |t: &&ProgramTrace| t.executable && same_path(Path::new(&t.path))
+        && !classifier::maintenance_entry(&t.name, &t.path);
+    let mut links = store.traces.iter().filter(matching).filter(|t| t.source == "shortcut");
+    let Some(link) = links.next() else { return false };
+    links.next().is_none() && link.launch == candidate.launch && link.entry_key.is_empty()
+        && !link.publisher.trim().is_empty()
+        && store.traces.iter().filter(matching).any(|r| r.source == "registry"
+            && r.publisher.eq_ignore_ascii_case(&link.publisher)
+            && (r.name == link.name || r.name.starts_with(&format!("{} ", link.name))))
+}
+
+fn repair_known(store: &mut DiscoveryStore, candidates: &[Candidate]) -> Result<HashSet<String>, String> {
+    let mut repaired = HashSet::new();
     let known: Vec<_> = reg::apps().into_iter().chain(reg::custom_apps()).collect();
-    for app in known.into_iter().filter(|a| reg::resolve_exe(a).is_none()) {
-        let matches: Vec<_> = candidates.iter().filter(|c| c.status == "recognized" && c.executable
+    for app in known {
+        let current = reg::resolve_exe(&app);
+        let lost_entry = store.launchers.get(&app.id)
+            .is_some_and(|entry| !valid_shortcut(entry) && !valid_package_entry(entry));
+        if current.is_some() && !lost_entry { continue; }
+        let matches: Vec<&Candidate> = candidates.iter().filter(|c| c.status == "recognized" && c.executable
             && c.known_id.as_deref() == Some(app.id.as_str()) && trace_exe(&c.path).is_some()).collect();
         // 多入口或多安装不能随意挑一个顶掉内置条目。
-        if matches.len() != 1 { continue; }
-        let candidate = matches[0];
-        reg::set_exe_override_checked(&app.id, &candidate.path)?;
+        let Some(candidate) = single_install(&matches) else { continue };
+        if lost_entry && !can_rebind(store, &app, current.as_deref(), candidate) { continue; }
+        if current.is_none() { reg::set_exe_override_checked(&app.id, &candidate.path)?; }
+        store.launcher_keys.insert(app.id.clone(), candidate.entry_key.clone());
         if !candidate.launch.is_empty() { store.launchers.insert(app.id.clone(), candidate.launch.clone()); }
-        repaired.push(json!({"id":app.id,"name":candidate.name,"path":candidate.path}));
+        else { store.launchers.remove(&app.id); }
+        repaired.insert(app.id);
     }
     Ok(repaired)
 }
 
-fn sync_candidates(store: &mut DiscoveryStore, candidates: &[Candidate]) -> Result<(Vec<Value>, Vec<Value>), String> {
-    forget_rejected(candidates)?;
+fn sync_candidates(store: &mut DiscoveryStore, candidates: &[Candidate]) -> Result<HashSet<String>, String> {
+    reg::invalidate_app_paths();
     let repaired = repair_known(store, candidates)?;
     let previous = reg::discovered();
     let skip = reg::local_claimed_names();
-    let mut kept = Vec::new(); let mut collected = Vec::new();
+    let mut kept = Vec::new();
     for (app, launch) in apps_for(candidates, &skip, &previous) {
         if !launch.is_empty() { store.launchers.insert(app.id.clone(), launch); }
-        if !previous.iter().any(|p| p.id == app.id) { collected.push(json!({"app":app.id,"name":app.name,"path":app.exes[0]})); }
+        else { store.launchers.remove(&app.id); }
         kept.push(app);
     }
-    reg::set_discovered_checked(kept)?;
-    Ok((repaired, collected))
+    // 先确保持久化入口，不能留下一个丢了参数的共享宿主。
+    write_json(&state_file(), &store)?;
+    reg::reconcile_discovered(kept, &rejected_ids(candidates, &previous))?;
+    Ok(repaired)
 }
 
 fn view_of(store: &DiscoveryStore, candidates: &[Candidate], rules_error: &str) -> Value {
     let mut counts = BTreeMap::<String, usize>::new();
     for c in candidates { *counts.entry(c.status.clone()).or_default() += 1; }
-    json!({"ok":true,"candidates":candidates,"counts":counts,"scanned_at":store.scanned_at,
+    let installed = installed_products(store);
+    let products: Vec<_> = installed.values().filter(|p| p.is_agent()).collect();
+    let tools: Vec<_> = installed.values().filter(|p| p.is_tool()).collect();
+    let cfg = reg::load_config();
+    let capabilities:BTreeMap<_,_> = reg::all_apps_raw().into_iter()
+        .filter(|a| installed.contains_key(&a.id))
+        .map(|a| (a.id.clone(),crate::agent_capabilities::resolve(&cfg,&a))).collect();
+    json!({"ok":true,"candidates":candidates,"counts":counts,
+        "capabilities":capabilities,"roots":crate::discover::ai_install_roots(),"scanned_at":store.scanned_at,
         "rules_path":rules_file().to_string_lossy(),"rules_error":rules_error,"probe_error":store.probe_error,
-        "local_only":true,"schema_version":1})
-}
-
-pub(crate) fn record_commit_error(error: &str) {
-    let _guard = DISCOVERY_IO.lock().unwrap_or_else(|p| p.into_inner());
-    if let Ok(mut store) = read_store() { store.probe_error = error.into(); let _ = write_json(&state_file(), &store); }
+        "products":products,"tools":tools,"copilot_host":installed.get("github-copilot").filter(|p| !p.extension_verified),
+        "report":store.report,"local_only":true,"schema_version":2})
 }
 
 pub fn discovery_view() -> Value {
@@ -378,31 +440,14 @@ pub fn discovery_view() -> Value {
     }
 }
 
-// 侧栏重扫与盘点共用同一引擎，只有 recognized 才会进入产品列表。
-pub(crate) fn discovery_apps(skip: &HashSet<String>) -> Vec<AppDef> {
-    let _guard = DISCOVERY_IO.lock().unwrap_or_else(|p| p.into_inner());
-    let Ok(mut store) = read_store() else { return reg::discovered() };
-    match probe() {
-        Ok((traces, warning)) => { store.traces = traces; store.probe_error = warning; store.scanned_at = chrono::Local::now().to_rfc3339(); }
-        Err(e) => { store.probe_error = e; let _ = write_json(&state_file(), &store); return reg::discovered(); }
-    }
-    let (rules, error) = load_rules();
-    if !error.is_empty() { let _ = write_json(&state_file(), &store); return reg::discovered(); }
-    let candidates = classify_store(&store, &rules);
-    if let Err(e) = repair_known(&mut store, &candidates) {
-        store.probe_error = e; let _ = write_json(&state_file(), &store); return reg::discovered();
-    }
-    // 修好内置路径后重新取认领键。保留传入集合里的本程序保留项。
-    let mut current_skip = reg::local_claimed_names(); current_skip.extend(skip.iter().cloned());
-    let apps = apps_for(&candidates, &current_skip, &reg::discovered());
-    for (app, launch) in &apps {
-        if !launch.is_empty() { store.launchers.insert(app.id.clone(), launch.clone()); }
-    }
-    if write_json(&state_file(), &store).is_err() { return reg::discovered(); }
-    if let Err(e) = forget_rejected(&candidates) {
-        store.probe_error = e; let _ = write_json(&state_file(), &store); return reg::discovered();
-    }
-    apps.into_iter().map(|(app, _)| app).collect()
+#[cfg(test)]
+pub(crate) fn preview() -> Result<Vec<Candidate>, String> {
+    let (traces, warning) = probe()?;
+    if !warning.is_empty() { return Err(warning); }
+    let mut store = read_store()?;
+    store.traces = traces;
+    Ok(classify_store(&store, &load_rules().0).into_iter()
+        .filter(|c| c.status == "recognized" && c.executable).collect())
 }
 
 pub(crate) fn launch_entry(app_id: &str) -> Result<Option<PathBuf>, String> {
@@ -413,51 +458,81 @@ pub(crate) fn launch_entry(app_id: &str) -> Result<Option<PathBuf>, String> {
     // 已收录后若原入口被删除，仍交给启动层报错，不能降级执行丢参数的宿主。
     if valid_package_entry(raw) || (path.is_absolute() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))) {
         Ok(Some(path))
-    } else { Err("原始启动入口记录不可用，请重新盘点，未降级启动共享宿主".into()) }
-}
-
-fn stale_paths(candidates: &[Candidate]) -> Vec<Value> {
-    reg::apps().into_iter().filter(|a| reg::resolve_exe(a).is_none()).map(|a| {
-        let found: Vec<_> = candidates.iter().filter(|c| c.known_id.as_deref() == Some(a.id.as_str()) && c.executable).map(|c| c.path.clone()).collect();
-        json!({"id":a.id,"name":a.name,"recorded":a.exes,"found_at":found,"has_profile":reg::profile_dir(&a.id).is_some_and(|p| p.exists())})
-    }).collect()
+    } else { Err("原始启动入口记录不可用，请重新扫描 Agent，未降级启动共享宿主".into()) }
 }
 
 pub fn scan() -> Value {
+    // 探测可耗时数秒。读写决定前才拿锁，并重新加载，保留扫描中途的人工选择。
+    let result = probe();
+    let _command = crate::commands::cmd_guard();
     let _guard = DISCOVERY_IO.lock().unwrap_or_else(|p| p.into_inner());
     let mut store = match read_store() { Ok(s) => s, Err(e) => return json!({"ok":false,"msg":e}) };
-    let (traces, warning) = match probe() {
-        Ok(result) => result,
-        Err(e) => { store.probe_error = e.clone(); let _ = write_json(&state_file(), &store); return json!({"ok":false,"msg":e}); }
-    };
-    store.traces = traces; store.probe_error = warning; store.scanned_at = chrono::Local::now().to_rfc3339();
     let (rules, rules_error) = load_rules();
+    if !rules_error.is_empty() { return json!({"ok":false,"msg":rules_error}); }
+    let traces = match result {
+        Ok((traces, warning)) if warning.is_empty() => traces,
+        other => {
+            let error = match other { Err(e) => e, Ok((_, w)) => format!("{w}，已保留上次结果") };
+            store.probe_error = error.clone();
+            let _ = write_json(&state_file(), &store);
+            return json!({"ok":false,"msg":error});
+        }
+    };
+    for (id, launch) in &store.launchers {
+        if let Some(old) = store.traces.iter().find(|t| !launch.is_empty() && t.launch == *launch) {
+            store.launcher_keys.entry(id.clone()).or_insert_with(|| old.entry_key.clone());
+        }
+    }
+    store.traces = traces;
+    discard_wrong_hosts(&mut store);
+    store.probe_error.clear();
+    // 仅在旧绑定的多项证据一致时修复更名后的无参数专用入口。
     let candidates = classify_store(&store, &rules);
-    let current: BTreeMap<String, Vec<String>> = candidates.iter().filter(|c| c.status == "recognized")
-        .map(|c| (c.id.clone(), vec![format!("{}:{}", c.name, c.path)])).collect();
-    let previous: BTreeMap<String, Vec<String>> = fs::read(snapshot_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let new: Vec<_> = candidates.iter().filter(|c| c.status == "recognized" && !previous.contains_key(&c.id)).map(|c| c.name.clone()).collect();
-    let gone: Vec<_> = previous.iter().filter(|(k,_)| !current.contains_key(*k)).map(|(k,v)|
-        v.first().and_then(|s| s.split_once(':').map(|(name,_)| name.to_string())).unwrap_or_else(|| k.clone())).collect();
-    let stale = stale_paths(&candidates);
-    // 先保存完整候选与人工决定；坏规则/保存失败不能被当成卸载或静默丢决定。
+    let repaired = match sync_candidates(&mut store, &candidates) {
+        Ok(ids) => ids, Err(e) => return json!({"ok":false,"msg":format!("收录未完成，请重试。{e}")}),
+    };
+    let products = installed_products(&store);
+    let mut report = compare(store.products.as_ref(), &products, &repaired);
+    separate_reclassified(&mut report, &candidates);
+    let msg = format!("扫描完成，找到 {} 个可用 Agent", products.values().filter(|p| p.is_agent()).count());
+    store.products = Some(products);
+    store.report = Some(report);
+    store.scanned_at = chrono::Local::now().to_rfc3339();
     if let Err(e) = write_json(&state_file(), &store) { return json!({"ok":false,"msg":e}); }
-    let (repaired, collected) = if rules_error.is_empty() {
-        match sync_candidates(&mut store, &candidates) { Ok(v) => v, Err(e) => return json!({"ok":false,"msg":e}) }
-    } else { (Vec::new(), Vec::new()) };
-    if let Err(e) = write_json(&state_file(), &store) { return json!({"ok":false,"msg":e}); }
-    if rules_error.is_empty() { if let Err(e) = write_json(&snapshot_file(), &current) { return json!({"ok":false,"msg":e}); } }
-    let cat_path = home().join(".agents/catalog.json");
-    let catalog_count = fs::read(&cat_path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|c| c["agents"].as_array().map(Vec::len)).unwrap_or(0);
-    json!({"ok":rules_error.is_empty(),"msg":rules_error,"detected":current.len(),"total_programs":candidates.len(),"new":new,"gone":if rules_error.is_empty(){gone}else{Vec::new()},
-        "first_run":previous.is_empty(),"stale_paths":stale,"repaired":repaired,"collected":collected,
-        "catalog":{"loaded":catalog_count,"path":cat_path.to_string_lossy()},"detail":current,
-        "discovery":view_of(&store,&candidates,&rules_error)})
+    json!({"ok":true,"msg":msg,"discovery":view_of(&store,&candidates,"")})
+}
+
+fn validate_roots(value:&Value) -> Result<Vec<String>,String> {
+    let Some(items) = value.as_array().filter(|v| v.len()<=32) else {return Err("请提供不超过 32 个本地目录".into())};
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let raw = item.as_str().ok_or("目录格式不正确")?.trim().trim_matches('"');
+        let path = Path::new(raw);
+        let local = matches!(path.components().next(),Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::Disk(_)));
+        if !local || !software_probe::local(path) || path.parent().is_none() || path == reg::home()
+            || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+            || path.ancestors().any(software_probe::is_link) || !path.is_dir() {
+            return Err(format!("请选择已存在的本地程序目录，不能是磁盘根、用户主目录或联接目录。请检查 {raw}"));
+        }
+        if seen.insert(crate::discover::norm_path(raw).trim_end_matches('/').to_owned()) { roots.push(raw.to_string()); }
+    }
+    Ok(roots)
 }
 
 pub fn handle_action(payload: &Value) -> Option<Value> {
     let action = payload["action"].as_str()?;
     if action == "discovery_view" { return Some(discovery_view()); }
+    if action == "discovery_roots" {
+        let roots = match validate_roots(&payload["roots"]) {
+            Ok(roots) => roots, Err(msg) => return Some(json!({"ok":false,"msg":msg})),
+        };
+        let mut config = reg::load_config();
+        config["ai_roots"] = json!(roots);
+        if let Err(msg) = reg::save_config_checked(&config) { return Some(json!({"ok":false,"msg":msg})); }
+        return Some(discovery_view());
+    }
     if !matches!(action, "discovery_decide" | "discovery_rules") { return None; }
     Some(change_review(payload))
 }
@@ -484,15 +559,25 @@ fn change_review(payload: &Value) -> Value {
         if !matches!(decision, "include" | "exclude" | "reset") { return json!({"ok":false,"msg":"审核决定不合法"}); }
         let candidates = classify_store(&store, &rules);
         let Some(candidate) = candidates.iter().find(|c| c.id == id) else { return json!({"ok":false,"msg":"候选已变化，请刷新后重试"}); };
-        if decision == "include" && (!candidate.executable || trace_exe(&candidate.path).is_none() || (candidate.status == "excluded" && candidate.decision != "exclude")) {
+        if decision == "include" && (candidate.status != "pending" || candidate.known_id.is_some()
+            || !candidate.executable || trace_exe(&candidate.path).is_none()
+            || (!candidate.launch.is_empty() && !valid_shortcut(&candidate.launch) && !valid_package_entry(&candidate.launch))) {
             return json!({"ok":false,"msg":"此线索没有有效启动入口，或属于辅助程序，不能直接收录"});
         }
         if decision == "exclude" && candidate.known_id.is_some() { return json!({"ok":false,"msg":"此程序由现有产品清单管理，不在候选审核中移除"}); }
         if decision == "reset" { store.decisions.remove(id); } else { store.decisions.insert(id.into(), decision.into()); }
     }
     let candidates = classify_store(&store, &rules);
-    if let Err(e) = write_json(&state_file(), &store) { return json!({"ok":false,"msg":e}); }
+    let before = installed_products(&store);
     if let Err(e) = sync_candidates(&mut store, &candidates) { return json!({"ok":false,"msg":e}); }
+    // 人工审核改变列表，不应在下次扫描时误报为安装或缺失。
+    let after = installed_products(&store);
+    if let Some(baseline) = &mut store.products {
+        baseline.retain(|id, _| !before.contains_key(id) || after.contains_key(id));
+        for (id, product) in after {
+            if !before.contains_key(&id) { baseline.insert(id, product); }
+        }
+    }
     if let Err(e) = write_json(&state_file(), &store) { return json!({"ok":false,"msg":e}); }
     let mut result = view_of(&store, &candidates, "");
     result["msg"] = json!("发现规则/审核决定已保存在本机；未移动或删除程序及账号文件");
@@ -504,6 +589,241 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_maintenance_tools_and_editor_hosts_never_count_as_agent_changes() {
+        let mut old = Products::new();
+        for (id, name, file) in [("bad","卸载 妙手","unins000.exe"),
+                ("tool","Magpie","magpie.exe"),("github-copilot","GitHub Copilot","Code.exe")] {
+            old.insert(id.into(), Product { id:id.into(), name:name.into(), path:file.into(), hidden:true, extension_verified:false });
+        }
+        assert_eq!(old.values().filter(|p| p.is_tool()).count(), 1);
+        assert!(compare(Some(&old), &Products::new(), &HashSet::new()).missing.is_empty());
+        assert!(compare(Some(&Products::new()), &old, &HashSet::new()).added.is_empty());
+    }
+
+    #[test]
+    fn copilot_add_remove_with_same_editor_path() {
+        let id = "github-copilot";
+        let host = Products::from([(id.into(), Product { id:id.into(), name:"GitHub Copilot".into(),
+            path:"Code.exe".into(), hidden:false, extension_verified:false })]);
+        let mut installed = host.clone();
+        installed.get_mut(id).unwrap().extension_verified = true;
+        let changes = |a, b| compare(Some(a), b, &HashSet::new());
+        assert_eq!(changes(&host,&installed).added.len(),1);
+        assert_eq!(changes(&installed,&host).missing.len(),1);
+        assert!(changes(&installed,&installed).added.is_empty());
+    }
+
+    #[test]
+    fn compare_uses_products_not_traces_and_baseline_can_be_empty() {
+        let product = |id: &str, name: &str, path: &str| (id.to_string(), Product {
+            id:id.into(), name:name.into(), path:path.into(), hidden:false, extension_verified:false,
+        });
+        let before = Products::from([
+            product("chat","ChatGPT","C:/v1/ChatGPT.exe"),
+            product("wb","WorkBuddy","D:/WorkBuddy.exe"),
+            product("db","豆包","D:/Doubao.exe"),
+            product("old","别名","C:/old.exe"),
+        ]);
+        let now = Products::from([
+            product("chat","ChatGPT","C:/v2/ChatGPT.exe"),
+            product("wb","WorkBuddy",r"d:\workbuddy.exe"),
+            product("new","别名","C:/new.exe"),
+            product("fixed","扣子","D:/Coze.exe"),
+        ]);
+        let first = compare(None, &before, &HashSet::new());
+        assert!(first.first_run && first.added.is_empty() && first.missing.is_empty());
+        let second = compare(Some(&before), &now, &HashSet::from(["fixed".into()]));
+        assert!(second.added.is_empty());
+        assert_eq!(second.changed.len(), 2);
+        assert_eq!(second.missing.len(), 1);
+        assert_eq!(second.missing[0].name, "豆包");
+        assert_eq!(second.repaired[0].name, "扣子");
+        let repeat = compare(Some(&now), &now, &HashSet::new());
+        assert!(repeat.changed.is_empty() && repeat.added.is_empty() && repeat.missing.is_empty());
+        assert_eq!(compare(Some(&Products::new()), &now, &HashSet::new()).added.len(), 4);
+    }
+
+    #[test]
+    fn old_wrong_shortcuts_are_removed_without_touching_custom_entries() {
+        let shortcut = r"C:\Desktop\ChatGPT.lnk";
+        let mut store = DiscoveryStore { version:1, ..Default::default() };
+        store.traces.push(ProgramTrace { path:r"D:\Browser\firefox.exe".into(),
+            launch:shortcut.into(), ..Default::default() });
+        store.launchers.insert("codex-desktop".into(), shortcut.into());
+        store.launchers.insert("custom-site".into(), shortcut.into());
+        store.launchers.insert("workbuddy".into(), r"shell:AppsFolder\WorkBuddyShareTarget_123!Share".into());
+        discard_wrong_hosts(&mut store);
+        assert_eq!(store.launchers.len(), 1);
+        assert_eq!(store.launchers["custom-site"], shortcut);
+    }
+
+    #[test]
+    fn runtime_and_launcher_fold_only_for_matched_publisher_and_package_disambiguates_cli() {
+        let mut s = DiscoveryStore::default();
+        let launcher = ProgramTrace { source:"shortcut".into(), path:"D:/Doubao/Doubao.exe".into(),
+            name:"豆包".into(), executable:true, publisher:"A".into(), ..Default::default() };
+        s.traces.push(ProgramTrace { source:"process".into(), path:"D:/Doubao/app/Doubao.exe".into(), ..launcher.clone() });
+        s.traces.push(launcher);
+        let classify = |s: &DiscoveryStore| classify_store(s,&RuleSet::default());
+        assert_eq!(classify(&s).len(),1);
+        s.traces[0].publisher = "B".into();
+        assert_eq!(classify(&s).len(),2);
+        s.traces = vec![ProgramTrace { source:"package-entry".into(), name:"Claude".into(),
+            package_id:"Claude_pzs8sxrjxfjjc".into(), path:"D:/Store/Claude.exe".into(),
+            launch:"shell:AppsFolder\\Claude_pzs8sxrjxfjjc!Claude".into(), entry_key:"Claude".into(),
+            executable:true, ..Default::default() }];
+        assert_eq!(classify(&s)[0].known_id.as_deref(),Some("claude-desktop"));
+    }
+
+    #[test]
+    fn renamed_dedicated_shortcut_recovers_only_with_independent_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("Coze.exe");
+        let link = temp.path().join("TRAE轻量版.lnk");
+        for path in [&exe,&link] { fs::write(path,b"x").unwrap(); }
+        let app = reg::apps().into_iter().find(|a| a.id == "coze").unwrap();
+        let mut store = DiscoveryStore { version:1, ..Default::default() };
+        store.launchers.insert("coze".into(), temp.path().join("扣子.lnk").to_string_lossy().into_owned());
+        let shortcut = ProgramTrace { name:"TRAE轻量版".into(), source:"shortcut".into(), executable:true,
+            path:exe.to_string_lossy().into_owned(), publisher:"ByteDance".into(),
+            launch:link.to_string_lossy().into_owned(), ..Default::default() };
+        store.traces.push(ProgramTrace { source:"registry".into(), name:"TRAE轻量版 1.1.54".into(),
+            launch:String::new(), ..shortcut.clone() });
+        store.traces.push(shortcut.clone());
+        let cards = classify_store(&store, &RuleSet::default());
+        assert_eq!(cards.len(),1);
+        assert_eq!(cards[0].launch,shortcut.launch);
+        let eligible = |s: &DiscoveryStore| can_rebind(s,&app,Some(&exe),&cards[0]);
+        assert!(eligible(&store));
+        assert!(!can_rebind(&store,&app,None,&cards[0]));
+        store.launcher_keys.insert("coze".into(),"original-args".into());
+        assert!(!eligible(&store));
+        store.launcher_keys.clear();
+        store.traces.push(ProgramTrace { entry_key:"variant".into(), ..shortcut });
+        assert!(!eligible(&store));
+        store.traces.pop();
+        store.traces[0].publisher = "other".into();
+        assert!(!eligible(&store));
+    }
+
+    #[test]
+    #[ignore = "runs actual local Windows probe with extra temporary installation directory"]
+    fn real_discovery_new_install() {
+        // 写入测试仅在专用子进程执行，数据根必须是刚创建的空目录，不能改动运行中驾驶舱的数据。
+        if let Some(root) = std::env::var_os("COCKPIT_TEST_DISCOVERY_REPLAY") {
+            let root=PathBuf::from(root);
+            assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+            assert!(root.file_name().unwrap().to_string_lossy().starts_with("cockpit-scan-"));
+            assert_eq!(reg::base_dir(), root.join("replay"));
+            fs::create_dir(reg::base_dir()).unwrap();
+            let traces: Vec<ProgramTrace> = serde_json::from_slice(&fs::read(root.join("sample.json")).unwrap()).unwrap();
+            let helper=traces.iter().find(|t|t.executable && t.name=="SyncHelper").unwrap();
+            let (_, [_,old])=classifier::legacy_binding(helper).unwrap();
+            let wrong=crate::agent_capabilities::new_entry(old,helper.name.clone(),helper.path.clone());
+            reg::save_config_checked(&json!({"discovered_apps":[wrong]})).unwrap();
+            write_json(&state_file(),&DiscoveryStore { version:1, traces, ..Default::default() }).unwrap();
+            let mut id=String::new();
+            for _ in 0..2 {
+                let mut store=read_store().unwrap();
+                let cards=classify_store(&store,&RuleSet::default());
+                sync_candidates(&mut store,&cards).unwrap();
+                let apps=reg::discovered_seen();
+                assert_eq!(apps.len(),1);
+                assert_eq!(apps[0].name,"Moonrise");
+                if !id.is_empty() {assert_eq!(id, apps[0].id);}
+                id=apps[0].id.clone();
+            }
+            for (decision,count) in [("exclude",0),("reset",1)] {
+                let result=handle_action(&json!({"action":"discovery_decide","id":id,"decision":decision})).unwrap();
+                assert_eq!(result["ok"],true,"{}",result["msg"]);
+                assert_eq!(reg::discovered_seen().len(),count);
+            }
+            println!("audit replay: stale removed, repeat stable, ignore and restore persisted");
+            return;
+        }
+        let folder=tempfile::tempdir().unwrap();
+        for (name,desc) in [("Moonrise","AI coding assistant"),("UsualText","Text editor"),
+            ("SyncHelper","AI assistant helper"),("AgentMonitor","Monitoring agent")] {
+            let dir=folder.path().join(name);
+            fs::create_dir_all(dir.join("resources/app")).unwrap();
+            fs::write(dir.join(format!("{name}.exe")),b"fixture only").unwrap();
+            fs::write(dir.join("resources/app/package.json"),json!({"name":name,"description":desc}).to_string()).unwrap();
+        }
+        // Windows PowerShell 5 的 ConvertFrom-Json 可能返回嵌套数组，必须同时验证两个目录。
+        let empty=tempfile::tempdir().unwrap();
+        let (traces,warning)=software_probe::collect(&[empty.path().into(),folder.path().into()],&BTreeMap::new()).unwrap();
+        assert!(warning.is_empty(),"{warning}");
+        let sample:Vec<_>=traces.into_iter().filter(|t|Path::new(&t.path).starts_with(folder.path())).collect();
+        // 非内置、无规则、从真实磁盘采集元数据，在内存里走到侧栏登记对象。
+        let results=classifier::classify(&sample,&[],&RuleSet::default(),&BTreeMap::new());
+        let apps=apps_for(&results,&HashSet::new(),&[]);
+        assert_eq!(results.len(),4,"{results:?}");
+        assert_eq!(apps.len(),1,"{results:?}");
+        let app=&apps[0].0;
+        assert_eq!(app.name,"Moonrise");
+        assert!(crate::agent_capabilities::resolve(&Value::Null,app).launch_only);
+        println!("audit synthetic candidates={} admitted={} launch_only=true",results.len(),app.name);
+        let dir=tempfile::Builder::new().prefix("cockpit-scan-").tempdir().unwrap();
+        write_json(&dir.path().join("sample.json"), &sample).unwrap();
+        let status=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","inventory::tests::real_discovery_new_install","--nocapture"])
+            .env("COCKPIT_TEST_DISCOVERY_REPLAY",dir.path())
+            .env("AGENT_COCKPIT_HOME",dir.path().join("replay"))
+            .status().unwrap();
+        assert!(status.success());
+        assert!(dir.path().join("replay/discovery-state.json").is_file());
+    }
+
+    #[test]
+    #[ignore = "read-only local discovery audit"]
+    fn real_discovery_audit() {
+        let mut s = read_store().unwrap();
+        let (traces, warning) = probe().unwrap();
+        let stored = classify_store(&s, &load_rules().0);
+        println!("audit desktop traces={} suggested={:?}", s.traces.len(), stored.iter().filter(|c| c.status == "pending" && c.executable && c.suggested)
+            .map(|c| &c.name).collect::<Vec<_>>());
+        println!("audit desktop recognized={:?}",stored.iter().filter(|c| c.status == "recognized" && c.executable).map(|c| &c.name).collect::<Vec<_>>());
+        assert!(warning.is_empty());
+        s.traces = traces;
+        let candidates = classify_store(&s,&load_rules().0);
+        for app in reg::apps() {
+            let Some(path) = reg::resolve_exe(&app) else { continue };
+            if !s.launchers.get(&app.id).is_some_and(|l| !valid_shortcut(l) && !valid_package_entry(l)) { continue; }
+            let hits: Vec<_> = candidates.iter().filter(|c| c.status == "recognized" && c.executable
+                && c.known_id.as_ref() == Some(&app.id) && trace_exe(&c.path).is_some()).collect();
+            if let Some(c) = single_install(&hits).filter(|c| can_rebind(&s,&app,Some(&path),c)) {
+                println!("audit rebind {}",app.id);
+                s.launchers.insert(app.id,c.launch.clone());
+            } else { println!("audit unresolved {}", app.id); }
+        }
+        let current = installed_products(&s);
+        let rejected = rejected_ids(&candidates, &reg::discovered());
+        let stale: Vec<_> = current.values().filter(|p| p.is_agent() && rejected.contains(&p.id)).map(|p| &p.name).collect();
+        println!("audit pending reclassification={stale:?}");
+        let agents: Vec<_> = current.values().filter(|p| p.is_agent() && !rejected.contains(&p.id)).collect();
+        println!("audit traces={} agents={} ids={:?}", s.traces.len(),agents.len(),agents.iter().map(|p| &p.id).collect::<Vec<_>>());
+        println!("audit suggested={:?}", candidates.iter().filter(|c| c.status == "pending" && c.executable && c.suggested)
+            .map(|c| &c.name).collect::<Vec<_>>());
+        println!("audit recognized={:?}", candidates.iter().filter(|c| c.status == "recognized" && c.executable)
+            .map(|c| &c.name).collect::<Vec<_>>());
+        println!("audit newly inferred={:?}",candidates.iter().filter(|c| c.inferred && c.status=="recognized")
+            .map(|c| (&c.name, &c.sources)).collect::<Vec<_>>());
+        let mut keys = HashSet::new();
+        for p in agents {
+            assert!(keys.insert((crate::discover::norm_path(&p.path),s.launchers.get(&p.id))), "duplicate launch {}",p.id);
+        }
+    }
+
+    #[test]
+    fn old_store_starts_without_product_baseline_and_keeps_choices() {
+        let old: DiscoveryStore = serde_json::from_value(json!({"version":1,
+            "decisions":{"id":"exclude"},"launchers":{"id":"old.lnk"}})).unwrap();
+        assert!(old.products.is_none() && old.report.is_none());
+        assert_eq!(old.decisions["id"], "exclude");
+        assert_eq!(old.launchers["id"], "old.lnk");
+    }
+
+    #[test]
     fn trace_exe_strips_icon_index_and_requires_executable() {
         let tmp = tempfile::tempdir().unwrap();
         let exe = tmp.path().join("Foo.exe"); fs::write(&exe, b"x").unwrap();
@@ -511,6 +831,141 @@ mod tests {
         assert_eq!(trace_exe(&format!("\"{}\"",exe.display())),Some(exe));
         assert!(trace_exe(&tmp.path().to_string_lossy()).is_none());
         assert!(trace_exe("relative.exe").is_none());
+    }
+
+    #[test]
+    fn prior_inferred_tool_is_reclassified_even_when_no_longer_an_agent() {
+        let trace=ProgramTrace {source:"path".into(), name:"Orbit".into(), path:"D:/Tools/orbit.cmd".into(),
+            manifest:"Automation CLI for AI agents".into(), executable:true, ..Default::default()};
+        let (_, [_,id])=classifier::legacy_binding(&trace).unwrap();
+        let mut store=DiscoveryStore {traces:vec![trace.clone()], ..Default::default()};
+        migrate_legacy(&mut store, &HashSet::from([id.clone()]));
+        let results=classify_store(&store,&RuleSet::default());
+        assert!(rejected_ids(&results,&[]).contains(&id));
+        let old=Products::from([(id.clone(), Product {id:id.clone(), name:trace.name, path:trace.path,
+            hidden:false, extension_verified:false})]);
+        let mut report=compare(Some(&old),&Products::new(),&HashSet::new());
+        separate_reclassified(&mut report,&results);
+        assert!(report.missing.is_empty());
+        assert_eq!(report.reclassified[0].id,id);
+        store.decisions.insert(id,"include".into());
+        assert_eq!(classify_store(&store,&RuleSet::default())[0].status,"recognized");
+    }
+
+    #[test]
+    fn legacy_ignore_survives_version_role_and_local_rule_changes() {
+        let mut t=ProgramTrace{source:"registry".into(),name:"Orbit 1.0".into(),path:"D:/Orbit/1.0/Orbit.exe".into(),
+            executable:true,publisher:"Orbit Corp".into(), ..Default::default()};
+        let (stable,[old,_])=classifier::legacy_binding(&t).unwrap();
+        let mut store=DiscoveryStore{traces:vec![t.clone()], ..Default::default()};
+        store.decisions.insert(old.clone(),"exclude".into());
+        migrate_legacy(&mut store,&HashSet::new());
+        assert_eq!(store.aliases[&stable],old);
+        t.name="Orbit 2.0".into(); t.path="D:/Orbit/2.0/Orbit.exe".into();
+        t.description="AI Assistant".into();store.traces=vec![t];
+        let rules=classifier::parse_rules(r#"{"version":1,"rules":[{"id":"orbit","category":"ai","match_exes":["orbit.exe"],"reason":"test"}]}"#).unwrap();
+        for r in [RuleSet::default(),rules] {
+            let c=classify_store(&store,&r);
+            assert_eq!(c[0].id,old);
+            assert_eq!(c[0].status,"excluded");
+        }
+        store.decisions.clear();
+        assert!(classify_store(&store,&RuleSet::default())[0].inferred);
+        store.traces[0].description.clear();
+        let pending=classify_store(&store,&RuleSet::default());
+        assert_eq!(pending[0].status,"pending");
+        assert!(rejected_ids(&pending,&[]).contains(&old));
+    }
+
+    #[test]
+    fn monitored_roots_require_an_explicit_existing_local_directory() {
+        let d=tempfile::tempdir().unwrap();
+        assert_eq!(validate_roots(&json!([d.path(),d.path()])).unwrap().len(),1);
+        for invalid in [r"C:\",r"\\server\share",r"..\shared","relative",""] {
+            assert!(validate_roots(&json!([invalid])).is_err());
+        }
+        assert!(validate_roots(&json!([])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn new_desktop_detected_by_independent_sources_without_registration() {
+        let dir=tempfile::tempdir().unwrap();
+        let exe=dir.path().join("Nebula.exe");
+        fs::write(&exe,b"").unwrap();
+        let mut store=DiscoveryStore::default();
+        let mut line=json!({"name":"Nebula 1.0.0","path":exe,"publisher":"Example Labs",
+            "description":"An AI coding assistant for developers","source":"registry"});
+        let mut lines=line.to_string();
+        line["source"]=json!("shortcut");
+        line["name"]=json!("星云助手");
+        lines.push('\n'); lines.push_str(&line.to_string());
+        store.traces=software_probe::parse_probe(&lines,&BTreeMap::new()).unwrap().0;
+        let cards=classifier::classify(&store.traces,&[],&RuleSet::default(),&store.decisions);
+        assert_eq!(cards.len(),1);
+        let card=&cards[0];
+        assert!(card.inferred && card.known_id.is_none() && card.status=="recognized");
+        let apps=apps_for(&cards,&HashSet::new(),&[]);
+        assert_eq!(apps.len(),1);
+        assert!(crate::agent_capabilities::resolve(&Value::Null,&apps[0].0).launch_only);
+        store.decisions.insert(card.id.clone(),"exclude".into());
+        store.traces.reverse();
+        let ignored=classify_store(&store,&RuleSet::default());
+        assert!(apps_for(&ignored,&HashSet::new(),&[]).is_empty());
+        assert!(rejected_ids(&ignored,&[apps[0].0.clone()]).contains(&card.id));
+        store.decisions.clear();
+        assert_eq!(classify_store(&store,&RuleSet::default())[0].id,card.id);
+    }
+
+    #[test]
+    fn new_cli_and_portable_agent_manifest_are_bound_to_the_program_and_do_not_run_it() {
+        for (file, rel, source, manifest) in [
+            ("Starfall.exe","resources/app","portable",json!({"productName":"Starfall","description":"大模型客户端","scripts":{"postinstall":"PRIVATE"}})),
+            ("starfall.cmd","node_modules/starfall","path",json!({"name":"starfall","bin":{"starfall":"cli.js"},"description":"AI agent for the terminal","token":"PRIVATE"})),
+        ] {
+            let tmp=tempfile::tempdir().unwrap();
+            let exe=tmp.path().join(file);
+            fs::write(&exe,b"not a runnable program").unwrap();
+            let pkg=tmp.path().join(rel);
+            fs::create_dir_all(&pkg).unwrap();
+            let metadata=pkg.join("package.json");
+            fs::write(&metadata,manifest.to_string()).unwrap();
+            let input=json!({"name":"Starfall","path":exe,"source":source,"publisher":"Example"}).to_string();
+            let read=||software_probe::parse_probe(&input,&BTreeMap::new()).unwrap().0;
+            if file.ends_with(".cmd") {
+                assert!(read()[0].manifest.is_empty(), "missing bin script");
+                fs::write(pkg.join("cli.js"),b"fixture").unwrap();
+            }
+            let found=read();
+            assert!(!serde_json::to_string(&found).unwrap().contains("PRIVATE"));
+            let classify=|t:&[ProgramTrace]|classifier::classify(t,&[],&RuleSet::default(),&BTreeMap::new());
+            let c=classify(&found);
+            assert!(c[0].inferred && c[0].status=="recognized");
+            fs::write(metadata,br#"{"name":"other","description":"AI agent","bin":{"other":"test"}}"#).unwrap();
+            assert_eq!(classify(&read())[0].status,"pending");
+        }
+    }
+
+    #[test]
+    fn officeplus_reclaims_launcher_only_not_installer_or_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("OfficePLUSAgent");
+        fs::create_dir_all(root.join("launcher")).unwrap();
+        for name in ["Uninst.exe","officeplus-agent-bootstrapper.exe","node.exe"] {
+            fs::write(root.join(name),b"x").unwrap();
+        }
+        let line = json!({"source":"registry","name":"OfficePLUS Agent","path":root}).to_string();
+        assert!(!parse_probe(&line).unwrap().0[0].executable);
+        let launcher = root.join("launcher/OfficePLUS.AgentLauncher.exe");
+        fs::write(&launcher,b"x").unwrap();
+        let mut traces = parse_probe(&line).unwrap().0;
+        traces.push(ProgramTrace { source:"shortcut".into(),name:"OfficePLUS AI Assistant".into(),executable:true,
+            path:root.join("officeplus-agent-bootstrapper.exe").to_string_lossy().into_owned(), ..Default::default() });
+        let cards = classify_store(&DiscoveryStore { traces,..Default::default() },&RuleSet::default());
+        assert_eq!(cards.iter().filter(|c| c.status == "recognized").count(),1);
+        assert!(cards.iter().any(|c| c.known_id.as_deref() == Some("officeplus-agent") && Path::new(&c.path) == launcher));
+        assert!(cards.iter().any(|c| c.status == "excluded" && c.path.ends_with("bootstrapper.exe")));
+        let app = reg::apps().into_iter().find(|a| a.id == "officeplus-agent").unwrap();
+        assert!(!app.isolatable && app.profile.is_none());
     }
 
     #[test]
@@ -555,9 +1010,33 @@ mod tests {
         assert_eq!(apps.len(),1); assert!(!apps[0].0.isolatable); assert!(apps[0].0.profile.is_none());
     }
 
+    /// 同一 exe 的两种叫法（注册表 "Coze 1.1.53" + 快捷方式「扣子」）算**一份安装**，
+    /// 内置条目该被认回本机路径；真有两份安装（不同目录）时仍然拒绝自动挑一个。
     #[test]
-    fn shortcut_paths_with_spaces_are_preserved_opaque_and_shared_entries_stay_distinct() {
-        let host = r"C:\Program Files\Vendor\host.exe";
+    fn same_exe_under_two_names_is_one_install_but_two_paths_is_not() {
+        let exe = r"D:\Apps\Coze\Coze.exe";
+        let card = |name: &str, path: &str| Candidate {
+            id: format!("auto-inventory-{name}"), name: name.into(), path: path.into(),
+            launch: String::new(), entry_key: String::new(), description: String::new(),
+            publisher: String::new(), package_id: String::new(), sources: vec!["registry".into()],
+            status: "recognized".into(), decision: String::new(), reasons: vec![],
+            known_id: Some("coze".into()), inferred:false, suggested:false, executable: true,
+        };
+        let one = [card("Coze 1.1.53", exe), card("扣子", exe)];
+        let refs: Vec<&Candidate> = one.iter().collect();
+        // 同路径多张卡算一份安装；挑哪张按显示名排序（"Coze 1.1.53" 在前），结果可复现。
+        assert_eq!(single_install(&refs).map(|c| c.name.as_str()), Some("Coze 1.1.53"));
+
+        let two = [card("Coze 1.1.53", exe), card("扣子", r"E:\Portable\Coze\Coze.exe")];
+        let refs: Vec<&Candidate> = two.iter().collect();
+        assert!(single_install(&refs).is_none(), "两处安装不能替用户挑一个");
+        let mut other = card("扣子", exe);
+        other.entry_key = "another".into();
+        assert!(single_install(&[&one[0], &other]).is_none(), "共用宿主的不同入口不可随意选择");
+    }
+
+    #[test]
+    fn shortcut_paths_with_spaces_are_preserved_opaque_and_shared_entries_stay_distinct() {        let host = r"C:\Program Files\Vendor\host.exe";
         let traces = vec![
             ProgramTrace {name:"Unknown Suite".into(),path:host.into(),entry_key:"A1".into(),
                 launch:r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Entry one.lnk".into(),executable:true,..Default::default()},

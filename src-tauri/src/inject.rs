@@ -11,7 +11,7 @@
 //   Qoder 系  ~/.qoder-cn/settings.json / ~/.qoder/settings.json 的 providers 映射，
 //             条目 id 形如 qoder-custom-<uuid>，字段与手工添加的完全一致
 //   WorkBuddy ~/.workbuddy/models.json 的明文数组，一个模型一条
-//             （WorkBuddy 与 WorkBuddy 国际版共用这一份，写一次两边都有）
+//             （WorkBuddy 与 WorkBuddy AI共用这一份，写一次两边都有）
 //   TraeWork  本机没有明文 provider 落点（模型清单是 state.vscdb 里服务端下发的缓存），
 //             不做直写
 use crate::registry as reg;
@@ -51,7 +51,7 @@ const TARGETS: &[Target] = &[
         app: "workbuddy",
         label: "WorkBuddy",
         kind: Kind::WorkbuddyModels,
-        note: "写进 ~/.workbuddy/models.json，一个模型一条；WorkBuddy 国际版共用这一份，写一次两边都有",
+        note: "写进 ~/.workbuddy/models.json，一个模型一条；WorkBuddy AI共用这一份，写一次两边都有",
     },
 ];
 

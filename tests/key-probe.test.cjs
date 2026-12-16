@@ -121,7 +121,7 @@ function fixtureSite() {
   };
 }
 
-function fixture({ site = fixtureSite(), reply = () => ({ ok: true }) } = {}) {
+function fixture({ site = fixtureSite(), reply = () => ({ ok: true }), getSite = null } = {}) {
   const document = stubDocument();
   const calls = [];
   const storage = new Map();
@@ -137,7 +137,9 @@ function fixture({ site = fixtureSite(), reply = () => ({ ok: true }) } = {}) {
   run([appBlock('function el('), appBlock('function btn(')].join('\n'));
   run(toolsSource, 'key-tools.js');
   const tools = ctx.createKeyTools({
-    el: ctx.el, btn: ctx.btn, getSite: (id) => id === site.id ? site : undefined, invoke,
+    el: ctx.el, btn: ctx.btn,
+    getSite: getSite || ((id) => (id === site.id ? site : undefined)),
+    invoke,
     toast: () => {}, reload: async () => { reloads += 1; },
     onKeysChanged: () => { repaints += 1; },
     storage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
@@ -364,6 +366,36 @@ test('获取目录失败保留这一组已有的缓存，不向候选密钥或�
   assert.equal(button(f.root, '获取模型').disabled, false);
 });
 
+test('获取目录成功时，轮询换掉站点对象也不能把刚拿到的目录抹掉', async () => {
+  // 她报的现象（2026-12-06）：第一次点「获取模型」没反应，等一会儿又回到"没获取过"，
+  // 必须按第二次才出来。原因是请求在途时 4 秒轮询把站点换成了新对象，
+  // 而刚写进去的目录挂在了旧对象上，refresh() 一换就丢。
+  const site = fixtureSite();
+  const key = site.keys[0];
+  const pending = deferred();
+  // 轮询换人：内容相同但引用不同的站点对象（模拟 get_state 每 4 秒返回新数组）
+  const polled = { ...site, group_model_catalogs: [] };
+  let polledNow = false;
+  const f = fixture({
+    site,
+    reply: (payload) => (payload.action === 'group_models' ? pending.promise : { ok: true }),
+    getSite: (id) => {
+      if (id !== site.id) return undefined;
+      // 轮询到达前给旧对象，到达后给新对象
+      return polledNow ? polled : site;
+    },
+  });
+  f.tools.openModels(site, '团队');
+  // 请求在途 → 轮询到达，站点对象被换掉
+  const clicked = button(f.root, '获取模型').click();
+  polledNow = true;
+  pending.resolve({ ok: true, msg: '获取到 3 个模型', catalog: { ...catalog(key), models: ['模型-1', '模型-2', '模型-3'] } });
+  await clicked;
+  // refresh() 会重建列表元素，所以按当前 DOM 重新取
+  assert.match(byClass(f.root, 'key-model-list').textContent, /模型-1/, '第一次点就该把目录显示出来');
+  assert.match(byClass(f.root, 'key-tool-status').textContent, /3 个模型/);
+});
+
 test('检测和模型目录只接受打码记录，无原文读取、密钥输入或原文桥接字段', async () => {
   const site = fixtureSite();
   const secretFields = ['key', 'secret', 'token', 'key_plain', 'plain_key', 'api_key'];
@@ -399,11 +431,13 @@ test('检测和模型目录只接受打码记录，无原文读取、密钥输�
   }
 });
 
-test('app.js 密钥行保留测试与请求两个入口，点开都不立即发请求', async () => {
+test('app.js 密钥行保留测试与请求两个入口：测试一键直测，请求先开弹窗', async () => {
   const f = fixture();
   const opened = [];
+  const tested = [];
   Object.assign(f.ctx, {
     keyTools: {
+      testNow: (site, key) => tested.push(key.id),
       openProbe: (site, options) => opened.push(options.mode),
       groupPicker: () => f.ctx.el('select', { aria: { label: '密钥所属分组' } }),
       probeChip: () => f.ctx.el('span', {}),
@@ -418,15 +452,17 @@ test('app.js 密钥行保留测试与请求两个入口，点开都不立即发�
   const labels = icons.map((icon) => icon.getAttribute('aria-label'));
   assert.ok(labels.includes('测试'), `测试按钮应在：${labels.join('/')}`);
   assert.ok(labels.includes('请求'), `请求按钮应在：${labels.join('/')}`);
-  assert.ok(aria(row, '密钥所属分组'));
-  for (const icon of icons) {
-    if (['测试', '请求'].includes(icon.getAttribute('aria-label'))) await icon.click();
-  }
-  assert.deepEqual(opened, ['catalog', 'chat'], '测试只读目录、请求才真发一次，两个入口不能合并');
+  await icons.find((icon) => icon.getAttribute('aria-label') === '测试').click();
+  assert.deepEqual(tested, [key.id], '测试应一键直接开始，不弹窗');
+  assert.deepEqual(opened, [], '测试不再打开选择弹窗');
+  await icons.find((icon) => icon.getAttribute('aria-label') === '请求').click();
+  assert.deepEqual(opened, ['chat'], '请求保持原样：先开弹窗');
 });
 
-test('app.js 密钥行两个入口打开后都固定这条密钥，且不立即发请求', async () => {
-  const f = fixture();
+test('测试一键直测：固定这条密钥、默认第一个接入点读一次目录；请求打开后仍固定这条密钥', async () => {
+  const f = fixture({
+    reply: () => ({ ok: true, msg: '目录可读（5ms）：读到 1 个模型', elapsed_ms: 5, checked_at: '2026-12-06 21:00:00' }),
+  });
   Object.assign(f.ctx, {
     keyTools: f.tools, keySelSig: (siteId, keyId) => `${siteId}|${keyId}`, keySel: () => new Set(),
     dragDot: () => f.document.createElement('span'), expChip: () => null, wireKeyDrag: () => {},
@@ -435,11 +471,17 @@ test('app.js 密钥行两个入口打开后都固定这条密钥，且不立即�
   const key = f.site.keys[0];
   const row = f.ctx.keyRow(f.site, key);
   const icons = descendants(row, hasClass('iconbtn'));
-  const catalogIcon = icons.find((icon) => icon.getAttribute('aria-label') === '测试');
-  await catalogIcon.click();
+  await icons.find((icon) => icon.getAttribute('aria-label') === '测试').click();
+  assert.equal(f.calls.length, 1, '一键测试应立刻发一次目录请求');
+  assert.deepEqual({
+    action: f.calls[0].action, site: f.calls[0].site, id: f.calls[0].id,
+    base: f.calls[0].base, format: f.calls[0].format,
+  }, {
+    action: 'key_catalog_check', site: f.site.id, id: key.id, base: CHAT.url, format: CHAT.format,
+  });
+  await icons.find((icon) => icon.getAttribute('aria-label') === '请求').click();
   assert.match(byClass(f.root, 'key-tool-fixed').textContent, /主用/);
-  assert.equal(byId(f.root, 'key-probe-choice').getAttribute('aria-label'), '请求的接入点');
-  assert.equal(f.calls.length, 0);
+  assert.equal(f.calls.length, 1, '请求弹窗打开时不该发请求');
 });
 
 test('新建分组：保存后立刻关窗，不等整页刷新，新组立刻出现在下拉里', async () => {
@@ -543,44 +585,95 @@ test('app.js 站点卡有分组管理与获取模型两个入口，各自只开�
   assert.equal(f.calls.length, 0);
 });
 
-test('app.js 保存并检测先持久化并刷新，再以刷新的打码记录打开检测弹窗', async () => {
+test('app.js 保存并检测：落盘成功立刻关窗并发起一键测试，不等整页刷新', async () => {
   const f = fixture();
   const saveResult = deferred();
-  const refresh = deferred();
   const trace = [];
-  const saveButton = f.document.createElement('button');
+  const buttons = new Map();
+  for (const id of ['km-save', 'km-next', 'km-test']) {
+    const b = f.document.createElement('button');
+    buttons.set(id, b);
+  }
   const [savedKey] = f.site.keys;
   const item = { id: savedKey.id, group: savedKey.group, key: '' };
+  const siteObj = { ...f.site, keys: [...f.site.keys] };
   Object.assign(f.ctx, {
-    $: (id) => { assert.equal(id, 'km-test'); return saveButton; },
+    $: (id) => buttons.get(id) || null,
     keyEditing: { site: f.site, key: { id: savedKey.id, masked: 'dummy-••••-旧' } },
     S: { data: { keys: [] } },
+    keySaving: false,
     collectKeyItem: () => item,
+    setKeySaveBusy: (on, which) => {
+      if (on) trace.push(`忙:${which}`);
+      for (const b of buttons.values()) b.disabled = on;
+    },
     invoke: async (command, { payload }) => {
       assert.equal(command, 'action');
       assert.deepEqual(plain(payload), { action: 'key_upsert_key', site: f.site.id, item });
       trace.push('保存');
       return saveResult.promise;
     },
-    load: async () => { trace.push('刷新'); await refresh.promise; f.ctx.S.data.keys = [f.site]; },
+    applySiteLocally: (site) => { f.ctx.S.data.keys = [site]; },
+    renderKeys: () => {},
+    toast: (message) => { if (!message) assert.fail('不该弹空提示'); },
+    load: () => { trace.push('刷新(后台)'); return new Promise(() => {}); },
     closeKeyModal: () => { trace.push('关闭编辑'); f.ctx.keyEditing = null; },
-    keyTools: { openProbe: (site, { key }) => { trace.push('打开检测'); assert.equal(key, savedKey); f.tools.openProbe(site, { key }); } },
-    toast: (message) => assert.fail(message),
+    keyTools: { testNow: (site, key) => { trace.push('一键检测'); assert.equal(key.id, savedKey.id); } },
+    lastKeysWrite: 0,
   });
   f.run(appBlock("$('km-test').addEventListener('click',", '\n  });'));
-  const completed = saveButton.click();
-  assert.deepEqual(trace, ['保存']);
-  assert.equal(saveButton.disabled, true);
-  assert.equal(f.root.children.length, 0);
-  saveResult.resolve({ ok: true });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(trace, ['保存', '刷新']);
-  assert.equal(f.root.children.length, 0);
-  refresh.resolve();
+  const completed = buttons.get('km-test').click();
+  assert.deepEqual(trace, ['忙:test', '保存']);
+  assert.equal(buttons.get('km-test').disabled, true, '保存中三个按钮都应锁住');
+  saveResult.resolve({ ok: true, msg: '已新增该 key', id: savedKey.id, site_obj: siteObj });
   await completed;
-  assert.deepEqual(trace, ['保存', '刷新', '关闭编辑', '打开检测']);
-  assert.match(byClass(f.root, 'key-tool-fixed').textContent, /dummy-••••-A/);
-  assert.equal(byId(f.root, 'key-probe-model').value, MANUAL, '没有目录时模型框应停在手输项上');
+  assert.deepEqual(trace, ['忙:test', '保存', '关闭编辑', '刷新(后台)', '一键检测'],
+    '关窗在前、刷新在后台、一键检测不依赖刷新是否落地');
+  assert.equal(f.calls.length, 0, '一键检测走的是 testNow，不在这个切片里发请求');
+});
+
+test('app.js 保存站点：连点只保存一次，成功后立刻关窗，整页刷新不挡关窗', async () => {
+  const f = fixture();
+  const saveResult = deferred();
+  const trace = [];
+  const saveButton = f.document.createElement('button');
+  saveButton.textContent = '保存站点';
+  Object.assign(f.ctx, {
+    $: (id) => (id === 'sm-save' ? saveButton : null),
+    siteEditing: { id: '' },
+    siteSaving: false,
+    collectPosts: () => [{ format: 'openai', url: 'https://x.example.com/v1/chat/completions' }],
+    invoke: async (command, { payload }) => {
+      assert.equal(command, 'action');
+      assert.equal(payload.action, 'key_upsert');
+      trace.push('保存');
+      return saveResult.promise;
+    },
+    closeSiteModal: () => trace.push('关窗'),
+    applySiteLocally: () => trace.push('就地重画'),
+    S: { data: { keys: [] }, keysOpen: {} },
+    renderKeys: () => {},
+    toast: () => {},
+    openKeyModal: () => trace.push('打开密钥表单'),
+    load: () => { trace.push('刷新(后台)'); return new Promise(() => {}); },
+    lastKeysWrite: 0,
+  });
+  // 表单上只服务这个切片的三个输入
+  const name = f.document.createElement('input'); name.value = '新站';
+  const kind = f.document.createElement('input'); kind.value = 'relay';
+  const home = f.document.createElement('input'); home.value = '';
+  const note = f.document.createElement('input'); note.value = '';
+  const ids = { 's-name': name, 's-kind': kind, 's-home': home, 's-note': note, 'sm-save': saveButton };
+  Object.assign(f.ctx, { $: (id) => ids[id] || null });
+  f.run(appBlock('async function saveSiteModal('));
+  const first = f.ctx.saveSiteModal();
+  const second = f.ctx.saveSiteModal();
+  assert.equal(saveButton.disabled, true, '第一下点完按钮就该锁住');
+  assert.equal(saveButton.textContent, '保存中…');
   assert.equal(f.calls.length, 0);
+  saveResult.resolve({ ok: true, msg: '已新增站点', site: 'p-new', site_obj: { id: 'p-new', name: '新站', kind: 'relay', base_urls: [], keys: [] } });
+  await Promise.all([first, second]);
+  assert.deepEqual(trace, ['保存', '关窗', '就地重画', '打开密钥表单', '刷新(后台)'],
+    '连点只保存一次；关窗在后台刷新之前');
   assert.equal(saveButton.disabled, false);
 });
