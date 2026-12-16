@@ -99,6 +99,26 @@ fn num_text(v: f64) -> String {
     }
 }
 
+/// 每家的计量单位。agenthub 回包里带了 `unit` 就用它；老日志没有这一栏时按这张表回落。
+/// 豆包发的是「额度」、玻尔是「光子」，其余签到产品是「积分」；活跃地图是打卡型活动，
+/// 单位写「活跃」而不是硬套「积分」（它本来就不发积分）。
+/// 前端 app.js 的 CI_UNITS 是同一套口径，两边别各写一份。
+pub fn store_unit(store: &str) -> &'static str {
+    match store {
+        "doubao" => "额度",
+        "bohrium" => "光子",
+        "workbuddy-activity" => "活跃",
+        _ => "积分",
+    }
+}
+
+/// 一条结果自带的单位：优先厂商/agenthub 给的 `unit`，没给就按 store 回落。
+fn item_unit(item: &Value, store: &str) -> String {
+    item["unit"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| store_unit(store).to_string())
+}
+
 /// Bound read-only status queries even if the resolver stalls.
 fn query_output(mut command: std::process::Command) -> Result<std::process::Output, String> {
     use std::io::Read;
@@ -178,7 +198,7 @@ fn load_state() -> Value {
         Some(o) => o.clone(),
         None => serde_json::Map::new(),
     };
-    for (k, d) in [("done", json!({})), ("log", json!([])), ("pending", json!({})), ("arrived", json!([])), ("expired", json!([])), ("auto_fails", json!({})), ("hidden_accounts", json!([])), ("hidden_by_card", json!([]))] {
+    for (k, d) in [("done", json!({})), ("log", json!([])), ("pending", json!({})), ("arrived", json!([])), ("expired", json!([])), ("auto_fails", json!({})), ("hidden_accounts", json!([])), ("hidden_by_card", json!([])), ("growth_seen", json!({})), ("growth_notices", json!([]))] {
         if !o.contains_key(k) {
             o.insert(k.into(), d);
         }
@@ -186,15 +206,19 @@ fn load_state() -> Value {
     let mut state = Value::Object(o);
     normalize_legacy_workbuddy(&mut state);
     backfill_log_times(&mut state);
+    backfill_log_units(&mut state);
     state
 }
 
-// A product-only entry has no stable owner after login changes. Retain ambiguous
+// Product-only entries have no stable owner after login changes. Retain ambiguous
 // history, but never query the newly logged-in account to settle an older claim.
+// WorkBuddy AI 2026-12-17 起改为「签到领积分」，旧的每日活跃奖励（30 积分次日到账）
+// 已停止发放；遗留的 pending 同样归档，不再轮询到账。
 fn normalize_legacy_workbuddy(st: &mut Value) {
     let pending = st["pending"].as_object().cloned().unwrap_or_default();
     for (key, entry) in pending {
-        if key == "workbuddy-intl" || key.starts_with("workbuddy-intl|") {
+        if key == "workbuddy-intl" || key.starts_with("workbuddy-intl|")
+            || key.starts_with("workbuddy-intl@") {
             if !st["unassigned_pending"].is_object() { st["unassigned_pending"] = json!({}); }
             st["unassigned_pending"][&key] = entry;
             st["pending"].as_object_mut().map(|o| o.remove(&key));
@@ -294,6 +318,122 @@ fn backfill_log_times(st: &mut Value) {
             }
         }
         if let Some(t) = hit { row["at_time"] = json!(t); }
+    }
+}
+
+/// 给老日志补上「单位」和能确定的「金额」。
+///
+/// 2026-12-16 用户要求：签到日志每一条都要写清本次获得多少、单位是什么
+/// （豆包是「额度」、玻尔是「光子」），不管是驾驶舱领的、自动领的，还是自己在
+/// 官方客户端签的。新记录在写入时就带 `credit` / `reward` / `unit`；这里只补历史上
+/// 当时没记的那些：
+///   ① `unit` 按 store 口径补齐（已有值不动）；
+///   ② `credit` 先从消息里的「30 积分 / 200 额度 / 10 光子」认；
+///   ③ 外部签到那几条当时只写了文案，按各家固定日奖励补：小浣熊 300 积分、
+///      WorkBuddy AI 30 积分、豆包 200 额度（周一翻倍 400）；活跃地图是打卡型活动、
+///      本来就不发积分，不补金额；
+///   ④ 其余认不出的（MiniMax / 旅行猫这种每天金额会变的）保持空——界面写「—」，
+///      不拿现在的日奖励冒充历史。
+fn backfill_log_units(st: &mut Value) {
+    let rows = match st["log"].as_array_mut() {
+        Some(r) => r,
+        None => return,
+    };
+    for row in rows.iter_mut() {
+        let store = row["store"].as_str().unwrap_or("").to_string();
+        let has_unit = row["unit"].as_str().map(|s| !s.trim().is_empty()).unwrap_or(false);
+        if !has_unit {
+            row["unit"] = json!(store_unit(&store));
+        }
+        let credit_missing = row.get("credit").map(|v| v.is_null()).unwrap_or(true);
+        if !credit_missing {
+            continue;
+        }
+        // 只有真领到 / 已领过 / 在等到账 / 外部签到才补金额；失败的重试行不碰
+        let successish = row["claimed"].as_bool() == Some(true)
+            || row["already"].as_bool() == Some(true)
+            || row["settling"].as_bool() == Some(true)
+            || row["arrived"].as_bool() == Some(true)
+            || row["source"].as_str() == Some("external");
+        if !successish {
+            continue;
+        }
+        let msg = row["message"].as_str().unwrap_or("");
+        if let Some((amount, unit)) = parse_amount_in_message(msg) {
+            row["credit"] = json!(amount);
+            if !has_unit {
+                row["unit"] = json!(unit);
+            }
+            continue;
+        }
+        if row["source"].as_str() == Some("external") {
+            if let Some((amount, unit)) = fixed_external_reward(&store, row["at"].as_str().unwrap_or("")) {
+                row["credit"] = json!(amount);
+                row["unit"] = json!(unit);
+            }
+        }
+    }
+    // 旅行猫派出那一行（settling）当时没记本趟奖励：按它后面最近一笔领到的积分补上
+    // （派出 → 到点 → 领取，一天最多派一趟；下一笔领取就是这一趟的）。
+    let claims: Vec<(usize, String)> = rows.iter().enumerate()
+        .filter(|(_, r)| r["store"] == "workbuddy-travel"
+            && r["claimed"].as_bool() == Some(true) && r["credit"].as_f64().is_some())
+        .map(|(i, r)| (i, format!("{} {}", r["at"].as_str().unwrap_or(""), r["at_time"].as_str().unwrap_or(""))))
+        .collect();
+    for i in 0..rows.len() {
+        let needs = rows[i]["store"] == "workbuddy-travel"
+            && rows[i]["settling"].as_bool() == Some(true)
+            && rows[i]["claimed"].as_bool() != Some(true)
+            && rows[i]["reward"].is_null()
+            && rows[i]["credit"].is_null();
+        if !needs { continue; }
+        let stamp = format!("{} {}", rows[i]["at"].as_str().unwrap_or(""), rows[i]["at_time"].as_str().unwrap_or(""));
+        if let Some((j, _)) = claims.iter().find(|(j, s)| *j > i && *s >= stamp) {
+            let amount = rows[*j]["credit"].clone();
+            rows[i]["reward"] = amount;
+        }
+    }
+}
+
+/// 从文案里认「紧挨着单位词前面的那个数」：`跟踪这一天的 30 积分` → (30, "积分")。
+/// 只认 积分 / 额度 / 光子 三个单位词；日期、token 数这些不带单位词的数不认。
+fn parse_amount_in_message(msg: &str) -> Option<(f64, &'static str)> {
+    for unit in ["积分", "额度", "光子"] {
+        for (idx, _) in msg.match_indices(unit) {
+            let trimmed = msg[..idx].trim_end();
+            let bytes = trimmed.as_bytes();
+            let mut start = bytes.len();
+            while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+                start -= 1;
+            }
+            if start < bytes.len() {
+                if let Ok(v) = trimmed[start..].parse::<f64>() {
+                    if v.is_finite() {
+                        return Some((v, unit));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 外部签到没有记录当时的金额时，按各家固定的日奖励补。
+/// 只补「每天金额固定」的三家：小浣熊 300 积分、WorkBuddy AI 30 积分、
+/// 豆包 200 额度（周一翻倍 400，见 agenthub 的 DOUBAO_DAILY 注释）。
+/// 其余几家每天奖励会变（MiniMax / 旅行猫 / WorkBuddy 活动档位），不在这里猜。
+fn fixed_external_reward(store: &str, date: &str) -> Option<(f64, &'static str)> {
+    match store {
+        "raccoon" => Some((300.0, "积分")),
+        "workbuddy-intl" => Some((30.0, "积分")),
+        "doubao" => {
+            use chrono::Datelike;
+            let monday = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .map(|d| d.weekday() == chrono::Weekday::Mon)
+                .unwrap_or(false);
+            Some((if monday { 400.0 } else { 200.0 }, "额度"))
+        }
+        _ => None,
     }
 }
 
@@ -429,8 +569,8 @@ pub fn refresh() -> Value {
                 expanded.as_array().cloned().unwrap_or_default(),
                 &store_visible,
             ));
-            // 「没找到登录态 <路径>」先改写成「未登录」再往下走：后面那几步（WorkBuddy AI 活跃判定、
-            // 外部签到认领）都不该把"没登过"当错误看
+            // 「没找到登录态 <路径>」先改写成「未登录」再往下走：后面的外部签到认领
+            // 不该把"没登过"当错误看
             soften_missing_login(&mut items);
             let _guard = LEDGER_WRITE.lock().unwrap();
             let mut st = load_state();
@@ -438,7 +578,10 @@ pub fn refresh() -> Value {
             // 免得这份旧 items 把刚写的隐藏盖回去、界面要等下一轮才重新藏起来。
             reconcile_hidden_marks(&mut items, &st);
             record_external_signins(&items, &mut st);
-            apply_workbuddy_statuses(&mut items, &st);
+            // 成长计划新任务：WorkBuddy 只读状态里顺带带回来了任务清单（agenthub 的 ci_workbuddy）
+            if let Some(rows) = items.as_array() {
+                observe_growth_tasks(&mut st, rows);
+            }
             // 「累计获得」从积分包台账算（一笔一行加起来），比厂商的累计字段覆盖广得多
             apply_earned(&mut items);
             // 中转站行追加在最后：它们不走 agenthub，但要和厂商行摆在一张表里。
@@ -463,55 +606,6 @@ pub fn refresh() -> Value {
             set_last_error(Some(e.clone()));
             json!({ "ok": false, "msg": e })
         }
-    }
-}
-
-/// WorkBuddy AI 账单只有到账时间，没有活跃日期。今天"用过没有"有两个来源：
-/// ① agenthub 读桌面端自己的会话库（按 user_id）——她在客户端自己聊过就认得出来；
-/// ② 驾驶舱自己发过的那句（done 记账，或今天挂进 pending 的那条）。
-/// 到账归属仍只按次日结算惯例推测；不能拿今早的到账堵住今天的活跃。
-fn apply_workbuddy_status(item: &mut Value, st: &Value) {
-    if item["product"].as_str() != Some("workbuddy-intl") || item.get("error").is_some() {
-        return;
-    }
-    // 隐藏的号不套"今天已活跃"：它的状态列写的是「已隐藏」，不该在背后被改成已签；
-    // 名下账号全藏起来的产品行同理（它代表的就是那个被藏起来的号）
-    if item["hidden"].as_bool() == Some(true) || item["all_hidden"].as_bool() == Some(true) {
-        return;
-    }
-    let today = item["today"].as_str().unwrap_or("").to_string();
-    if today.is_empty() { return; }
-    let account = item["ledger_account"].as_str().unwrap_or_else(||
-        if item["scope"].as_str() == Some("account") { item["account"].as_str().unwrap_or("") } else { "" });
-    let key = if account.is_empty() { "workbuddy-intl".to_string() }
-              else { format!("workbuddy-intl@{account}") };
-    // pending 里今天这一条同样说明"已经发过"：done 是明文的键值账，账号卡改名、
-    // 或者文件被别的产品整段覆盖时会丢；pending 的键自带当天日期，比 done 更难丢。
-    // 她 2026-11-03："点过一轮发一句对话了，还让我重新发"——丢的正是这个键。
-    let pend_key = format!("{key}|{today}");
-    let done_today = st["done"][&key].as_str() == Some(today.as_str())
-        || st["pending"].get(&pend_key).map(|v| v.is_object()).unwrap_or(false)
-        || item["signed_today"].as_bool() == Some(true);
-    if !done_today { return; }
-    let inferred = item["inferred_today_arrival"].as_bool() == Some(true);
-    let at = item["activity_at"].as_str().unwrap_or("").to_string();
-    let note = item["note"].as_str().unwrap_or("").to_string();
-    item["signed_today"] = json!(true);
-    item["claimable"] = json!(false);
-    item["words"]["done"] = json!(if inferred { "已活跃·推测到账" } else { "今天已活跃" });
-    item["words"]["done_act"] = json!("今天已用过");
-    item["note"] = json!(if at.is_empty() {
-        format!("台账已记录今天的活跃，今天的积分{}；{note}",
-            if inferred { "有推测属于今天的到账记录，归属未经厂商确认" }
-            else { "尚未发现到账记录" })
-    } else {
-        note
-    });
-}
-
-fn apply_workbuddy_statuses(items: &mut Value, st: &Value) {
-    if let Some(arr) = items.as_array_mut() {
-        for item in arr { apply_workbuddy_status(item, st); }
     }
 }
 
@@ -688,20 +782,50 @@ fn log_hit_today(st: &Value, store: &str, account: &str, today: &str) -> bool {
     })).unwrap_or(false)
 }
 
-fn append_external(st: &mut Value, store: &str, account: &str, today: &str, message: &str) {
-    append_external_at(st, store, account, today, &now_hms(), message);
+fn append_external(st: &mut Value, store: &str, account: &str, today: &str, message: &str,
+                   credit: Option<f64>, reward: Option<f64>, unit: &str) {
+    append_external_at(st, store, account, today, &now_hms(), message, credit, reward, unit);
 }
 
-fn append_external_at(st: &mut Value, store: &str, account: &str, today: &str, time: &str, message: &str) {
+/// 外部签到（不是驾驶舱领的）写一条日志。
+/// `credit` = 本次拿到的金额（读状态时拿到的日奖励），`reward` = 还没到手的预期金额
+/// （如旅行猫派出那一趟的奖励），`unit` = 该产品的计量单位（豆包=额度、玻尔=光子、其余=积分）。
+/// 2026-12-16 用户要求日志每一条都要写清本次获得多少 + 单位，所以这两个字段必须带上。
+fn append_external_at(st: &mut Value, store: &str, account: &str, today: &str, time: &str, message: &str,
+                      credit: Option<f64>, reward: Option<f64>, unit: &str) {
     let mut log = st["log"].as_array().cloned().unwrap_or_default();
     log.push(json!({
         "at": today, "at_time": time, "store": store, "account": account,
         "source": "external", "message": message,
+        "credit": credit, "reward": reward, "unit": unit,
     }));
     if log.len() > 2000 {
         log.drain(0..log.len() - 2000);
     }
     st["log"] = json!(log);
+}
+
+/// 从缓存快照里找这一行的日奖励和单位（不发网络请求）。补记外部签到、已领过这类
+/// agenthub 回包没带 reward 的场景靠它把「本次获得多少」补上。
+fn cached_row_reward(store: &str, account: &str) -> (Option<f64>, Option<String>) {
+    let snap = snapshot();
+    let items = match snap["items"].as_array() {
+        Some(a) => a,
+        None => return (None, None),
+    };
+    let hit = items.iter().find(|x| {
+        x["product"].as_str() == Some(store)
+            && (account.is_empty()
+                || x["account"].as_str().unwrap_or("") == account
+                || x["ledger_account"].as_str().unwrap_or("") == account)
+    });
+    match hit {
+        Some(it) => (
+            it["reward"].as_f64(),
+            it["unit"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        ),
+        None => (None, None),
+    }
 }
 
 /// 补记一条「官方客户端手动签到」。她在官方客户端里自己签的（WorkBuddy AI 是当天在
@@ -726,6 +850,9 @@ pub fn record_external(store: &str, account: &str) -> Value {
     } else { account };
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let key = if account.is_empty() { store.to_string() } else { format!("{store}@{account}") };
+    // 补记也要写清本次获得多少 + 单位：从缓存快照里这一行拿日奖励和单位
+    let (cached_reward, cached_unit) = cached_row_reward(store, account);
+    let unit = cached_unit.unwrap_or_else(|| store_unit(store).to_string());
     let _guard = LEDGER_WRITE.lock().unwrap();
     let mut st = load_state();
     if st["done"][&key].as_str() == Some(today.as_str())
@@ -733,56 +860,12 @@ pub fn record_external(store: &str, account: &str) -> Value {
         return json!({ "ok": true, "already": true,
             "message": "今天已经记过了：驾驶舱领过，或外部签到已有记录" });
     }
-    append_external(&mut st, store, account, &today, "官方客户端手动签到（非驾驶舱领取）");
+    append_external(&mut st, store, account, &today, "官方客户端手动签到",
+        cached_reward, None, &unit);
     st["done"].as_object_mut().map(|o| { o.insert(key, json!(today)); });
     save_state(&st);
     *CACHE.lock().unwrap() = None;
     json!({ "ok": true, "message": format!("已补记 {today} 的外部签到") })
-}
-
-/// Keep the actual receipt from the read-only snapshot. The arrival worker can
-/// publish it even if the package was spent or the login changed before its next poll.
-fn observe_intl_activity(it: &Value, st: &mut Value) {
-    let store = "workbuddy-intl";
-    let account = it["ledger_account"].as_str().or(it["account"].as_str()).unwrap_or("");
-    if account.is_empty() || it["hidden"] == true || !it["error"].is_null()
-        || account_hidden(st, store, account) || !it["bonus_entries"].is_array() { return; }
-    let Some(today) = it["today"].as_str().and_then(|d| d.parse::<chrono::NaiveDate>().ok()) else { return };
-    let key = format!("{store}@{account}");
-    for date in [today.pred_opt(), Some(today)].into_iter().flatten() {
-        let day = date.to_string();
-        let observed = if date == today { it["signed_today"] == true } else { it["previous_activity_day"] == day };
-        let logged = st["log"].as_array().is_some_and(|rows| rows.iter().any(|r|
-            r["store"] == store && r["account"] == account && r["at"] == day && r["source"] == "external"));
-        if !logged && !observed { continue; }
-        let pending = format!("{key}|{day}");
-        if observed && !logged && st["pending"].get(&pending).is_none() {
-            let time = if date == today { it["activity_at"].as_str() } else { it["previous_activity_at"].as_str() };
-            append_external_at(st, store, account, &day, time.unwrap_or(""), "检测到官方客户端对话，跟踪这一天的 30 积分");
-        }
-        if observed && date == today { st["done"][&key] = json!(day); }
-        let arrival_day = date.succ_opt().map(|d| d.to_string()).unwrap_or_default();
-        let settled = st["log"].as_array().is_some_and(|rows| rows.iter().any(|r|
-            r["store"] == store && r["account"] == account && r["arrived"] == true
-                && (r["activity_date"] == day || (r["activity_date"].is_null() && r["at"] == arrival_day))));
-        let expired = st["expired"].as_array().is_some_and(|rows| rows.iter().any(|r| r["key"] == pending));
-        if !settled && !expired && st["pending"].get(&pending).is_none() {
-            note_settling(st, &key, it, &day);
-        }
-    }
-    // Keep vendor evidence even after a timeout or a day the cockpit was offline.
-    for entry in it["bonus_entries"].as_array().into_iter().flatten() {
-        let Some(day) = entry["inferred_activity_date"].as_str() else { continue };
-        let Some(stamp) = entry["arrived_at"].as_str() else { continue };
-        let Some((at, time)) = stamp.split_once(' ') else { continue };
-        let recorded = st["log"].as_array().is_some_and(|rows| rows.iter().any(|r|
-            r["store"] == store && r["account"] == account && r["arrived"] == true
-                && r["at"] == at && r["at_time"] == time));
-        if recorded { continue; }
-        let pending = format!("{key}|{day}");
-        if st["pending"].get(&pending).is_none() { note_settling(st, &key, it, day); }
-        st["pending"][&pending]["receipt"] = entry.clone();
-    }
 }
 
 /// 旅行猫在官方客户端被派出去时补一条观察记录。
@@ -813,13 +896,15 @@ fn observe_travel_depart(it: &Value, st: &mut Value) {
     if log_hit_today(st, store, account, &today) { return; }
     let arrive = it["arrive_at"].as_str().unwrap_or("");
     let msg = if state == "arrived" {
-        "官方客户端已派出，猫已到达待领取（驾驶舱读状态时检测到，非驾驶舱派出）".to_string()
+        "官方客户端已派出，猫已到达待领取".to_string()
     } else if arrive.is_empty() {
-        "官方客户端已派出，猫猫在路上（驾驶舱读状态时检测到，非驾驶舱派出）".to_string()
+        "官方客户端已派出，猫猫在路上".to_string()
     } else {
-        format!("官方客户端已派出，猫猫在路上，约 {arrive} 到（驾驶舱读状态时检测到，非驾驶舱派出）")
+        format!("官方客户端已派出，猫猫在路上，约 {arrive} 到")
     };
-    append_external(st, store, account, &today, &msg);
+    // 派出这一步还没到手，金额记在 reward 上（本趟奖励），界面写「本趟 10 积分」
+    let unit = item_unit(it, store);
+    append_external(st, store, account, &today, &msg, None, it["reward"].as_f64(), &unit);
 }
 
 /// 刷新时顺带认领外部签到：状态读出来今天已签、但这天既不是驾驶舱经手的
@@ -831,10 +916,6 @@ fn record_external_signins(items: &Value, st: &mut Value) {
     let Some(arr) = items.as_array() else { return };
     let mut seen: Vec<String> = Vec::new();
     for it in arr {
-        if it["product"] == "workbuddy-intl" {
-            observe_intl_activity(it, st);
-            continue;
-        }
         // 旅行猫是状态机，不按签到那套走：它的 signed_today 说的是「今天领过没有」，
         // 猫派出去了照样是 false，摆在这条下面永远轮不到它
         if it["mode"].as_str() == Some("travel") {
@@ -851,7 +932,10 @@ fn record_external_signins(items: &Value, st: &mut Value) {
         };
         let store = it["product"].as_str().unwrap_or("").to_string();
         if store.is_empty() { continue; }
-        let account = it["account"].as_str().unwrap_or("").to_string();
+        let account = it["ledger_account"].as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| it["account"].as_str())
+            .unwrap_or("").to_string();
         let key = if account.is_empty() { store.clone() } else { format!("{store}@{account}") };
         // 产品行与它名下账号行可能报到同一个号：同一天同一账号只记一笔
         if seen.iter().any(|k| k == &key) { continue; }
@@ -863,8 +947,18 @@ fn record_external_signins(items: &Value, st: &mut Value) {
             continue;
         }
         if log_hit_today(st, &store, &account, &today) { continue; }
+        // 本次获得多少 + 单位：读状态时拿到的日奖励（豆包=额度、其余=积分），
+        // 活跃地图这种不发积分的 reward 为空、unit=活跃，界面如实写「打卡型活动」。
+        // WorkBuddy AI 的 today_credit 含当天阶梯奖励，优先用它。
+        let unit = item_unit(it, &store);
+        let credit = if store == "workbuddy-intl" {
+            it["today_credit"].as_f64().or_else(|| it["reward"].as_f64())
+        } else {
+            it["reward"].as_f64()
+        };
         append_external(st, &store, &account, &today,
-            "官方客户端已签到（驾驶舱读状态时检测到，非驾驶舱领取）");
+            "官方客户端已签到",
+            credit, None, &unit);
         st["done"].as_object_mut().map(|o| { o.insert(key, json!(today)); });
     }
 }
@@ -1106,15 +1200,6 @@ pub(crate) fn store_visible(store: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) const INTL_REMINDER: &str = "请在 WorkBuddy AI官方客户端手动发起任务";
-
-fn apply_reminder_policy(item: &mut Value) {
-    if item["product"] == "workbuddy-intl" {
-        item["auto"] = json!(false);
-        item["claimable"] = json!(false);
-    }
-}
-
 /// 产品行按可见性过滤；账号行跟着它的 parent 走。
 /// 中转站行（`relay:` 前缀）一律放行：它们不是「本机装没装某个客户端」，
 /// 而是用户在套餐台账里登记过的站，可见性由台账自己决定。
@@ -1131,10 +1216,6 @@ pub(crate) fn filter_items(items: Vec<Value>, visible: &dyn Fn(&str) -> bool) ->
             }
             let parent = it["parent"].as_str().unwrap_or("");
             !parent.is_empty() && visible(parent)
-        })
-        .map(|mut item| {
-            apply_reminder_policy(&mut item);
-            item
         })
         .collect()
 }
@@ -1185,7 +1266,18 @@ fn relay_rows(state: &Value, cfg_auto: &Value) -> Vec<Value> {
             "scope": "product",
             "kind": "relay",
             "app": "",
-            "auto": cfg_auto[&store].as_bool().unwrap_or(false),
+            // ⚠ **`auto` 必须是 true**（2026-12-15 老师指出自动领那列全是「不可」）。
+            //
+            // 原来这里是 `cfg_auto[&store].as_bool().unwrap_or(false)` —— 中转站从没写进
+            // 自动领取配置里，于是**永远是 false**；而前端只认 `it.auto === true`
+            // 才画复选框，false 就画成「不可」，tooltip 还写着
+            // 「这家没有独立状态接口，或领取要过验证码」——对中转站**完全不适用**：
+            // 它们有接口、不用验证码、程序本来就能领。
+            //
+            // 这里的 true 表示「这一行**允许**交给程序自动跑」；**开不开**由界面上
+            // 那个勾决定（存在 `state.auto[store]` 里），别把两者混成一个字段。
+            "auto": true,
+            "auto_on": cfg_auto[&store].as_bool().unwrap_or(false),
             "activity_on": true,
             "signed_today": false,
             "claimable": false,
@@ -1213,20 +1305,60 @@ fn relay_rows(state: &Value, cfg_auto: &Value) -> Vec<Value> {
             row["amount"] = st["amount"].clone();
             row["streak"] = st["streak"].clone();
             row["total"] = st["total"].clone();
-            row["words"] = json!({
-                "done": "今天已签",
+            // 补满式签到的额度构成整份带出去（别的框架是 null，界面不画）。
+            row["topup"] = st["topup"].clone();
+            // ⚠ **只有补满式（topup 非 null）才是「补满到目标额」**（2026-12-16 老师指出）。
+            //
+            // 上一版把这几个词**无条件**设给了所有中转站，于是 OmniAi / 星驰 / AI福利站
+            // 这三家**固定发放**的站也被标成「补满到目标额」——它们根本没有"目标额"这回事。
+            // 词要跟着 `topup` 走：不是补满式就别写这几个词，让前端退回默认的「今天可领」。
+            let is_topup = st["topup"].is_object();
+            // 「余额已满」和「今天已领」是两回事，界面上要分开说：
+            //   已领 → 今天这份到手了；
+            //   已满 → 今天没领，但也没得领（要用掉一些才能再领）。
+            let is_full = is_topup && st["topup"]["is_full"].as_bool().unwrap_or(false);
+            row["is_full"] = json!(is_full);
+            let word_done = if st["amount"].is_number() && st["amount"].as_f64().unwrap_or(0.0) > 0.0 {
+                format!("今天已领 +{}", st["amount"])
+            } else {
+                "今天已签".to_string()
+            };
+            let mut words = json!({
+                "done": word_done,
                 "done_act": if st["amount"].is_number() { format!("+{}", st["amount"]) } else { "已领".into() },
             });
+            if is_topup {
+                // 满了就直说满了，别让人去点一个注定失败的按钮
+                words["full"] = json!("余额已满");
+                words["full_hint"] = json!("今天的每日额度已经补满；用掉一些之后才能再领");
+                words["go"] = json!("补满到目标额");
+            }
+            row["words"] = words;
             if let Some(o) = row.as_object_mut() {
                 o.insert("note".into(), json!(format!(
                     "{} · {}",
                     st["framework"].as_str().unwrap_or("中转站"),
-                    if signed { "今天已签" } else { "今天还没签" }
+                    if signed {
+                        "今天已签"
+                    } else if is_full {
+                        "余额已满（用掉一些再来领）"
+                    } else {
+                        "今天还没签"
+                    }
                 )));
             }
         } else {
             row["error"] = st["error"].clone();
             row["claimable"] = json!(false);
+            // ⚠ 401 = 访问令牌过期了，得让用户知道「要重新登录」这个动作，
+            // 而不是只甩一句服务端的英文原文（openminds 原文是 `Token has expired`，
+            // 用户看不懂，也不知道该点什么）。
+            if st["need_login"].as_bool() == Some(true) {
+                row["error"] = json!(format!(
+                    "登录态已过期，请重新登录一次（{}）",
+                    st["error"].as_str().unwrap_or("令牌失效")
+                ));
+            }
             if !last_error.is_empty() {
                 row["note"] = json!(format!("上次同步失败：{last_error}"));
             }
@@ -1748,6 +1880,15 @@ pub fn refresh_one(store: &str, acct: Option<(&str, &str)>) -> Value {
     if store.is_empty() {
         return json!({ "ok": false, "msg": "没说要刷哪一家" });
     }
+    // ⚠ **中转站行（`relay:` 前缀）不能走 agenthub**（2026-12-15 老师截图）。
+    //
+    // 原来这里没有任何分流，把 `relay:p-relay-apifuli` 当**厂商 store 名**直接
+    // 传给 agenthub → 它不认识 → 回「这家没有签到实现（已知：workbuddy、…）」。
+    // 界面上那一行于是短暂变成 `relay:p-relay-apifuli` + 读不到（老师原话
+    // 「AI福利站刚才会短暂得变成这样」）。`claim` 那条路早就有分流，这里漏了。
+    if let Some(plan_id) = relay_plan_id(store) {
+        return refresh_one_relay(plan_id, store);
+    }
     let mut extra: Vec<String> = vec![store.to_string()];
     let mut staged: Option<std::path::PathBuf> = None;
     // 账号级要按它自己的登录包读；产品不支持按账号读时忽略 acct（否则会拿别人的号冒充）
@@ -1803,20 +1944,28 @@ pub fn refresh_one(store: &str, acct: Option<(&str, &str)>) -> Value {
     soften_item(&mut item);
     // Publish row and ledger under the same write lock as full refresh/hide.
     let _guard = LEDGER_WRITE.lock().unwrap();
-    let mut intl_state = None;
+    let mut state_update = None;
     if store == "workbuddy-intl" {
         let mut st = load_state();
         let owner = item["ledger_account"].as_str().or(item["account"].as_str()).unwrap_or("");
         if account_hidden(&st, store, owner) { return json!({"ok": false, "msg":"该账号已隐藏"}); }
-        observe_intl_activity(&item, &mut st);
-        apply_workbuddy_status(&mut item, &st);
-        apply_reminder_policy(&mut item);
+        record_external_signins(&json!([item.clone()]), &mut st);
         if let Some(rows) = st["last"]["items"].as_array_mut() {
             if let Some(row) = rows.iter_mut().find(|x| x["product"] == store && x["scope"] == scope
                 && (scope == "product" || x["account"] == acct_key)) { *row = item.clone(); }
         }
         save_state(&st);
-        intl_state = Some(public_state(&st));
+        state_update = Some(public_state(&st));
+        *FALLBACK.lock().unwrap() = None;
+    } else if store == "workbuddy" {
+        let mut st = load_state();
+        observe_growth_tasks(&mut st, std::slice::from_ref(&item));
+        if let Some(rows) = st["last"]["items"].as_array_mut() {
+            if let Some(row) = rows.iter_mut().find(|x| x["product"] == store && x["scope"] == scope
+                && (scope == "product" || x["account"] == acct_key)) { *row = item.clone(); }
+        }
+        save_state(&st);
+        state_update = Some(public_state(&st));
         *FALLBACK.lock().unwrap() = None;
     }
     // 并进缓存：只换掉同一条，别的行原样留着。**不动 fetched_at**——
@@ -1824,7 +1973,7 @@ pub fn refresh_one(store: &str, acct: Option<(&str, &str)>) -> Value {
     {
         let mut g = CACHE.lock().unwrap();
         if let Some(v) = g.as_mut() {
-            if let Some(state) = intl_state { v["state"] = state; }
+            if let Some(state) = state_update { v["state"] = state; }
             if let Some(arr) = v["items"].as_array_mut() {
                 let hit = arr.iter().position(|x| {
                     x["product"].as_str() == Some(store)
@@ -1872,6 +2021,9 @@ fn claim_relay_with_source(store: &str, source: &str) -> Value {
             o.insert(store.to_string(), json!(today));
         });
     }
+    let relay_unit = r["unit"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        .or_else(|| plan["unit"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("积分").to_string();
     let mut log = st["log"].as_array().cloned().unwrap_or_default();
     log.push(json!({
         "at": today, "at_time": now_hms(), "store": store,
@@ -1881,6 +2033,7 @@ fn claim_relay_with_source(store: &str, source: &str) -> Value {
         "settling": false,
         "verified": got,
         "message": r["message"], "credit": r["amount"], "error": r["error"],
+        "unit": relay_unit, "reward": r["amount"],
         "model": Value::Null,
     }));
     if log.len() > 2000 {
@@ -1898,6 +2051,27 @@ fn claim_relay_with_source(store: &str, source: &str) -> Value {
     json!({ "ok": r["ok"], "result": out })
 }
 
+/// 单行刷新一个中转站：重新读它的状态，返回**和整表那一行完全同形状**的结果。
+///
+/// 为什么单独写一个：`refresh_one` 是给 agenthub 用的（按 store 名跑 python），
+/// 中转站的报文不在 agenthub，走 `plans::relay_status`。
+/// 直接复用 `relay_rows()` 生成那一行——**口径只有一处**，不会两处各写一遍又分叉。
+fn refresh_one_relay(plan_id: &str, store: &str) -> Value {
+    let Some(plan) = crate::plans::get(plan_id) else {
+        return json!({ "ok": false, "msg": "台账里已经没这份中转站套餐了" });
+    };
+    // 顺手把台账那份也刷新一下（余额、签到状态都是它写进去的），
+    // 否则单行刷新和整表刷新看到的数会不一样。
+    let _ = crate::plans::fetch(plan_id);
+    let state = load_state();
+    let cfg_auto = state["auto"].clone();
+    let rows = relay_rows(&state, &cfg_auto);
+    match rows.into_iter().find(|r| r["product"].as_str() == Some(store)) {
+        Some(row) => json!({ "ok": true, "item": row }),
+        None => json!({ "ok": false, "msg": "没找到这一行（可能刚被删掉）" }),
+    }
+}
+
 /// 领一家。返回 agenthub 那一条结果，并把缓存作废（领完状态必然变了）。
 /// `acct` 给了就按那个账号领（先用它自己的登录包铺临时档案），否则照旧领"当前登着的号"。
 pub fn claim(store: &str, acct: Option<(&str, &str)>) -> Value {
@@ -1905,9 +2079,6 @@ pub fn claim(store: &str, acct: Option<(&str, &str)>) -> Value {
 }
 
 fn claim_with_source(store: &str, acct: Option<(&str, &str)>, source: &str) -> Value {
-    if store == "workbuddy-intl" {
-        return json!({"ok": false, "msg": INTL_REMINDER, "result": {"error": INTL_REMINDER}});
-    }
     // 中转站：报文不在 agenthub，走 plans::relay_claim。记账(path done/log)与厂商那几家
     // 共用同一份 checkin.json，这样「今天跑过没有」和日志面板对两族行是一致的。
     if relay_plan_id(store).is_some() {
@@ -2001,6 +2172,17 @@ fn claim_with_source(store: &str, acct: Option<(&str, &str)>, source: &str) -> V
     // 旅行猫那种"先派、到点再领"的 settling 不带这个标记，今天还有第二步要走。
     let settled = item["settling"].as_bool().unwrap_or(false)
         && item["settling_final"].as_bool().unwrap_or(false);
+    // 本次获得多少 + 单位：回包带了就用回包的；旅行猫派出 / 「已领过」这类回包不带
+    // reward / unit 的，从缓存快照里这一行补（不发网络请求）。
+    let mut log_unit = item["unit"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut log_reward = item["reward"].as_f64();
+    if log_unit.is_none() || (log_reward.is_none() && item["credit"].is_null()) {
+        let acct_for_cache = ledger_name.unwrap_or_else(|| item["account"].as_str().unwrap_or(""));
+        let (cr, cu) = cached_row_reward(store, acct_for_cache);
+        if log_reward.is_none() { log_reward = cr; }
+        if log_unit.is_none() { log_unit = cu; }
+    }
+    let log_unit = log_unit.unwrap_or_else(|| store_unit(store).to_string());
     let _guard = LEDGER_WRITE.lock().unwrap();
     let mut st = load_state();
     // 只有真领到了（或今天这份本来就已经在手）、且这家今天没有下一步了，才记"今天跑过"。
@@ -2040,6 +2222,9 @@ fn claim_with_source(store: &str, acct: Option<(&str, &str)>, source: &str) -> V
         "settling": item["settling"].as_bool().unwrap_or(false),
         "verified": item["verified"],
         "message": item["message"], "credit": item["credit"], "error": item["error"],
+        // 本次获得多少 + 单位（豆包=额度、玻尔=光子、其余=积分）：credit 是实际到账，
+        // reward 是日/趟奖励（已领过、派出这类还没到手时界面拿它显示）
+        "unit": log_unit, "reward": log_reward,
         // 活跃地图那种"发一句对话"的，把用的模型也记下来——
         // 她 2026-10-17 问过"以后能用免费模型完成对话吗"，日志里能直接看出走的哪个档
         "model": item["model"],
@@ -2204,7 +2389,11 @@ pub fn check_arrivals() -> Vec<Value> {
         } else if item["signed_today"].as_bool() != Some(true) { continue; }
         let label = p["label"].as_str().unwrap_or(key).to_string();
         let expect = p["expect"].as_str().unwrap_or("今天这份积分").to_string();
-        let credit = item["reward"].as_f64();
+        let unit = item_unit(&item, &store);
+        // 到账金额：厂商状态里的日奖励；WorkBuddy AI 的到账回执只给 bonus_entries，
+        // 没有 reward 字段，按已知的每日 30 积分补（与 ci_workbuddy 的 reward 一致）。
+        let credit = item["reward"].as_f64()
+            .or_else(|| (store == "workbuddy-intl").then_some(30.0));
         // 到账时刻：厂商流水带了完整时间戳（"2026-11-04 07:28:31"）就取它的时刻部分；
         // 没带（刚测到到账）才记现在。别拿检测时刻冒充到账时刻。
         let log_time = inferred_arrival
@@ -2220,10 +2409,11 @@ pub fn check_arrivals() -> Vec<Value> {
                 .and_then(|date| date.get(..10)).unwrap_or(activity_date),
             "log_time": log_time,
             "label": label,
+            "credit": credit, "unit": unit,
             "text": if let Some(entry) = inferred_arrival {
-                format!("「{label}」{} 到账的 30 积分，按次日结算惯例推测属于 {activity_date} 的活跃；厂商未提供归属日期", entry["arrived_at"].as_str().unwrap_or(""))
+                format!("「{label}」{} 到账的 30 {unit}，按次日结算惯例推测属于 {activity_date} 的活跃；厂商未提供归属日期", entry["arrived_at"].as_str().unwrap_or(""))
             } else {
-                format!("「{label}」的{expect}到账了{}", match credit { Some(c) => format!("（{} 积分）", num_text(c)), None => String::new() })
+                format!("「{label}」的{expect}到账了{}", match credit { Some(c) => format!("（{} {unit}）", num_text(c)), None => String::new() })
             },
         }));
         done.push(key.clone());
@@ -2266,7 +2456,8 @@ fn commit_arrivals(st: &mut Value, done: &mut Vec<String>, arrived: &mut Vec<Val
         // arrived 标记：日志筛选要分清「积分到账」和「已签未到」，两者都是 settling，
         // 靠翻消息文案猜会错；老条目没这栏，界面回落按文案认
         log.push(json!({ "at": entry["log_date"], "at_time": entry["log_time"], "store": entry["store"], "account": entry["account"],
-            "settling": true, "arrived": true, "activity_date": entry["activity_date"], "message": entry["text"] }));
+            "settling": true, "arrived": true, "activity_date": entry["activity_date"], "message": entry["text"],
+            "credit": entry["credit"], "unit": entry["unit"] }));
     }
     if log.len() > 2000 { log.drain(0..log.len() - 2000); }
     st["log"] = json!(log);
@@ -2417,6 +2608,123 @@ fn push_notice(text: &str) {
     save_state(&st);
 }
 
+/// 成长计划新任务的提示文案：带任务标题与奖励（积分/能量）。账号非空时带上账号名。
+fn growth_notice_text(account: &str, title: &str, credit: Option<f64>, energy: Option<f64>) -> String {
+    let mut reward: Vec<String> = Vec::new();
+    if let Some(c) = credit.filter(|c| *c > 0.0) {
+        reward.push(format!("+{} 积分", num_text(c)));
+    }
+    if let Some(e) = energy.filter(|e| *e > 0.0) {
+        reward.push(format!("+{} 能量", num_text(e)));
+    }
+    let who = if account.is_empty() { String::new() } else { format!("（{account}）") };
+    let what = if title.trim().is_empty() { "新任务" } else { title.trim() };
+    let tail = if reward.is_empty() { String::new() } else { format!("（{}）", reward.join("、")) };
+    format!("WorkBuddy 成长计划{who}出现新任务：「{what}」{tail}")
+}
+
+/// 对比 WorkBuddy 成长计划任务清单，挑出没见过的新任务：
+///   ① 每个账号一份 seen 清单，第一次见到这个账号只建基线不弹（免得把存量全报一遍）；
+///   ② 之后出现没见过的 task_code 才算新任务；状态已经 claimed 的只记不弹；
+///   ③ 同一任务记下后不重复弹，code 永久保留（上限 500 条只淘汰最老的）。
+/// 新任务同时写进 `growth_notices`（界面轮询后弹气泡）和系统通知队列。
+fn observe_growth_tasks(st: &mut Value, items: &[Value]) -> Vec<Value> {
+    let now = now_secs();
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    if !st["growth_seen"].is_object() {
+        st["growth_seen"] = json!({});
+    }
+    let mut fresh_notices: Vec<Value> = Vec::new();
+    for it in items {
+        if it["product"].as_str() != Some("workbuddy") { continue; }
+        if it["hidden"].as_bool() == Some(true) || it["all_hidden"].as_bool() == Some(true) { continue; }
+        if it["scope"].as_str() == Some("account") && it["shared"].as_bool() == Some(true) { continue; }
+        let tasks = match it["growth_tasks"].as_array() {
+            Some(t) => t,
+            None => continue,
+        };
+        let account = it["ledger_account"].as_str().filter(|s| !s.trim().is_empty())
+            .or_else(|| it["account"].as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !account.is_empty() && account_hidden(st, "workbuddy", &account) { continue; }
+        let key = if account.is_empty() {
+            "workbuddy".to_string()
+        } else {
+            format!("workbuddy@{account}")
+        };
+        let existing: Option<Vec<String>> = st["growth_seen"]
+            .get(key.as_str())
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
+        let first = existing.is_none();
+        let mut seen = existing.unwrap_or_default();
+        let mut changed = first;
+        for t in tasks {
+            let code = t["task_code"].as_str().unwrap_or("").trim().to_string();
+            if code.is_empty() || seen.iter().any(|c| c == &code) { continue; }
+            seen.push(code.clone());
+            changed = true;
+            if first || t["accept_status"].as_str() == Some("claimed") { continue; }
+            let raw_title = t["title"].as_str().unwrap_or("").trim();
+            let title = if raw_title.is_empty() { code.as_str() } else { raw_title };
+            let credit = t["reward_credit"].as_f64();
+            let energy = t["reward_energy"].as_f64();
+            fresh_notices.push(json!({
+                "id": format!("growth-{}-{}-{}", now as i64, key, code),
+                "at": now, "at_time": stamp,
+                "account": account, "task_code": code, "title": title,
+                "text": growth_notice_text(&account, title, credit, energy),
+                "reward_credit": credit, "reward_energy": energy,
+            }));
+        }
+        if changed {
+            if seen.len() > 500 {
+                seen.drain(0..seen.len() - 500);
+            }
+            if let Some(o) = st["growth_seen"].as_object_mut() {
+                o.insert(key, json!(seen));
+            }
+        }
+    }
+    if !fresh_notices.is_empty() {
+        let mut arr = st["growth_notices"].as_array().cloned().unwrap_or_default();
+        arr.extend(fresh_notices.iter().cloned());
+        if arr.len() > 20 {
+            arr.drain(0..arr.len() - 20);
+        }
+        st["growth_notices"] = json!(arr);
+        if let Ok(mut q) = GROWTH_OS_QUEUE.lock() {
+            for n in &fresh_notices {
+                if let Some(text) = n["text"].as_str() {
+                    q.push(text.to_string());
+                }
+            }
+        }
+    }
+    fresh_notices
+}
+
+static GROWTH_OS_QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 把检出到的成长计划新任务发成 Windows 系统通知（窗口收在托盘里也能看到）。
+pub fn flush_growth_os(app: &tauri::AppHandle) {
+    let texts = match GROWTH_OS_QUEUE.lock() {
+        Ok(mut q) => std::mem::take(&mut *q),
+        Err(_) => return,
+    };
+    for text in texts {
+        if text.is_empty() { continue; }
+        let _ = app
+            .notification()
+            .builder()
+            .title("Agent 驾驶舱")
+            .body(text)
+            .show();
+    }
+}
+
 /// 后台每 5 秒调一次：把等着的那几个号挨个看一眼，能领就领掉。
 /// 只读状态用 `refresh_one` 那条路（同一套按账号读的逻辑），领走才发写请求。
 pub fn poll_wants() -> Vec<String> {
@@ -2469,11 +2777,14 @@ pub fn poll_wants() -> Vec<String> {
         let x = &r["result"];
         let ok = x["claimed"].as_bool().unwrap_or(false);
         let credit = x["credit"].as_f64();
+        // 单位跟着产品口径走（豆包=额度、玻尔=光子、其余=积分），别一律写「积分」
+        let unit = x["unit"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            .map(str::to_string).unwrap_or_else(|| item_unit(&item, store));
         let m = if ok {
             format!(
                 "「{label}」已自动领到{}",
                 match credit {
-                    Some(c) => format!(" {} 积分", num_text(c)),
+                    Some(c) => format!(" {} {unit}", num_text(c)),
                     None => "今天这份".to_string(),
                 }
             )
@@ -2699,6 +3010,8 @@ pub fn remind_due(now_min: u32, at_min: u32, already_today: bool) -> bool {
 
 /// 后台每轮自动取数之后调一次。领取要总开关 + 逐家开；提醒是只读的，默认就开着。
 pub fn tick(app: &tauri::AppHandle) {
+    // 成长计划新任务是在 refresh 里检出的：这里把待发的系统通知补发出去。
+    flush_growth_os(app);
     let st = settings::get();
     let c = &st["checkin"];
     let auto_on = c["enabled"].as_bool().unwrap_or(false);
@@ -2763,9 +3076,6 @@ pub fn tick(app: &tauri::AppHandle) {
                 Some(s) => s,
                 None => continue,
             };
-            if store == "workbuddy-intl" {
-                continue;
-            }
             let scope = it["scope"].as_str().unwrap_or("product");
             // 隐藏的行：不查、不领；名下账号卡全藏的产品行同理
             if it["hidden"].as_bool() == Some(true) || it["all_hidden"].as_bool() == Some(true) {
@@ -2921,17 +3231,10 @@ pub fn tick(app: &tauri::AppHandle) {
             // 隐藏的号不催：她 2026-11-12 把它们藏起来，正是为了不再被"今天还没领"点一次
             it["hidden"].as_bool() != Some(true)
                 && it["all_hidden"].as_bool() != Some(true)
-                && (if it["product"] == "workbuddy-intl" {
-                    it["scope"] != "account" && it["signed_today"] != true
-                } else {
-                    it["claimable"].as_bool().unwrap_or(false)
-                })
+                && it["claimable"].as_bool().unwrap_or(false)
                 && !mute.get(it["product"].as_str().unwrap_or("")).and_then(|v| v.as_bool()).unwrap_or(false)
         })
         .map(|it| {
-            if it["product"] == "workbuddy-intl" {
-                return INTL_REMINDER.to_string();
-            }
             let n = it["name"].as_str().unwrap_or("");
             match it["reward"].as_u64() {
                 Some(v) => format!("{}（{}）", if n.is_empty() { "?" } else { n }, v),
@@ -3212,74 +3515,37 @@ mod tests {
                 {"store":"workbuddy-intl","account":"previous","at":"2026-11-04","message":"「WorkBuddy AI · previous」2026-11-04 01:13:44 到账的 30 积分"}],"arrived":[]});
         normalize_legacy_workbuddy(&mut st);
         assert_eq!(st["log"].as_array().unwrap().len(), 2);
-        assert_eq!(st["pending"].as_object().unwrap().len(), 1);
+        assert_eq!(st["pending"].as_object().unwrap().len(), 0);
         assert!(st["unassigned_pending"].get("workbuddy-intl|2026-11-04").is_some());
+        assert!(st["unassigned_pending"].get("workbuddy-intl@new|2026-11-04").is_some());
         let before = st.clone();
         normalize_legacy_workbuddy(&mut st);
         assert_eq!(before, st);
     }
 
     #[test]
-    fn workbuddy_product_completion_follows_its_current_account() {
+    fn workbuddy_intl_new_checkin_is_not_forced_read_only() {
         use super::*;
-        let mut it = json!({"product":"workbuddy-intl","scope":"product","ledger_account":"new",
-            "today":"2026-11-04","signed_today":false,"claimable":true});
-        apply_workbuddy_status(&mut it, &json!({"done":{"workbuddy-intl":"2026-11-04","workbuddy-intl@old":"2026-11-04"}}));
-        assert_eq!(it["claimable"], true);
-        apply_workbuddy_status(&mut it, &json!({"done":{"workbuddy-intl@new":"2026-11-04"}}));
-        assert_eq!(it["signed_today"], true);
-    }
-    #[test]
-    fn workbuddy_intl_completion_is_separate_from_older_arrival() {
-        use super::*;
-        let base = json!({ "product": "workbuddy-intl", "today": "2026-10-29",
-            "scope": "product", "signed_today": false, "claimable": true,
-            "inferred_today_arrival": false, "note": "今早到账推测属于昨天", "words": {} });
-        let mut before = base.clone();
-        apply_workbuddy_status(&mut before, &json!({"done": {}}));
-        assert_eq!(before["claimable"], true);
-        let mut after = base.clone();
-        apply_workbuddy_status(&mut after, &json!({"done": {"workbuddy-intl": "2026-10-29"}}));
-        assert_eq!(after["claimable"], false);
-        assert_eq!(after["words"]["done"], "今天已活跃");
-        let mut other = base.clone();
-        other["scope"] = json!("account"); other["account"] = json!("B");
-        apply_workbuddy_status(&mut other, &json!({"done": {"workbuddy-intl@A": "2026-10-29"}}));
-        assert_eq!(other["claimable"], true);
+        let rows = vec![json!({"product":"workbuddy-intl","scope":"product",
+            "auto":true,"claimable":true,"activity_on":true,"signed_today":false,"reward":25})];
+        let out = filter_items(rows, &|s| s == "workbuddy-intl");
+        assert_eq!(out[0]["claimable"], true);
+        assert_eq!(out[0]["auto"], true);
     }
 
-    /// 今天发过的那一句只剩在 pending 里（done 的键丢了）时，也必须认「今天已用过」，
-    /// 否则她又会被催着重发一次——她 2026-11-03 报的就是这个。
     #[test]
-    fn workbuddy_intl_pending_today_counts_as_done() {
-        let base = json!({ "product": "workbuddy-intl", "today": "2026-10-29",
-            "scope": "account", "account": "A", "signed_today": false, "claimable": true,
-            "inferred_today_arrival": false, "note": "", "words": {} });
-        let mut it = base.clone();
-        apply_workbuddy_status(&mut it, &json!({"done": {},
-            "pending": {"workbuddy-intl@A|2026-10-29": {"since": 1.0}}}));
-        assert_eq!(it["claimable"], false);
-        assert_eq!(it["words"]["done_act"], "今天已用过");
-        // 别的日子挂着的那条不算今天
-        let mut old = base.clone();
-        apply_workbuddy_status(&mut old, &json!({"done": {},
-            "pending": {"workbuddy-intl@A|2026-10-28": {"since": 1.0}}}));
-        assert_eq!(old["claimable"], true);
-    }
-
-    /// 本地会话库认出来的活跃（agenthub 已把 signed_today 置真）不许被改回"可签到"，
-    /// 也不许说成"驾驶舱替你发过"——那次是她自己在客户端聊的。
-    #[test]
-    fn workbuddy_intl_local_evidence_keeps_client_word() {
-        let mut it = json!({ "product": "workbuddy-intl", "today": "2026-10-29",
-            "scope": "account", "account": "A", "signed_today": true, "claimable": false,
-            "inferred_today_arrival": false, "activity_at": "13:54",
-            "note": "本地会话记录显示这个号今天 13:54 还发过对话（1 条会话）", "words": {} });
-        apply_workbuddy_status(&mut it, &json!({"done": {}, "pending": {}}));
-        assert_eq!(it["words"]["done"], "今天已活跃");
-        assert_eq!(it["words"]["done_act"], "今天已用过");
-        assert_eq!(it["note"], "本地会话记录显示这个号今天 13:54 还发过对话（1 条会话）",
-            "她自己发的那次不能说成驾驶舱替她发的");
+    fn workbuddy_intl_external_signin_records_today_credit() {
+        use super::*;
+        let mut st = json!({"done": {}, "pending": {}, "log": []});
+        record_external_signins(&json!([
+            {"product":"workbuddy-intl","account":"nick","ledger_account":"Card","today":"2026-12-17",
+             "signed_today":true,"claimable":false,"reward":25,"today_credit":75,"unit":"积分"}
+        ]), &mut st);
+        assert_eq!(st["done"]["workbuddy-intl@Card"], "2026-12-17");
+        assert_eq!(st["log"][0]["credit"], json!(75.0));
+        assert_eq!(st["log"][0]["account"], "Card");
+        assert_eq!(st["log"][0]["source"], "external");
+        assert_eq!(st["log"][0]["message"], "官方客户端已签到");
     }
 
     use super::*;
@@ -3366,17 +3632,6 @@ mod tests {
     }
 
     /// 提醒时间解析：填错要退回默认，不能把提醒整个关掉
-    #[test]
-    fn intl_legacy_claim_is_read_only() {
-        let mut old = json!({"product":"workbuddy-intl","auto":true,"claimable":true});
-        apply_reminder_policy(&mut old);
-        assert_eq!(old["claimable"], false);
-        assert_eq!(old["auto"], false);
-        for account in [None, Some(("workbuddy-intl", "saved"))] {
-            assert_eq!(claim("workbuddy-intl", account)["result"]["error"], INTL_REMINDER);
-        }
-    }
-
     #[test]
     fn remind_time_parses_and_falls_back() {
         assert_eq!(hhmm_to_min("10:05"), 605);
@@ -3537,41 +3792,6 @@ mod tests {
     }
 
     #[test]
-    fn manual_activity_resumes_yesterday_and_captures_receipt_once() {
-        let mut st = json!({"log":[{"store":"workbuddy-intl","account":"current","source":"external","at":"2026-12-01"}],
-            "done":{}, "pending":{}, "expired":[{"key":"workbuddy-intl@old|2026-11-08"}],
-            "hidden_by_card":["workbuddy-intl\u{1f}old"]});
-        let mut item = json!({"product":"workbuddy-intl","account":"nickname","ledger_account":"current","today":"2026-12-02",
-            "signed_today":true,"activity_at":"09:00","bonus_entries":[]});
-        let y = "workbuddy-intl@current|2026-12-01";
-        let t = "workbuddy-intl@current|2026-12-02";
-        observe_intl_activity(&item, &mut st);
-        let deadlines = st["pending"].clone();
-        observe_intl_activity(&item, &mut st);
-        assert_eq!(st["pending"], deadlines);
-        assert_eq!(st["log"].as_array().unwrap().len(), 2);
-        assert_eq!(st["pending"][y]["expect"], "今天这 30 积分");
-        item["bonus_entries"] = json!([{"inferred_activity_date":"2026-12-01","arrived_at":"2026-12-02 05:06:07"}]);
-        observe_intl_activity(&item, &mut st);
-        assert_eq!(st["pending"][y]["receipt"]["arrived_at"], "2026-12-02 05:06:07");
-        let entry = json!({"key":y,"activity_date":"2026-12-01","account":"current","store":"workbuddy-intl",
-            "log_date":"2026-12-02","log_time":"05:06:07"});
-        for _ in 0..2 {
-            commit_arrivals(&mut st, &mut vec![y.into()], &mut vec![entry.clone()], &mut vec![]);
-            observe_intl_activity(&item, &mut st);
-        }
-        assert_eq!(st["log"].as_array().unwrap().len(), 3);
-        assert!(st["pending"][y].is_null());
-        assert!(st["pending"][t].is_object());
-        item["ledger_account"] = json!("old");
-        observe_intl_activity(&item, &mut st);
-        assert_eq!(st["pending"].as_object().unwrap().len(), 1);
-        assert_eq!(public_state(&st)["expired"], json!([]));
-        assert_eq!(st["expired"].as_array().unwrap().len(), 1);
-    }
-
-    /// 到期那一条必须把「欠的是哪天、盯到什么时候」一起带走，否则界面只剩一句空话
-    #[test]
     fn expired_pending_keeps_which_day_was_owed() {
         let p = json!({"since": 100.0, "today": "2026-11-05",
             "label": "WorkBuddy AI · Gerald Fabinhu", "expect": "今天这份积分", "until": 200.0});
@@ -3640,5 +3860,233 @@ mod tests {
         assert!(!claim_failed(&json!({"settling": true, "settling_final": true})),
             "WorkBuddy AI 发完对话等到账，不是失败");
         assert!(!claim_failed(&json!({"claimed": false, "already": true})));
+    }
+
+    /// 2026-12-16 用户要求：签到日志每一条都要写清本次获得多少 + 单位
+    /// （豆包=额度、玻尔=光子），不管是驾驶舱领的还是自己在客户端签的。
+    #[test]
+    fn log_rows_carry_amount_and_unit_for_every_source() {
+        // 单位口径
+        assert_eq!(store_unit("doubao"), "额度");
+        assert_eq!(store_unit("bohrium"), "光子");
+        assert_eq!(store_unit("raccoon"), "积分");
+        assert_eq!(parse_amount_in_message("检测到官方客户端对话，跟踪这一天的 30 积分"), Some((30.0, "积分")));
+        assert_eq!(parse_amount_in_message("已领取这一趟的旅行奖励（9 积分）"), Some((9.0, "积分")));
+        assert_eq!(parse_amount_in_message("今天这份已经领过了"), None);
+
+        // 新写的外部签到直接带金额和单位
+        let mut st = json!({"done": {}, "pending": {}, "log": []});
+        record_external_signins(&json!([
+            {"product": "doubao", "account": "古零", "today": "2026-12-16",
+             "signed_today": true, "reward": 200, "unit": "额度"},
+            {"product": "raccoon", "account": "R", "today": "2026-12-16",
+             "signed_today": true, "reward": 300, "unit": "积分"}
+        ]), &mut st);
+        let rows = st["log"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["credit"], json!(200.0));
+        assert_eq!(rows[0]["unit"], json!("额度"));
+        assert_eq!(rows[1]["credit"], json!(300.0));
+        assert_eq!(rows[1]["unit"], json!("积分"));
+
+        // 老日志：单位补齐、能认的金额补上，认不出的不乱写
+        let mut old = json!({"log": [
+            {"at": "2026-12-15", "store": "doubao", "source": "external",
+             "message": "官方客户端已签到（驾驶舱读状态时检测到，非驾驶舱领取）"},
+            {"at": "2026-12-14", "store": "doubao", "source": "external",
+             "message": "官方客户端已签到（驾驶舱读状态时检测到，非驾驶舱领取）"},
+            {"at": "2026-12-13", "store": "raccoon", "source": "external",
+             "message": "官方客户端已签到（驾驶舱读状态时检测到，非驾驶舱领取）"},
+            {"at": "2026-12-16", "store": "workbuddy-intl", "source": "external",
+             "message": "检测到官方客户端对话，跟踪这一天的 30 积分"},
+            {"at": "2026-12-16", "store": "workbuddy-activity", "source": "external",
+             "message": "官方客户端已签到（驾驶舱读状态时检测到，非驾驶舱领取）"},
+            {"at": "2026-12-16", "store": "minimax", "source": "external",
+             "message": "官方客户端已签到（驾驶舱读状态时检测到，非驾驶舱领取）"},
+            {"at": "2026-12-16", "store": "bohrium", "source": "external",
+             "message": "官方客户端已签到（驾驶舱读状态时检测到，非驾驶舱领取）"},
+            {"at": "2026-12-16", "store": "trae-cn", "claimed": true, "credit": 50, "message": "success"}
+        ]});
+        backfill_log_units(&mut old);
+        let rows = old["log"].as_array().unwrap();
+        assert_eq!(rows[0]["credit"], json!(200.0));
+        assert_eq!(rows[0]["unit"], json!("额度"));
+        assert_eq!(rows[1]["credit"], json!(400.0), "12-14 是周一，豆包翻倍");
+        assert_eq!(rows[2]["credit"], json!(300.0));
+        assert_eq!(rows[2]["unit"], json!("积分"));
+        assert_eq!(rows[3]["credit"], json!(30.0));
+        assert_eq!(rows[4]["credit"], Value::Null, "活跃地图不发积分，不补金额");
+        assert_eq!(rows[4]["unit"], json!("活跃"));
+        assert_eq!(rows[5]["credit"], Value::Null, "MiniMax 每天金额会变，不拿现在的日奖励冒充历史");
+        assert_eq!(rows[5]["unit"], json!("积分"));
+        assert_eq!(rows[6]["unit"], json!("光子"));
+        assert_eq!(rows[7]["unit"], json!("积分"));
+
+        // 旅行猫派出那一行：按后面最近一笔领到的积分补本趟奖励
+        let mut travel = json!({"log": [
+            {"at": "2026-12-13", "at_time": "15:32:48", "store": "workbuddy-travel",
+             "source": "auto", "settling": true, "message": "已派去咖啡馆"},
+            {"at": "2026-12-13", "at_time": "19:35:31", "store": "workbuddy-travel",
+             "source": "auto", "claimed": true, "credit": 9, "message": "已领取"}
+        ]});
+        backfill_log_units(&mut travel);
+        assert_eq!(travel["log"][0]["reward"], json!(9));
+        assert_eq!(travel["log"][0]["unit"], json!("积分"));
+    }
+
+    #[test]
+    fn travel_depart_log_keeps_expected_reward_with_unit() {
+        let mut st = json!({"done": {}, "pending": {}, "log": []});
+        record_external_signins(&json!([
+            {"product": "workbuddy-travel", "account": "", "today": "2026-12-16",
+             "signed_today": false, "mode": "travel", "travel_state": "traveling",
+             "arrive_at": "12-16 21:00", "daily_limit_reached": true,
+             "reward": 10, "unit": "积分"}
+        ]), &mut st);
+        let row = &st["log"][0];
+        assert_eq!(row["credit"], Value::Null);
+        assert_eq!(row["reward"], json!(10.0));
+        assert_eq!(row["unit"], json!("积分"));
+    }
+
+    #[test]
+    fn growth_tasks_first_seen_is_baseline_then_new_code_notifies_once() {
+        use super::*;
+        let mut st = json!({"growth_seen": {}, "growth_notices": []});
+        let first_round = json!([{
+            "product": "workbuddy", "scope": "product", "account": "A", "ledger_account": "A",
+            "growth_tasks": [
+                {"task_code": "old", "title": "旧任务", "accept_status": "claimed",
+                 "reward_credit": 50, "reward_energy": 5},
+                {"task_code": "todo", "title": "待做任务", "accept_status": "not_accepted",
+                 "reward_credit": 100, "reward_energy": 10}
+            ]
+        }]);
+        let first = observe_growth_tasks(&mut st, first_round.as_array().unwrap());
+        assert!(first.is_empty(), "首次只建基线，不把存量任务全弹一遍");
+        assert_eq!(st["growth_seen"]["workbuddy@A"].as_array().unwrap().len(), 2);
+        assert!(st["growth_notices"].as_array().unwrap().is_empty());
+
+        let second_round = json!([{
+            "product": "workbuddy", "scope": "product", "account": "A", "ledger_account": "A",
+            "growth_tasks": [
+                {"task_code": "old", "title": "旧任务", "accept_status": "claimed",
+                 "reward_credit": 50, "reward_energy": 5},
+                {"task_code": "todo", "title": "待做任务", "accept_status": "completed",
+                 "reward_credit": 100, "reward_energy": 10},
+                {"task_code": "fresh", "title": "新任务", "accept_status": "not_accepted",
+                 "reward_credit": 80, "reward_energy": 3}
+            ]
+        }]);
+        let second = observe_growth_tasks(&mut st, second_round.as_array().unwrap());
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["task_code"], "fresh");
+        assert_eq!(second[0]["account"], "A");
+        let text = second[0]["text"].as_str().unwrap();
+        assert!(text.contains("新任务") && text.contains("+80 积分") && text.contains("+3 能量"), "{text}");
+        assert_eq!(st["growth_notices"].as_array().unwrap().len(), 1);
+
+        let third = observe_growth_tasks(&mut st, second_round.as_array().unwrap());
+        assert!(third.is_empty(), "同一任务记下后不重复弹");
+        assert_eq!(st["growth_notices"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn growth_tasks_new_but_claimed_is_marked_seen_without_notifying() {
+        use super::*;
+        let mut st = json!({"growth_seen": {"workbuddy@A": ["old"]}, "growth_notices": []});
+        let items = json!([{
+            "product": "workbuddy", "scope": "account", "account": "A",
+            "growth_tasks": [
+                {"task_code": "already", "title": "已经领过的", "accept_status": "claimed",
+                 "reward_credit": 10}
+            ]
+        }]);
+        let notices = observe_growth_tasks(&mut st, items.as_array().unwrap());
+        assert!(notices.is_empty());
+        let seen = st["growth_seen"]["workbuddy@A"].as_array().unwrap();
+        assert!(seen.iter().any(|x| x == "already"), "已领的新任务要记下，别下一轮再弹");
+    }
+
+    #[test]
+    fn growth_tasks_accounts_are_isolated_and_hidden_accounts_skipped() {
+        use super::*;
+        let mut st = json!({
+            "growth_seen": {}, "growth_notices": [],
+            "hidden_accounts": [format!("workbuddy\u{1f}B")]
+        });
+        let seed = json!([
+            {"product": "workbuddy", "scope": "account", "account": "A",
+             "growth_tasks": [{"task_code": "t", "title": "T", "accept_status": "not_accepted"}]},
+            {"product": "workbuddy", "scope": "account", "account": "B",
+             "growth_tasks": [{"task_code": "t", "title": "T", "accept_status": "not_accepted"}]}
+        ]);
+        assert!(observe_growth_tasks(&mut st, seed.as_array().unwrap()).is_empty());
+        assert!(st["growth_seen"].get("workbuddy@B").is_none(), "藏起来的号不建基线");
+        assert!(st["growth_seen"].get("workbuddy@A").is_some());
+
+        let next = json!([
+            {"product": "workbuddy", "scope": "account", "account": "A",
+             "growth_tasks": [
+                 {"task_code": "t", "title": "T", "accept_status": "not_accepted"},
+                 {"task_code": "n", "title": "A 的新任务", "accept_status": "not_accepted"}
+             ]},
+            {"product": "workbuddy", "scope": "account", "account": "B",
+             "growth_tasks": [
+                 {"task_code": "t", "title": "T", "accept_status": "not_accepted"},
+                 {"task_code": "n", "title": "B 的新任务", "accept_status": "not_accepted"}
+             ]}
+        ]);
+        let notices = observe_growth_tasks(&mut st, next.as_array().unwrap());
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["account"], "A");
+        assert_eq!(notices[0]["task_code"], "n");
+    }
+
+    #[test]
+    fn growth_tasks_same_account_rows_do_not_double_notify_and_other_stores_ignored() {
+        use super::*;
+        let mut st = json!({"growth_seen": {}, "growth_notices": []});
+        let rows = json!([
+            {"product": "workbuddy", "scope": "product", "account": "A", "ledger_account": "A",
+             "growth_tasks": [{"task_code": "t", "title": "T", "accept_status": "not_accepted"}]},
+            {"product": "workbuddy", "scope": "account", "account": "A",
+             "growth_tasks": [{"task_code": "t", "title": "T", "accept_status": "not_accepted"}]},
+            {"product": "workbuddy-intl", "scope": "product", "account": "A",
+             "growth_tasks": [{"task_code": "t", "title": "T", "accept_status": "not_accepted"}]}
+        ]);
+        assert!(observe_growth_tasks(&mut st, rows.as_array().unwrap()).is_empty());
+        assert_eq!(st["growth_seen"].as_object().unwrap().len(), 1);
+        assert!(st["growth_seen"].get("workbuddy@A").is_some(), "国际版不参与成长计划");
+
+        let newer = json!([
+            {"product": "workbuddy", "scope": "product", "account": "A", "ledger_account": "A",
+             "growth_tasks": [
+                 {"task_code": "t", "title": "T", "accept_status": "not_accepted"},
+                 {"task_code": "n", "title": "新", "accept_status": "not_accepted"}
+             ]},
+            {"product": "workbuddy", "scope": "account", "account": "A",
+             "growth_tasks": [
+                 {"task_code": "t", "title": "T", "accept_status": "not_accepted"},
+                 {"task_code": "n", "title": "新", "accept_status": "not_accepted"}
+             ]}
+        ]);
+        let notices = observe_growth_tasks(&mut st, newer.as_array().unwrap());
+        assert_eq!(notices.len(), 1, "产品行和账号行同一个号只弹一次");
+        assert_eq!(notices[0]["task_code"], "n");
+    }
+
+    #[test]
+    fn growth_tasks_without_field_or_wrong_store_do_nothing() {
+        use super::*;
+        let mut st = json!({"growth_seen": {}, "growth_notices": []});
+        let items = json!([
+            {"product": "workbuddy", "scope": "product", "account": "A"},
+            {"product": "workbuddy-intl", "scope": "product", "account": "A",
+             "growth_tasks": [{"task_code": "x", "title": "X", "accept_status": "not_accepted"}]}
+        ]);
+        assert!(observe_growth_tasks(&mut st, items.as_array().unwrap()).is_empty());
+        assert_eq!(st["growth_seen"], json!({}));
+        assert_eq!(st["growth_notices"], json!([]));
     }
 }

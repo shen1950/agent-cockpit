@@ -4277,7 +4277,7 @@ CATALOG_SEED = [
      "sessions": ["%APPDATA%/Code/User/globalStorage/github.copilot-chat/session-store.db"],
      "multi_open": None, "note": "一行一个来回；只读打开不能带 immutable（WAL 可见性）"},
     # ---- 以下照着 AgentCockpit registry.rs 补齐（2026-10-16 照 jlcodes99/cockpit-tools 清单）----
-    {"id": "workbuddy-intl", "name": "WorkBuddy 国际版", "vendor": "Tencent", "kind": "electron",
+    {"id": "workbuddy-intl", "name": "WorkBuddy AI", "vendor": "Tencent", "kind": "electron",
      "config": ".workbuddy-ai", "exe": ["{LOCALAPPDATA}/Programs/WorkBuddyAI/WorkBuddyAI.exe"],
      "memory": [], "sessions": [], "multi_open": False,
      "note": "独立安装的另一份 WorkBuddy（站点 www.workbuddy.ai），与国内版同一套解密链路"},
@@ -4415,13 +4415,13 @@ QUOTA = {
                   "\\Data\\Public\\auth\\workbuddy-desktop.info 的 accessToken（$wbEncrypted 信封 AES-256-GCM），"
                   "再 POST /billing/meter/get-user-resource-summary（Header 必带 User-Agent，否则 403），"
                   "取 data.Packages[].CycleRemainCapacity。agenthub quota workbuddy 读国内版，"
-                  "workbuddy-intl 读国际版（workbuddy-desktop-ai.info，endpoint www.workbuddy.ai）。"
+                  "workbuddy-intl 读 WorkBuddy AI（workbuddy-desktop-ai.info，endpoint www.workbuddy.ai）。"
                   "逐笔到期日 summary 里没有，另调 get-user-resource-free/paid-packages"
                   "（body 必带 PackageCodes，取自 app.asar 枚举）取 Accounts[] 的 "
                   "CycleEndTime/DeductionEndTime，每个包取有效笔中较早的一笔"),
     "workbuddy-intl": ("local_read", "https://www.workbuddy.ai/billing/meter/get-user-resource-summary",
                        None, "本地 wbEncrypted 解密 / Bearer",
-                       "WorkBuddy 国际版：登录态 workbuddy-desktop-ai.info（domain www.workbuddy.ai，"
+                       "WorkBuddy AI：登录态 workbuddy-desktop-ai.info（domain www.workbuddy.ai，"
                        "endpoint www.workbuddy.ai），与国内版同一套解密链路（同一个 atRestSecretKey）"),
     "qwenworkcn": ("none", None, None, None, "只找到 UI 标记文件，非余额"),
     "opencode": ("need_key", None, None, "Bearer", "走各家 relay，用对应上游的接口查"),
@@ -4577,7 +4577,7 @@ QODER_STORES = {"qoder-cn": "QoderCN", "qoder": "Qoder"}
 #     {token, refreshToken, expiresAt, user}；运行时会话家目录是 ~/.qoder。
 #   旧壳（VS Code 内核）写的是
 #     %APPDATA%\<产品>\User\globalStorage\state.vscdb 的 secret://aicoding.auth.userInfo。
-# 只认旧壳会读到几个月前的旧账：国际版那个 state.vscdb 停在 8-27、令牌 9-08 就过期了，
+# 只认旧壳会读到几个月前的旧账：WorkBuddy AI 那个 state.vscdb 停在 8-27、令牌 9-08 就过期了，
 # 界面却把那份「剩 500/500」当实时余额显示——所以两份都要认，新壳优先。
 # 键同时收产品 id 与档案目录名（QODER_STORES 传下来的是后者），与 QODER_API 一致
 QODER_NEW_SHELL = {
@@ -4865,7 +4865,7 @@ def _qoder_fetch_usage(appdata_name, token):
 #   额度接口：POST {endpoint}/billing/meter/get-user-resource-summary（body {}，
 #   Header: Bearer token + X-User-Id + User-Agent，国内版不带 UA 会 403）。
 #   workbuddy-desktop.info = 国内版（endpoint www.workbuddy.cn）
-#   workbuddy-desktop-ai.info = 国际版（endpoint www.workbuddy.ai）
+#   workbuddy-desktop-ai.info = WorkBuddy AI（endpoint www.workbuddy.ai）
 # ---------------------------------------------------------------------------
 def _wb_aad(framing, scheme, suite, key_id):
     """逆向自 byteCrypto 的 buildAuthenticatedContextAad（sym-v1）。"""
@@ -4988,6 +4988,7 @@ WORKBUDDY_PACK_CODES = [
     "TCACA_code_035_ArVxJcGDsm", "TCACA_code_036_lupO5WgNdG",
     "TCACA_code_037_WxOD3MpI2o", "TCACA_code_038_OhvqZtiPKr",
     "TCACA_code_039_KRcQj7wUat", "TCACA_code_040_mi9rCYg46x",
+    "TCACA_code_053_E7ena9i4Ov",
 ]
 
 def _wb_base(domain):
@@ -5018,14 +5019,14 @@ def _wb_ms(v):
     return 0
 
 
-def _wb_fetch_pack_expiry(base, token, uid, path):
+def _wb_fetch_pack_expiry(base, token, uid, path, codes=None):
     """调 free/paid-packages 拿逐笔资源（含到期日）。失败返回 []，不阻断余额读取。
 
     本机网络 / TLS 拦截层偶发抖动（实测同一请求会间歇性失败），故重试一次再放弃；
     拿不到只影响逐笔到期日（退「未给出」），余额本身来自另一个接口、不受牵连。
     """
     body = json.dumps({
-        "PageNumber": 1, "PageSize": 200, "PackageCodes": WORKBUDDY_PACK_CODES,
+        "PageNumber": 1, "PageSize": 200, "PackageCodes": codes or WORKBUDDY_PACK_CODES,
         "Status": [0, 3], "NeedRenewInfo": True,
     }).encode()
     for _attempt in (1, 2):
@@ -5045,7 +5046,7 @@ def _wb_fetch_pack_expiry(base, token, uid, path):
     return []
 
 
-def _wb_pack_accounts(base, token, uid):
+def _wb_pack_accounts(base, token, uid, codes=None):
     """free + paid 两个接口的逐笔账目合到一张表上，带 _paid 标记。
 
     一次调用，既给 _wb_pack_expiry 算最近到期，也给 _wb_pack_items 出逐笔明细——
@@ -5054,13 +5055,13 @@ def _wb_pack_accounts(base, token, uid):
     rows = []
     for path, paid in (("/billing/meter/get-user-resource-free-packages", False),
                        ("/billing/meter/get-user-resource-paid-packages", True)):
-        for a in _wb_fetch_pack_expiry(base, token, uid, path):
+        for a in _wb_fetch_pack_expiry(base, token, uid, path, codes=codes):
             a["_paid"] = paid
             rows.append(a)
     return rows
 
 
-def _wb_fetch_expired(base, token, uid, path):
+def _wb_fetch_expired(base, token, uid, path, codes=None):
     """官网「已过期」页的同一条接口，客户端凭据直读（2026-11-17 实测 225 条全量）。
 
     关键在参数：只改 Status 不够，必须带 OnlyValidPeriod=False、OnlyExpiredPeriod=True、
@@ -5070,7 +5071,7 @@ def _wb_fetch_expired(base, token, uid, path):
     rows = []
     for page in range(1, 21):
         body = json.dumps({
-            "PageNumber": page, "PageSize": 200, "PackageCodes": WORKBUDDY_PACK_CODES,
+            "PageNumber": page, "PageSize": 200, "PackageCodes": codes or WORKBUDDY_PACK_CODES,
             "Status": [2, 3], "OnlyValidPeriod": False, "IsDisplayTotalInfo": True,
             "OnlyExpiredPeriod": True, "NeedActualCycleCapacityUsed": True,
         }).encode()
@@ -5103,11 +5104,11 @@ def _wb_fetch_expired(base, token, uid, path):
     return rows
 
 
-def _wb_expired_accounts(base, token, uid):
+def _wb_expired_accounts(base, token, uid, codes=None):
     rows = []
     for path, paid in (("/billing/meter/get-user-resource-free-packages", False),
                        ("/billing/meter/get-user-resource-paid-packages", True)):
-        for a in _wb_fetch_expired(base, token, uid, path):
+        for a in _wb_fetch_expired(base, token, uid, path, codes=codes):
             a["_paid"] = paid
             rows.append(a)
     return rows
@@ -5273,13 +5274,17 @@ def workbuddy_full(intl=False, profile=None, live=True):
     remain = sum(float(p.get("CycleRemainCapacity") or 0) for p in packs)
     used = sum(float(p.get("CycleUsedCapacity") or 0) for p in packs)
     # 逐笔到期日与逐笔明细：summary 接口都不给，补调 free/paid-packages 取回
-    # （失败则空表，逐笔退「未给出」，余额本身不受牵连）
-    accs = _wb_pack_accounts(_wb_base(login["domain"]), login["token"], login["uid"])
+    # （失败则空表，逐笔退「未给出」，余额本身不受牵连）。
+    # 包码清单必须并上 summary 里出现的新包码：枚举来自旧版 app.asar，新上线的
+    # 签到包（如 TCACA_code_053…）不在清单里就会被接口过滤掉 → 到期日变成「未给出」。
+    summary_codes = sorted({p.get("PackageCode") for p in packs if p.get("PackageCode")})
+    pack_codes = list(dict.fromkeys(list(WORKBUDDY_PACK_CODES) + summary_codes))
+    accs = _wb_pack_accounts(_wb_base(login["domain"]), login["token"], login["uid"], codes=pack_codes)
     pack_exp = _wb_pack_expiry(accs)
     pack_items = _wb_pack_items(accs)
     # 过期历史：同一条接口加官网「已过期」页的参数，客户端凭据直读、完整翻页
     # （2026-11-17 实测 225 条，ResourceId 各不相同）。读不到只影响历史栏，余额不受牵连。
-    hist_accs = _wb_expired_accounts(_wb_base(login["domain"]), login["token"], login["uid"])
+    hist_accs = _wb_expired_accounts(_wb_base(login["domain"]), login["token"], login["uid"], codes=pack_codes)
     hist_items = _wb_expired_items(hist_accs)
     hist_cat = {}
     for a in hist_accs:
@@ -5345,7 +5350,7 @@ def workbuddy_full(intl=False, profile=None, live=True):
 
 
 def workbuddy_intl_full(profile=None, live=True):
-    """WorkBuddy 国际版（workbuddy-desktop-ai.info）服务端实时余额。"""
+    """WorkBuddy AI（workbuddy-desktop-ai.info）服务端实时余额。"""
     return workbuddy_full(intl=True, profile=profile, live=live)
 
 
@@ -6081,6 +6086,103 @@ def _astudio_verify_alloc(grants, alloc, asset, official_balance, now_ms):
     return abs(balance - _f(official_balance)) < 0.000001
 
 
+def _astudio_alloc_by_balance(grants, asset, official_balance, now_ms, cutoff_ms=0, account=""):
+    """流水缺账时的兜底摊派（**结转式**）：以上一轮台账为准，只推进新增消耗。
+
+    为什么要结转而不能从头重算：扣减是随时间发生的。2026-11-28 用户与官方
+    balanceAfter 逐笔对过账：「客户端下载奖励」1000 分包当时已扣 252、剩 748
+    （output/astudio-quota-session-20261128/ 有完整记录）。之后每轮「拿官方余额
+    从头 FEFO 重算」，都会因为新签到包滚动到账、待扣量变小，把这个**历史已扣
+    的 252 冲成 0**——用户看到核实过的数字被抹掉，这比"不给数"严重得多。
+
+    算法：
+      1. 从台账读上一轮每笔的 used/left（按 到期+发放额 认人，与 quota_ledger 同源）；
+      2. 算待扣量 = 本池发放额合计 − 官方余额；
+      3. 已扣量 = Σ台账 used；**新增消耗 = 待扣量 − 已扣量**（通常就是这轮反代
+         扣掉的那几十积分）；
+      4. 新增消耗按 FEFO 从最早到期推进：只扣**还有剩余**的笔，扣完为止；
+      5. 台账没有的笔（新到账）按 FEFO 从最早的新笔开始算。
+      加总恒等于官方余额；自检不过就整体退回（不给加总矛盾的数）。
+    台账里的 used 是历史核实值，**永远不从官方余额反推覆盖**——它只能被
+    新增消耗往前推，不能被重算抹掉。
+    """
+    live = [i for i, g in enumerate(grants)
+            if g["asset"] == asset and g["_grant_ms"] and g["_grant_ms"] <= now_ms
+            and g["_exp_ms"] and g["_exp_ms"] > now_ms]
+    if not live:
+        return {}
+    live.sort(key=lambda i: (grants[i]["_exp_ms"], grants[i]["_grant_ms"]))
+    total_live = sum(_f(grants[i].get("total")) for i in live)
+    spend_total = max(total_live - max(_f(official_balance), 0.0), 0.0)
+
+    # 上一轮台账：到期串 + 发放额 → (used, left)
+    prev = {}
+    if account:
+        try:
+            for rec in (_quota_ledger_load().get("packs") or {}).values():
+                if rec.get("product") != "astudio" or rec.get("expired") is True:
+                    continue
+                exp = str(rec.get("expires_on") or "")
+                if not exp or exp == EXPIRY_UNKNOWN:
+                    continue
+                t = _f(rec.get("total"))
+                key = (exp, t)
+                # 台账里这笔的 asset 归属：按组名映射（通用/星火），组名与 asset 一致才认
+                gname = str(rec.get("group") or "")
+                if asset == "GENERAL_POINTS" and gname != "通用积分":
+                    continue
+                if asset == "SPARK_POINTS" and gname != "星火专属积分":
+                    continue
+                u, l = _f(rec.get("used")), _f(rec.get("left"))
+                prev[key] = (u, l)
+        except Exception:
+            prev = {}
+
+    out = {}
+    # 已扣总量（台账口径）；若台账缺失（新装/换号），按 0 起，本轮全量 FEFO
+    booked = 0.0
+    fresh = []
+    for i in live:
+        g = grants[i]
+        t = _f(g.get("total"))
+        exp = dt.datetime.fromtimestamp(g["_exp_ms"] / 1000).strftime("%Y-%m-%d %H:%M:%S")
+        hit = prev.get((exp, t))
+        if hit is None:
+            # 秒级对不上就放宽到分钟（有些记录只写到分钟）
+            for (pe, pt), (pu, pl) in prev.items():
+                if pe[:16] == exp[:16] and abs(pt - t) < 1e-6:
+                    hit = (pu, pl)
+                    break
+        if hit is None:
+            fresh.append(i)
+            out[i] = (0.0, round(t, 3))
+        else:
+            u, l = hit
+            # 台账值只信「发放 = 已用 + 剩余」自洽的；不自洽（老噪声）按满额起
+            if abs((u + l) - t) > 0.001:
+                u, l = 0.0, t
+            booked += u
+            out[i] = (round(u, 3), round(l, 3))
+    # 新增消耗 = 待扣总量 − 台账已扣；<0 说明官方余额回升（罕见：补账），按 0 处理
+    delta = max(spend_total - booked, 0.0)
+    # FEFO 推进：从最早到期开始，只扣「还有剩余」的笔
+    for i in live:
+        if delta <= 0:
+            break
+        u, l = out[i]
+        room = l
+        if room <= 0:
+            continue
+        take = min(delta, room)
+        out[i] = (round(u + take, 3), round(l - take, 3))
+        delta -= take
+    # 自检：摊出来的剩余合计必须**一分不差**等于官方余额。对不上就不摊——
+    # 宁可继续显示「厂商只给获得数」，也不能给出一个加总与官方矛盾的数。
+    if abs(sum(left for _, left in out.values()) - _f(official_balance)) > 0.000001:
+        return {}
+    return out
+
+
 def _astudio_flow(get, direction):
     rows, expected, seen_pages = [], None, set()
     for page in range(1, 21):
@@ -6254,8 +6356,17 @@ def astudio_credit(profile=None, live=True):
             if replay_expiry != activity_cutoff:
                 exact = False
                 alloc["issues"][asset] = "重放的活动包最近到期时间与官方不一致"
+        # 流水缺账（多半是反代消耗没落流水）：不再整档不给，改按官方余额反推。
+        # 只在「确实有官方余额」时启用——余额都没读到时反推没有锚点，给了就是编。
+        est = _astudio_alloc_by_balance(grants, asset, gr, now_ms, activity_cutoff,
+                                        account=str(sess.get("accountId") or "")) if not exact else {}
         if not exact:
-            issues[asset] = alloc["issues"].get(asset, "流水合计与当前官方余额未对上")
+            if est:
+                # 有兜底摊派时，这句是「说明书」不是「报错」：说清逐笔是估算的、
+                # 以及为什么（反代那条通道只扣余额、不写消耗明细）。
+                issues[asset] = "厂商消耗流水缺账（反代等消耗只扣余额、不写明细），逐笔剩余按官方余额估算"
+            else:
+                issues[asset] = alloc["issues"].get(asset, "流水合计与当前官方余额未对上")
         anchors = [g for g in live_usable if g["_source"] == "ACTIVITY" and g["ms"] == activity_cutoff]
         anchor_grant = anchors[0]["_grant_ms"] if len(anchors) == 1 and not gnote else 0
         for i, g in enumerate(grants):
@@ -6265,6 +6376,12 @@ def astudio_credit(profile=None, live=True):
             if exact:
                 g["used"] = round(alloc["used"][i], 3)
                 g["left"] = round(alloc["left"][i], 3)
+                if g["ms"] and g["ms"] <= now_ms and g["left"] > 0:
+                    g["voided"] = g["left"]
+            elif i in est:
+                g["used"], g["left"] = est[i]
+                # 这是按官方余额反推的估算值，界面要标出来别当权威数
+                g["used_derived"] = True
                 if g["ms"] and g["ms"] <= now_ms and g["left"] > 0:
                     g["voided"] = g["left"]
             elif (g["_source"] == "ACTIVITY" and asset == "GENERAL_POINTS"
@@ -6964,6 +7081,13 @@ def _trae_shape(d, who, expires_at, host, auth_from):
     user_id = (who.get("userId") or who.get("id") or
                (d["user_entitlement_pack_list"][0].get("user_id") or "")
                if d.get("user_entitlement_pack_list") else "")
+    # 企业版（SaaS）席位 ¥ 层：内置模型按 Token 刊例价折人民币从席位池扣
+    # （团队版 ¥40/席/月），与个人积分池是两层钱包，不能加成同一个数。
+    # 读得到就作为独立一档（unit=CNY）追加在积分档后面——顶层汇总只加主单位
+    # （第一档＝积分）那一类，席位档在 groups 里带自己的单位显示。
+    seat = _trae_seat_group(host, d.get("_token") or "", str(user_id))
+    if seat:
+        groups.append(seat)
     return {
         "userId": str(user_id),
         "userType": "credits" if d.get("is_credits_billing") else "Free",
@@ -6971,8 +7095,110 @@ def _trae_shape(d, who, expires_at, host, auth_from):
         "totalUsagePercentage": (consumed / total) if total else 0,
         "expiresAt": _trae_pack_expiry(d),
         "vendorGroups": groups,
+        "seat": seat,
         "raw": d,
     }
+
+
+def _trae_seat_group(host, token, uid):
+    """企业版席位 ¥ 层（12-02 实测 0998）。非企业号/读不到返回 None，不挡积分层。
+
+    控制台三接口（host 为企业控制台时才有意义；个人号 host=api.trae.cn，第一条就会
+    回"请先登录"或非 0 code，直接 None）：
+      get_personal_quota   → user_model_quota.seat_pool_currency_quota（¥ 额度；
+                             ≥1e9 是 PAYGO_UNLIMITED 哨兵＝不设上限）
+      get_user_model_usage → user_usage_list[].in_seat_detail.chat_usage_details[]
+                             .total_cost_currency 求和＝已用（只算 user_id 匹配本号的席位）
+      get_personal_core_data → Data.ResetTime（毫秒）＝席位额度重置时刻
+    请求头照 IDE 那套（x-uid/x-device-id 等），裸 Authorization 会被回"请先登录"。"""
+    if not token or not uid:
+        return None
+    console = "https://console.enterprise.trae.cn"
+    headers = {
+        "Content-Type": "application/json", "Accept": "application/json",
+        "Authorization": f"Cloud-IDE-JWT {token}",
+        "X-Cloudide-Token": token, "x-ide-token": token,
+        "x-uid": uid, "x-device-id": uid,
+        "x-app-id": "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8",
+        "x-app-version": "0.1.69", "x-ide-version": "0.1.69",
+        "x-ide-version-type": "stable", "x-device-type": "windows",
+        "x-os-version": "Windows 10", "x-system-type": "Windows",
+        "User-Agent": "agenthub",
+    }
+
+    def ask(path):
+        req = UrlRequest(console + path, data=b"{}", headers=headers)
+        try:
+            with direct_open(req, timeout=15) as r:
+                if r.status != 200:
+                    return None
+                v = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception:      # noqa: BLE001
+            return None
+        if not isinstance(v, dict):
+            return None
+        code = v.get("code")
+        if code not in (0, None, "0"):
+            return None
+        return v
+
+    quota = ask("/trae/gtm/tob/api/v1/config/get_personal_quota")
+    if not quota:
+        return None
+    q = quota.get("user_model_quota") or {}
+    raw = q.get("seat_pool_currency_quota")
+    if raw is None or raw == "":
+        return None
+    try:
+        limit = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if limit < 0:
+        return None
+    unlimited = limit >= 1e9
+    seat_uid = str(q.get("user_id") or uid)
+    used = None
+    spent = ask("/trae/gtm/tob/api/v1/config/get_user_model_usage")
+    if spent and isinstance(spent.get("user_usage_list"), list):
+        rows = [u for u in spent["user_usage_list"]
+                if str(u.get("user_id") or "") == seat_uid]
+        if rows:
+            used = 0.0
+            for u in rows:
+                for m in (u.get("in_seat_detail") or {}).get("chat_usage_details") or []:
+                    try:
+                        c = float(m.get("total_cost_currency") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if c > 0:
+                        used += c
+    reset_ms = 0
+    core = ask("/trae/gtm/tob/api/v1/config/get_personal_core_data")
+    if core:
+        try:
+            reset_ms = int((core.get("Data") or {}).get("ResetTime") or 0)
+        except (TypeError, ValueError):
+            reset_ms = 0
+    g = {
+        "name": "席位额度", "unit": "CNY", "category": "席位额度",
+        "total": None if unlimited else limit,
+        "used": used,
+        "remaining": None if (unlimited or used is None) else max(limit - used, 0.0),
+        "expiresAt": reset_ms,
+        "items": [{
+            "label": "内置模型席位池（团队版 ¥40/席/月）" if not unlimited else "内置模型席位池（不设上限）",
+            "total": None if unlimited else limit, "used": used,
+            "left": None if (unlimited or used is None) else max(limit - used, 0.0),
+            "expires_on": dt_text(reset_ms), "unit": "CNY",
+            "detail": "按内置模型 Token 刊例价折人民币扣；与个人积分池是两层钱包",
+        }],
+        "live_count": 1, "expired_count": 0,
+        "scope": "仅内置模型",
+        "note": "企业版席位基础会话额度；超额走加量包/按量计费",
+    }
+    if unlimited:
+        g["unlimited"] = True
+    return g
 
 
 def trae_credit(profile=None, live=True):
@@ -8454,6 +8680,9 @@ RACCOON_DESKTOP_HEADERS = {"X-Client-Platform": "desktop-windows", "X-Client-Ver
 # 每天送 300；当天登录桌面客户端后这一笔的有效期是 7 天（本机 2026-11-05 实测：
 # 16:04 发的那笔 daily_grant，expire_at = 11-11 23:59:59，正好 7 天窗）。
 RACCOON_DAILY = 300
+# 2026-12-09 起每日积分改成「用户主动领取」，客户端卡片原文「今日 24:00 前领取 · 领取后用 7 天」。
+# 服务端不回 claimed_at，只能拿 business_date_timestamp（当天 0 点）当领取日往后推。
+RACCOON_CLAIM_VALID_DAYS = 7
 # 余额分档 → 显示名。键取自 /points/v1/balance（本机实测那份报文）。
 RACCOON_POOLS = [("daily_points", "每日积分", "daily_grant"),
                  ("reward_points", "活动奖励", "reward_grant"),
@@ -9458,7 +9687,10 @@ def ci_doubao(claim=False, profile=None, **_kw):
     base = {
         "supported": True, "auto": True, "account": account, "streak": days,
         "activity_on": True, "signed_today": signed, "claimable": not signed,
-        "reward": reward, "unit": "额度", "expires_on": "", "note": note,
+        "reward": reward, "unit": "额度", "expires_on": "",
+        # progress.total_amount 是厂商自己给的累计口径，比台账全——直接摆到「累计」列
+        "total": total,
+        "note": note,
         "source": DOUBAO_MAIN + "/alice/ug/campaign/v3/detail",
         "auth_from": src,
         "words": {"done": "今天已到账", "go": "今天可领",
@@ -9482,49 +9714,64 @@ def ci_doubao(claim=False, profile=None, **_kw):
         signed2 = bool(chk2.get("checked_in_today"))
     except RuntimeError:
         total2, days2, signed2 = total, days, True
-    return {**base, "signed_today": signed2, "streak": days2,
+    return {**base, "signed_today": signed2, "streak": days2, "total": total2,
             "claimed": not idem, "already": idem, "reward": amount,
+            # 台账要金额：幂等（already）那笔不重复计，其余记本次实际到账
+            "credit": None if idem else amount,
             "verified": signed2,
             "note": f"每日 {DOUBAO_DAILY} 额度，周一翻倍；累计获得 {total2 if total2 is not None else '?'}。"
                     "余额看「额度与用量」那页——那走的是额度汇总接口。"}
 
 
 def ci_raccoon(claim=False, profile=None, **_kw):
-    """商汤小浣熊每日 300 积分。
+    """商汤小浣熊每日 300 积分 —— **只提醒，不代领**。
 
-    领取就是让客户端"开一次"：桌面端启动时会打 GET /api/web/office/v3/setting_info
-    （带 X-Client-Platform / X-Client-Version 两个桌面头），服务端据此发当天那笔
-    daily_grant。这里照 Magpie 的 raccoon 插件直接打这条，不必把客户端窗口拉起来；
-    万一服务端不发（没见过桌面端登录），就回 need_login 让界面的「登录并领取」去拉客户端。
-    ⚠ 有效期：当天登录过桌面客户端的那笔是 **7 天**（本机实测 11-05 发的到 11-11），
-      只在网页端签的按官方口径当日刷新——所以真机到账后以流水里的 expire_at 为准，
-      这里只把读到的事实摆出来，不替它算。
+    2026-12-09 起上游把每日积分改成「用户主动领取」：
+      · GET /api/web/office/v3/setting_info 不再顺带发 daily_grant，只回
+        daily_point_claim{enabled, status: claimable|claimed, points, business_date_timestamp}；
+      · 真领取要 POST /points/v2/daily-claim/prepare → /v2/daily-claim，且必须带阿里云
+        人机验证产出的 captcha_param（空串回 code=100000）。
+    2026-12-10 本机实测（见 docs/changes/raccoon-manual-claim.md）：打完 setting_info 后
+    status 仍是 claimable、积分不动；随后 points/*/bills 被限流成 403——那是脚本行为招来的
+    风控，不是封号。所以这里把「代领」整条砍掉：claim=True 也不发任何写请求，只回
+    manual_claim 让界面提示去客户端点「领取积分」。
+    也不再翻 bills：游标分页上限 40 页，是这套代码里最像爬虫的动作。
     """
     try:
         token, _f, _raw = _raccoon_auth(profile)
     except RuntimeError as e:
         return {"error": str(e)}
-    today = dt.date.today().isoformat()
-    items, e = _raccoon_bills(token, 200)
-    if items is None:
-        return {"error": f"读不到小浣熊积分流水：{e}"}
+    # 唯一的状态源：这条 GET 现在只是只读查询，不会再发积分
+    si, e_si = _raccoon_req("/api/web/office/v3/setting_info", token,
+                            extra_headers={"X-Raccoon-Language": "zh"})
+    if si is None:
+        return {"error": f"读不到小浣熊签到状态：{e_si}"}
+    dpc = (si or {}).get("daily_point_claim") or {}
+    status = str(dpc.get("status") or "")
+    claimed = status == "claimed"
+    claimable = status == "claimable"
+    try:
+        reward = int(dpc.get("points") or RACCOON_DAILY)
+    except (TypeError, ValueError):
+        reward = RACCOON_DAILY
+
     user, _eu = _raccoon_req("/api/web/auth/v1/user_info", token)
     account = _raccoon_label(user if isinstance(user, dict) else None,
                              str((_jwt_payload(token) or {}).get("sub") or ""))
 
-    today_bills = [it for it in items if _raccoon_is_daily(it, today)]
-    daily = [it for it in today_bills if str(it.get("biz_type") or "") == "daily_grant"]
-    exp_txt = str((daily[0].get("expire_at") if daily else "") or "")
-    # 连签：从今天往回数，哪一天有 daily_grant 就算一天（断一天就停）
-    day_set = {str(it.get("created_at") or "")[:10] for it in items
-               if str(it.get("biz_type") or "") == "daily_grant"}
-    streak, cur = 0, dt.date.today()
-    while cur.isoformat() in day_set:
-        streak += 1
-        cur -= dt.timedelta(days=1)
-    note = (f"每日 {RACCOON_DAILY} 积分；当天登录桌面客户端的那笔有效期 7 天"
-            + (f"（今天这笔到 {exp_txt[:10]}）" if exp_txt else "")
-            + "，只在网页端签的按当日刷新。")
+    # 有效期按「领取日 + 7 天」推（客户端卡片原文「领取后用 7 天」）。服务端不回 claimed_at，
+    # 只能拿业务日当领取日，最多差一天——比编一个精确值诚实。
+    exp_txt = ""
+    if claimed:
+        try:
+            bd = int(dpc.get("business_date_timestamp") or 0) / 1000.0
+            if bd > 0:
+                exp_txt = (dt.datetime.fromtimestamp(bd)
+                           + dt.timedelta(days=RACCOON_CLAIM_VALID_DAYS)).date().isoformat()
+        except (TypeError, ValueError, OSError, OverflowError):
+            exp_txt = ""
+    note = ("每日 300 积分，领取后 7 天有效。现在必须你本人到客户端点「今日积分待领取」"
+            "那张卡片（要过人机验证），驾驶舱只提醒、不代领——脚本代领会被风控。")
     # 受邀新用户那 1000 不是签到发的：前 7 日内活跃满 3 天才在活动页领（截图原文
     # 「7 日活跃奖励 1000 · 7 日内累计活跃 3 天即得」）。只在账号还年轻的时候提一句，
     # 老账号天天挂这条等于噪音。
@@ -9538,54 +9785,541 @@ def ci_raccoon(claim=False, profile=None, **_kw):
             note += ("受邀新用户：前 7 日内活跃满 3 天可再领 1000 积分"
                      "（在小浣熊「受邀专属任务」里领，不是这里签出来的）。")
 
-    if not claim:
-        return {"supported": True, "auto": True, "account": account, "streak": streak,
-                "activity_on": True, "signed_today": bool(daily),
-                "claimable": not daily, "reward": RACCOON_DAILY, "unit": "积分",
-                "expires_on": exp_txt, "note": note,
-                "words": {"done": "今天已到账", "go": "今天可领", "act": "立刻签到",
-                          "wait": "今天还没登录"},
-                "source": RACCOON_MAIN + "/api/web/points/v1/balance"}
-
-    before = {str(x.get("bill_id") or "") for x in today_bills}
-    # 这条是 GET（插件里 apiGetJson 的默认方法）。写成 POST 会被网关回 404 page not found，
-    # 而且"404 也算发过了"会把当天名额白白记成跑过——本机 2026-11-05 踩过一次。
-    _ok, e1 = _raccoon_req("/api/web/office/v3/setting_info", token,
-                           extra_headers={"X-Raccoon-Language": "zh"})
-    if e1:
-        return {"error": f"小浣熊签到请求没发成：{e1}"}
-    after_items, _e2 = _raccoon_bills(token, 20)
-    new_bills = [it for it in (after_items or [])
-                 if _raccoon_is_daily(it, today) and str(it.get("bill_id") or "") not in before]
-    got = sum(int(it.get("points") or 0) for it in new_bills)
-    names = []
-    for it in new_bills:
-        ev = str(it.get("event_name") or "积分发放")
-        if ev not in names:
-            names.append(ev)
-    if got <= 0 and daily:
-        return {"supported": True, "auto": True, "account": account,
-                "signed_today": True, "claimable": False, "reward": RACCOON_DAILY,
-                "unit": "积分", "expires_on": exp_txt, "already": True,
-                "message": "今天这份已经到账了，服务端没再发新的", "note": note,
-                "source": RACCOON_MAIN + "/api/web/office/v3/setting_info"}
-    if got > 0:
-        return {"supported": True, "auto": True, "account": account, "claimed": True,
-                "credit": got, "message": " + ".join(names) + f" +{got}",
-                "signed_today": True, "claimable": False, "reward": RACCOON_DAILY,
-                "unit": "积分",
-                "expires_on": str((new_bills[0].get("expire_at") if new_bills else "") or ""),
-                "note": note,
-                "source": RACCOON_MAIN + "/api/web/office/v3/setting_info"}
-    # 没领到：这一步真要客户端开一次（服务端按"桌面端登录"发），交给界面的「登录并领取」
-    return {"supported": True, "auto": False, "account": account,
-            "signed_today": False, "claimable": False, "need_login": True,
-            "reward": RACCOON_DAILY, "unit": "积分",
-            "words": {"done": "今天已到账", "go": "今天可领", "act": "打开客户端登录",
-                      "wait": "今天还没登录"},
-            "note": "服务端这次没发新的每日积分：打开小浣熊桌面客户端登一次，"
-                    "到账后回这里确认（客户端自己会发当天那笔）。",
+    base = {"supported": True, "auto": False, "manual_claim": True,
+            "account": account, "activity_on": True,
+            "signed_today": claimed, "claimable": claimable,
+            "reward": reward, "unit": "积分", "expires_on": exp_txt,
+            "claim_status": status, "note": note,
+            "words": {"done": "今天已领", "go": "待你手动领", "act": "打开客户端领取",
+                      "wait": "今天还没领"},
             "source": RACCOON_MAIN + "/api/web/office/v3/setting_info"}
+    if claim:
+        # 保留这个入口只为让老的「一键签到」拿到一句人话：不发任何写请求。
+        return {**base,
+                "message": ("今天已经领过了，不用再点" if claimed else
+                            "这一家的每日积分要你本人在客户端点「领取积分」，驾驶舱不代领")}
+    return base
+
+
+# ---------------------------------------------------------------------------
+# 玻尔·科学空间（Bohrium / SciX，深势科技 DP Technology；2026-12-15 本机实测 v0.11.8）
+#
+# 登录态是产品自己的**明文 cookie 罐**（不是 SQLite、不是 os_crypt）：
+#   {LOCALAPPDATA}\com.bohrium.scix\.cookies
+#   JSON 数组：[{"raw_cookie":"brmToken=eyJ…; Path=/; …","domain":{"Suffix":"bohrium.com"},
+#               "expires":{"AtUtc":"2027-03-15T…"}}, …]
+#   brmToken / sso-brmToken 是 RS256 JWT，payload.identity = {bizCode:"bohr", userId, orgId,
+#   userType:"bohrVersion", env:"prod"}，exp 约一年——身份与到期都从它身上读，不用猜。
+# 账号名：GET https://www.bohrium.com/bohrapi/v1/account/info → data.userName（本机实测
+#   "Reinforcement-Learning"，另有打码后的 phone 可当第二标识）。这个接口要项目 header
+#   `X-Bohrium-Platform: bohrium-account`，缺了照样 200 但 data 里没有 userName。
+# 额度：平台把额度叫**光子**（Photon，1 元 = 100 光子）。两个口径（都实测）：
+#   GET /platform-gateway/v1/benefits/quota/info
+#       data = {total, quotaTotal(本月套餐), quotaAvailable, extraTotal(额外/账户级),
+#               extraExpireTime, extraNextExpireAmount, extraExpire7DayAmount, userType}
+#       本机 2026-12-15：total 60471 / quotaTotal 4000 / quotaAvailable 3826 / extraTotal 56645
+#   GET /platform-gateway/v1/membership/info
+#       data = {level:"Plus", isFree:true, expireDate:"2027-01-15", photonNumber:4000, benefitsInfo}
+# 所以额度只出**两档汇总**（套餐当月 + 额外），不给逐笔：桌面端与 web 端都只有聚合数，
+# 逐笔要登录后台「光子收支明细」，那是另一个页面，暂时不碰。
+# 会员：会员到期（expireDate）才是真正的"过期"时刻；光子本身没有统一到期日
+#   （`extraExpireTime` 这两次实测都是空串），所以顶层的 expiresAt 用会员到期日。
+# 本机 2026-12-15 实测这三个接口各 0.1–0.3 s，不需要缓存。
+# ---------------------------------------------------------------------------
+BOHRIUM_MAIN = "https://www.bohrium.com"
+BOHRIUM_COOKIE_HOST = "bohrium.com"
+BOHRIUM_QUOTA_UNIT = "光子"
+
+
+def _bohrium_profile(profile=None):
+    """档案根：给 --profile 就用它（换号/多账号），否则本机产品默认位置。"""
+    if profile:
+        return Path(profile)
+    local = os.environ.get("LOCALAPPDATA") or ""
+    if local:
+        return Path(local) / "com.bohrium.scix"
+    return Path.home() / "com.bohrium.scix"
+
+
+def _bohrium_cookies(profile=None):
+    """读 cookie 罐。返回 ({"brmToken":…, …}, 文件路径, {token 名: 过期 UTC 文本})。
+    找不到门户都没登过就抛 RuntimeError——把"没登录"和"读坏了"分开说。"""
+    root = _bohrium_profile(profile)
+    tried = []
+    for f in (root / ".cookies", Path(os.environ.get("APPDATA") or "") / "com.bohrium.scix" / ".cookies"):
+        tried.append(str(f))
+        if not f.is_file():
+            continue
+        try:
+            rows = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise RuntimeError(f"玻尔的 cookie 罐读不了（{f}）：{e}")
+        jar, exp = {}, {}
+        for c in rows if isinstance(rows, list) else []:
+            raw = str((c or {}).get("raw_cookie") or "")
+            if "=" not in raw:
+                continue
+            name, val = raw.split(";", 1)[0].split("=", 1)
+            jar[name.strip()] = val.strip()
+            at = ((c or {}).get("expires") or {}).get("AtUtc")
+            if at:
+                exp[name.strip()] = str(at)
+        if jar:
+            return jar, str(f), exp
+    raise RuntimeError("没找到玻尔·科学空间的登录数据（" + " / ".join(tried) + "）——先在客户端里登录一次")
+
+
+def _bohrium_token_claims(jar):
+    """brmToken 的 payload：{exp, identity:{userId, orgId, userType, env}}。读不到返回 {}。"""
+    for name in ("brmToken", "sso-brmToken"):
+        token = str(jar.get(name) or "").strip()
+        if token.count(".") == 2:
+            claims = _jwt_payload(token)
+            if claims:
+                return claims
+    return {}
+
+
+def _bohrium_req(path, jar, timeout=15):
+    """只读 GET。返回 (data, err)。要带 Cookie + 平台头，缺一不可（见上面那段）。"""
+    cookie = "; ".join(f"{k}={v}" for k, v in jar.items())
+    req = UrlRequest(BOHRIUM_MAIN + path, headers={
+        "Accept": "application/json, text/plain, */*",
+        "Cookie": cookie,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+        "X-Bohrium-Platform": "bohrium-account",
+        "Origin": "https://agent.bohrium.com",
+        "Referer": BOHRIUM_MAIN + "/",
+    })
+    try:
+        with direct_open(req, timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+    except HTTPError as e:
+        raw = ""
+        try:
+            raw = e.read().decode("utf-8", "replace")[:160]
+        except Exception:       # noqa: BLE001
+            pass
+        if e.code in (401, 403):
+            return None, f"HTTP {e.code}——登录态被拒，需要在玻尔客户端里重新登录一次"
+        return None, f"HTTP {e.code} {raw}".strip()
+    except Exception as e:      # noqa: BLE001
+        return None, f"{type(e).__name__}: {e}"
+    if not isinstance(d, dict) or d.get("code") not in (0, None):
+        return None, f"服务端返回异常：{str(d)[:160]}"
+    return d.get("data") or {}, ""
+
+
+def _bohrium_post(path, jar, body, timeout=20):
+    """只读语义的 POST（查询类接口）。返回 (data, err)，口径与 `_bohrium_req` 一致：
+    读不到一律 None + 人话错误，**不返回 {}**——空字典会被下游判成"读到了 0"。"""
+    cookie = "; ".join(f"{k}={v}" for k, v in jar.items())
+    req = UrlRequest(BOHRIUM_MAIN + path, data=json.dumps(body).encode(), method="POST", headers={
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Cookie": cookie,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+        "X-Bohrium-Platform": "bohrium-account",
+        "Origin": "https://agent.bohrium.com",
+        "Referer": BOHRIUM_MAIN + "/bill?menu=photon",
+    })
+    try:
+        with direct_open(req, timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+    except HTTPError as e:
+        raw = ""
+        try:
+            raw = e.read().decode("utf-8", "replace")[:160]
+        except Exception:       # noqa: BLE001
+            pass
+        if e.code in (401, 403):
+            return None, f"HTTP {e.code}——登录态被拒，需要在玻尔客户端里重新登录一次"
+        return None, f"HTTP {e.code} {raw}".strip()
+    except Exception as e:      # noqa: BLE001
+        return None, f"{type(e).__name__}: {e}"
+    if not isinstance(d, dict) or d.get("code") not in (0, None):
+        return None, f"服务端返回异常：{str(d)[:160]}"
+    return d.get("data") or {}, ""
+
+
+def _bohrium_account(info, claims):
+    """账号名：userName → 打码手机号 → JWT 里的 userId。绝不拿空串当账号（会被当成没登录）。"""
+    name = str((info or {}).get("userName") or "").strip()
+    if not name:
+        nick = str(((info or {}).get("extend") or {}).get("nickName") or "").strip()
+        name = nick or str((info or {}).get("phone") or "").strip()
+    if not name:
+        uid = str(((claims or {}).get("identity") or {}).get("userId") or "")
+        name = f"玻尔账号 …{uid[-6:]}" if uid else "玻尔账号"
+    return name
+
+
+def _bohrium_is_refund(label):
+    """这条流水是不是"退还"（冲销消耗），而不是新发放。
+
+    厂商的备注里写「…-退还」（本机实测：「学术搜索-AI小导师-退还」200），
+    它是**任务中止后把扣掉的光子退回来**——不是新到账的额度。
+    当成一个包算，会让"共获得"虚高、逐包明细里凭空多一个 200 的包。
+    多语言兜底：remarkEn 可能写 refund / return。
+    """
+    t = str(label or "").lower()
+    return ("退还" in t or "退回" in t or "返还" in t
+            or "refund" in t or "return" in t or "revert" in t)
+
+
+def _bohrium_pages(jar, upcoming=False):
+    """按官网的两张表各自翻页。缺页、翻页漂移或超限时禁止据此推算整账。"""
+    rows, seen, expected = [], set(), None
+    size = 100 if upcoming else 200
+    for page in range(1, 21):
+        if upcoming:
+            data, error = _bohrium_req(
+                f"/platform-gateway/v1/benefits/quota/expire_page?page={page}&pageSize={size}", jar)
+        else:
+            data, error = _bohrium_post("/bohrapi/v1/account/user/integral_page", jar,
+                                         {"page": page, "pageSize": size, "productLine": "Bohrium"})
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            return [], error or "缺少明细"
+        items = data["items"]
+        total = data.get("total")
+        if expected is None:
+            expected = total
+        if total != expected or data.get("page", page) != page:
+            return [], "分页已变化"
+        for row in items:
+            if not isinstance(row, dict):
+                return [], "明细格式异常"
+            rid = row.get("id")
+            if rid is not None:
+                if str(rid) in seen:
+                    return [], "分页记录重复"
+                seen.add(str(rid))
+            rows.append(row)
+        last = data.get("totalPage", data.get("total_page"))
+        if (isinstance(last, int) and page >= last) or (total is not None and len(rows) == total):
+            if total is not None and len(rows) != total:
+                return [], "明细数量不符"
+            return rows, ""
+        if not items or (total is None and last is None):
+            return [], "明细分页不完整"
+    return [], "超出单次查询页数"
+
+
+_BOHRIUM_TZ = dt.timezone(dt.timedelta(hours=8))
+
+
+def _bohrium_time(value):
+    """统一为北京时间。无时区的临期表时间本身就是北京时间。"""
+    try:
+        t = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if t.tzinfo:
+            t = t.astimezone(_BOHRIUM_TZ)
+        return t.replace(tzinfo=None)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _bohrium_events(rows):
+    grants, spends, refunds, expiries = [], [], [], []
+    for r in rows:
+        kind = str(r.get("eventType", r.get("event_type")))
+        n = _f(r.get("changeNum", r.get("change_num")))
+        created = str(r.get("createTime") or r.get("create_time") or "")
+        when = _bohrium_time(created)
+        if not when or not 0 < n < float("inf") or kind not in ("1", "2", "3"):
+            raise ValueError("未识别的光子流水")
+        label = str(r.get("remark") or r.get("remarkEn") or "光子")
+        day = str(r.get("expireAt") or r.get("expire_at") or "")[:10]
+        rid = str(r.get("id") or r.get("billId") or "")
+        if kind == "3":
+            expiries.append((day, n))
+        elif kind == "2":
+            spends.append([when, n, label])
+        elif _bohrium_is_refund(label):
+            refunds.append(dict(label=label, amount=n, granted_on=created, resource_id=rid))
+        else:
+            grants.append(dict(label=label, total=n, left=None, used=None, granted_on=created,
+                               expires_on=day, resource_id=rid, unit=BOHRIUM_QUOTA_UNIT,
+                               kind="购买" if r.get("rechargeSource") == 2 else "赠送"))
+    grants.sort(key=lambda p: (p["expires_on"] or "9999", _bohrium_time(p["granted_on"]), p["resource_id"]))
+    return grants, sorted(spends), refunds, expiries
+
+
+def _bohrium_replay(items, spends, refunds, balance):
+    """仅对完整可对平的历史做推算。每笔退款撤回原消费，不把退款当成新包。"""
+    debits = [row[:] for row in spends]
+    for r in sorted(refunds, key=lambda x: _bohrium_time(x["granted_on"])):
+        when = _bohrium_time(r["granted_on"])
+        debit = next((d for d in reversed(debits) if d[0] <= when and d[1] == r["amount"]
+                      and r["label"].lower().startswith(d[2].lower())), None)
+        if debit is None:
+            return False
+        debit[1] = 0
+    # 已有独立依据的包（套餐、临期、已结算）最多承担核实过的用量。
+    limits = [p["used"] if p["used"] is not None else p["total"] for p in items]
+    start = [_bohrium_time(p["granted_on"]) for p in items]
+    end = []
+    for p in items:
+        t = _bohrium_time(p["expires_on"])
+        if p["expires_on"] and not t:
+            return False
+        if t and len(p["expires_on"]) == 10 and t.date() < dt.date.max:
+            t += dt.timedelta(days=1)
+        end.append(t)
+    for when, n, _ in debits:
+        for i, p in enumerate(items):
+            if not n:
+                break
+            if start[i] > when or (end[i] and when >= end[i]):
+                continue
+            take = min(n, limits[i])
+            n -= take
+            limits[i] -= take
+        if n:
+            return False
+    left = 0
+    for i, p in enumerate(items):
+        if p["used"] is not None:
+            if limits[i]:
+                return False
+            left += p["left"]
+        elif p.get("expired") and limits[i]:
+            return False
+        else:
+            left += limits[i]
+    if left != balance:
+        return False
+    for i, p in enumerate(items):
+        if p["used"] is None:
+            p.update(left=limits[i], used=p["total"]-limits[i], used_est=True, detail="按流水推算")
+    return True
+
+
+def _bohrium_reconcile(groups, rows, upcoming, now):
+    """先锚定官网逐包余额和唯一可归属的作废，再按发生时间核算。"""
+    packs, spends, refunds, expiries = _bohrium_events(rows)
+    plan = next((g for g in groups if g["name"] == "本月套餐光子"), None)
+    extra = next(g for g in groups if g["name"] == "额外光子")
+    subscriptions = [p for p in packs if plan and p["total"] == plan["total"]
+                     and any(k in p["label"] for k in ("会员", "订阅", "套餐"))]
+    if plan:
+        plan["items"] = subscriptions
+        current = max(subscriptions, key=lambda p: _bohrium_time(p["granted_on"]), default=None)
+        if current and not _exp_is_past(current["expires_on"], now):
+            current.update(left=plan["remaining"], used=plan["used"])
+            plan["expiresAt"] = _bohrium_ms(current["expires_on"]) or plan["expiresAt"]
+    items = [p for p in packs if p not in subscriptions]
+    extra["items"] = items
+    for p in items:
+        if "carsi" in p["label"].lower() and len(p["expires_on"]) == 10:
+            # CARSI 日包在次日零点失效，官网过期记账可延迟几分钟。
+            p["expires_on"] += " 00:00"
+        end = _bohrium_time(p["expires_on"])
+        if end and (end <= now if len(p["expires_on"]) > 10 else end.date() < now.date()):
+            p.update(expired=True, detail="用量待核")
+    # 两个页面的 id 不共用。只接受唯一且金额、到账秒、到期日都相符的记录。
+    matched = set()
+    ambiguous = False
+    for row in upcoming:
+        start, end = _bohrium_time(row.get("createdTime")), _bohrium_time(row.get("expireTime"))
+        if not start or not end or end <= now or row.get("remaining") is None:
+            ambiguous = True
+            continue
+        hits = [p for p in items if _bohrium_time(p["granted_on"]) == start
+                and p["expires_on"][:10] == end.date().isoformat()
+                and (row.get("grantAmount") is None or _f(row["grantAmount"]) == p["total"])]
+        if len(hits) != 1:
+            ambiguous = True
+            continue
+        p = hits[0]
+        rid = id(p)
+        if rid in matched:
+            ambiguous = True
+            p.update(left=None, used=None, detail="余额待核")
+            continue
+        try:
+            amount = float(row["remaining"])
+        except (TypeError, ValueError):
+            ambiguous = True
+            continue
+        if not 0 <= amount <= p["total"]:
+            ambiguous = True
+            continue
+        matched.add(rid)
+        p.update(left=amount, used=p["total"]-amount, detail="官方临期余额",
+                 expires_on=end.strftime("%Y-%m-%d %H:%M"), expired=False)
+    # 过期记录没有原包编号，同一天有多个候选、合计超过发放额均不能硬配。
+    voided = sum(n for _, n in expiries)
+    unassigned = voided
+    for day in {day for day, _ in expiries if day}:
+        hits = [p for p in packs if p["expires_on"][:10] == day]
+        n = sum(v for d, v in expiries if d == day)
+        if len(hits) == 1 and hits[0] in items and n <= hits[0]["total"] and id(hits[0]) not in matched:
+            p = hits[0]
+            p.update(expired=True, left=0, used=p["total"]-n, voided=n, detail="按过期记录核算")
+            unassigned -= n
+    returned = sum(r["amount"] for r in refunds)
+    spent = sum(r[1] for r in spends) - returned
+    balance = sum(g["remaining"] for g in groups)
+    gap = sum(p["total"] for p in packs) - spent - voided - balance
+    total = sum(p["total"] for p in items)
+    plan_ok = (not plan and not subscriptions) or (plan and len(subscriptions) == 1
+                                                     and subscriptions[0]["used"] is not None)
+    reliable = not gap and not unassigned and plan_ok and not ambiguous
+    if reliable:
+        # 临期页给出的精确时刻可能改变同一天内的扣减顺序。
+        ordered = sorted(packs, key=lambda p: (p["expires_on"] + (" 23:59:59" if len(p["expires_on"]) == 10 else "")) or "9999")
+        reliable = _bohrium_replay(ordered, spends, refunds, balance)
+    for p in items:
+        if p["left"] is None:
+            p.setdefault("detail", "余额待核")
+    used = total - extra["remaining"] - voided if reliable else None
+    if used is not None and not 0 <= used <= total:
+        used = None
+    notes = [f"全账户流水净消费 {spent:,.0f} 光子", f"过期 {voided:,.0f} 光子"]
+    if unassigned:
+        notes.append(f"其中 {unassigned:,.0f} 光子无法对应原包")
+    if gap:
+        notes.append(f"流水净额比官方余额{'多' if gap > 0 else '少'} {abs(gap):,.0f} 光子，差额待核")
+    if ambiguous:
+        notes.append("部分临期记录无法唯一匹配")
+    if returned:
+        notes.append(f"已冲销退还 {returned:,.0f} 光子")
+    if any(p.get("used_est") for p in items):
+        notes.append("推算仅从消费时已到账且有效的包按到期先后扣减")
+    extra.update(total=total, used=used, used_known=used is not None,
+                 detail="。".join(notes)+"。", note=f"过期 {voided:,.0f} 光子" + (" · 有差额待核" if gap else ""))
+    return packs, refunds
+
+
+def _bohrium_ms(text):
+    """'2027-01-15' → 那一天的毫秒（**不补时分秒**）；带时刻的原样解析。认不出 0。
+
+    早先这里给"只给日期"的输入加了 86399999ms（= 当天 23:59:59.999），
+    界面于是显示「2027-01-14 23:59」——那是我编的时刻。厂商只给到日
+    （2026-12-16 用户追问「这个是从哪拿到的，还是你自己编的」）。
+    现在原样解析；要给界面看的文本走 `day_text()`，它连时分秒都不补。"""
+    s = str(text or "").strip()
+    if not s:
+        return 0
+    return _iso_ms(s)
+
+
+
+def botanist_credit_offline(profile=None):
+    """只读本机（不联网）：认人 + 会员到期 + 从 cookie 罐里能推出来的到期日。
+    服务端读不到时退到这里，left/total 一律 None——不拿 0 冒充余额。"""
+    jar, f, exp = _bohrium_cookies(profile)
+    claims = _bohrium_token_claims(jar)
+    ident = claims.get("identity") or {}
+    uid = str(ident.get("userId") or "").strip()
+    if not uid:
+        raise RuntimeError(f"玻尔 cookie 里没有 brmToken/identity.userId（{f}）："
+                           "这份登录态不完整，在客户端里重新登录一次再读")
+    shaped = {
+        "userId": uid, "userType": str(ident.get("userType") or "bohrVersion"),
+        "expiresAt": int(claims.get("exp") or 0) * 1000,
+        "isQuotaExceeded": False, "totalUsagePercentage": 0,
+        "vendorGroups": [],
+        "raw": {"cookieFile": f, "orgId": ident.get("orgId")},
+    }
+    return {"data": shaped, "who": {"name": f"玻尔账号 …{uid[-6:]}", "userId": uid},
+            "source": "local-cache", "auth_from": f,
+            "auth_kind": ".cookies(brmToken JWT)",
+            "live_error": "只读了本机登录态（离线）：额度要连 www.bohrium.com 才能读到"}
+
+
+def bohrium_credit(profile=None, live=True):
+    """读玻尔·科学空间的光子额度。返回与 qoder_credit 同形。只读，不写任何产品文件。"""
+    try:
+        jar, f, exp = _bohrium_cookies(profile)
+    except RuntimeError as e:
+        return {"error": str(e)}
+    claims = _bohrium_token_claims(jar)
+    ident = claims.get("identity") or {}
+    uid = str(ident.get("userId") or "").strip()
+    if not uid:
+        return {"error": f"玻尔 cookie 罐里没有可用的 brmToken（{f}）："
+                         "在客户端里退出登录再登一次", "auth_from": f}
+    if not live:
+        return botanist_credit_offline(profile)
+    info, e1 = _bohrium_req("/bohrapi/v1/account/info", jar)
+    quota, e2 = _bohrium_req("/platform-gateway/v1/benefits/quota/info", jar)
+    member, e3 = _bohrium_req("/platform-gateway/v1/membership/info", jar)
+    # 读不到的"空"必须是 None，不能是 {}：一个残留的旧关键字参数（或替身返回空字典）
+    # 会让"服务端挂了"被判成"读到了 0 光子"，卡片上就是一个假 0。
+    info = info if isinstance(info, dict) and info else None
+    quota = quota if isinstance(quota, dict) and quota else None
+    member = member if isinstance(member, dict) and member else None
+    if quota is None:
+        out = botanist_credit_offline(profile)
+        out.update(source="partial" if info else "local-cache", live_error=e2 or "未读到账户余额")
+        return out
+    member = member or {}
+    try:
+        plan_total, plan_left, extra_left = (float(quota[k]) for k in ("quotaTotal", "quotaAvailable", "extraTotal"))
+        if not (0 <= plan_left <= plan_total < float("inf") and 0 <= extra_left < float("inf")):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        return {"error": "玻尔额度汇总不完整"}
+    groups = []
+    if plan_total:
+        groups.append(dict(name="本月套餐光子", category="套餐基础积分", unit=BOHRIUM_QUOTA_UNIT,
+                           total=plan_total, remaining=plan_left, used=plan_total-plan_left,
+                           used_known=True, official_pool=True, items=[],
+                           expiresAt=_bohrium_ms(member.get("expireDate")),
+                           scope=("会员 " + str(member["level"])) if member.get("level") else ""))
+    extra = dict(name="额外光子", category="平台奖励积分", unit=BOHRIUM_QUOTA_UNIT,
+                 total=None, remaining=extra_left, used=None, used_known=False, items=[], official_pool=True,
+                 expiresAt=_bohrium_ms(quota.get("extraExpireTime")),
+                 scope="账户级额外光子（活动/充值/加油包），不随套餐月度重置")
+    groups.append(extra)
+    packs, refunds, pe = [], [], []
+    rows, error = _bohrium_pages(jar)
+    if error:
+        pe.append("光子流水：" + error)
+    else:
+        upcoming, err = _bohrium_pages(jar, upcoming=True)
+        if err:
+            pe.append("临期余额：" + err)
+        try:
+            now = dt.datetime.now(_BOHRIUM_TZ).replace(tzinfo=None)
+            packs, refunds = _bohrium_reconcile(groups, rows, upcoming, now)
+        except ValueError as exc:
+            pe.append(str(exc))
+    if pe:
+        extra["detail"] = extra.get("detail", "") + "部分明细未取全，以官方余额为准。"
+    who = {"name": _bohrium_account(info, claims), "userId": uid,
+           "phone": str((info or {}).get("phone") or "")}
+    out = {"data": {}, "who": who, "source": "server" if not (e1 or e2 or e3) else "partial",
+           "auth_from": f, "auth_kind": ".cookies(brmToken JWT) + platform-gateway"}
+    left = plan_left + extra_left
+    total = plan_total + extra["total"] if extra["total"] is not None else None
+    used = plan_total - plan_left + extra["used"] if extra["used"] is not None else None
+    exp_at = _bohrium_ms(member.get("expireDate")) or _bohrium_ms(quota.get("extraExpireTime"))
+    out["data"] = {
+        "userId": uid,
+        "userType": "Bohrium " + str(quota.get("userType") or ident.get("userType") or "user"),
+        "subscriptionPackageName": (str(member.get("level") or "") +
+                                    ("（免费）" if member.get("isFree") else "")) or "",
+        "expiresAt": exp_at,
+        # 玻尔的到期日**只到日**（光子流水 expireAt='2027-01-14'、会员 expireDate='2027-01-15'）。
+        # 声明给 credit_buckets：格式化时只显示日期，不补时分（补出来的是假时刻）。
+        "expiryGranularity": "day",
+        "isQuotaExceeded": bool((left or 0) <= 0),
+        "totalUsagePercentage": used / total if total and used is not None else None,
+        "vendorGroups": groups,
+        "raw": {"quota": quota, "membership": member, "orgId": ident.get("orgId"),
+                "packCount": len(packs), "refunds": refunds},
+    }
+    errs = [x for x in (e1, e2, e3) if x]
+    if errs:
+        out["live_error"] = "；".join(errs)
+    if pe:
+        out["live_error"] = "；".join(x for x in (out.get("live_error"), "；".join(pe)) if x)
+        if out["source"] == "server":
+            out["source"] = "partial"
+    return out
 
 
 
@@ -9609,6 +10343,9 @@ SERVER_CREDIT_STORES = {
     "raccoon": raccoon_credit,
     # 豆包：只出账号。签到活动只给"累计获得"（progress.total_amount），没有剩余额度接口
     "doubao": doubao_credit,
+    # 玻尔·科学空间（Bohrium / SciX）：明文 cookie 罐 .cookies 里的 brmToken，
+    # 平台把额度叫「光子」；两档汇总（本月套餐 + 额外）+ 逐笔发放流水，见上面那段。
+    "bohrium": bohrium_credit,
 }
 
 
@@ -9629,12 +10366,15 @@ def credit_buckets(d):
     def push(label, q, exp=None, inherit=True, category="其他", items=None):
         if not isinstance(q, dict):
             return
-        if q.get("total") is None and not items:
+        if q.get("total") is None and not items and not (q.get("official_pool") and q.get("unit") == BOHRIUM_QUOTA_UNIT and q.get("remaining") is not None):
             return
         eff = exp if exp is not None else (top_exp if inherit else None)
+        # 到期日精度：产品整体**只给到日**时（玻尔的光子流水 expireAt 就是 '2027-01-14'）
+        # 不许显示时分——那个时刻是补出来的，不是厂商给的（2026-12-16 用户追问）。
+        day_only = str(d.get("expiryGranularity") or "").lower() == "day"
         b = {"pool": label, "total": q.get("total"), "used": q.get("used"),
              "remaining": q.get("remaining"), "unit": q.get("unit") or "credits",
-             "expires": exp_text(eff), "category": category}
+             "expires": (day_text(eff) if day_only else exp_text(eff)), "category": category}
         # 「已用」厂商没给时（used_known=False）不许拿 total−remaining 反推：
         # 那是两个不同口径相减，算出来的数只会让人算不平（2026-11-12 审查）。
         if q.get("official_pool"):
@@ -9646,6 +10386,9 @@ def credit_buckets(d):
             b["granted_total"] = q.get("granted_total")
         if q.get("note"):
             b["note"] = q["note"]
+        # 档位级长说明（口径解释）：只在「查看明细」弹窗里用
+        if q.get("detail"):
+            b["detail"] = q["detail"]
         # scope = 这一档能花在什么上（厂商原话），界面拿它做"仅星火模型"这类标注
         if q.get("scope"):
             b["scope"] = q["scope"]
@@ -9725,6 +10468,15 @@ def credit_groups(buckets, now=None):
             g["official_pool"] = True
         if b.get("scope") and not g.get("scope"):
             g["scope"] = b["scope"]
+        # 档位说明也要带上去（2026-12-15 补）：以前只传 scope，buckets 里写的
+        # note（"已冲销 1 笔退还 200 光子"这类账务说明）到不了界面，用户就只能看到
+        # 一个比官网少 200 的"共获得"，不知道为什么。
+        if b.get("note"):
+            g["note"] = "；".join(x for x in (g.get("note"), str(b["note"]).strip()) if x)
+        # 档位级**长说明**（口径解释）也带上去：卡片只放 note 那一句短的，
+        # 长说明进「查看明细」弹窗（2026-12-16）。
+        if b.get("detail"):
+            g["detail"] = "；".join(x for x in (g.get("detail"), str(b["detail"]).strip()) if x)
         t, r = _f(b.get("total")), _f(b.get("remaining"))
         # 「已用」厂商没给时（used_known=false）不许拿 total−remaining 反推：
         # 那是两个不同口径相减，算出来的数只会让人算不平（小浣熊就是这种）。
@@ -9732,13 +10484,18 @@ def credit_groups(buckets, now=None):
         if used_known is False:
             u = 0.0
             g["used_known"] = False
+        elif b.get("official_pool") and b.get("unit") == BOHRIUM_QUOTA_UNIT and b.get("used") is not None:
+            u = _f(b["used"])
         else:
             u = _f(b.get("used")) or max(0.0, t - r)
         # 厂商给的「历次发放累加」：与「当前余额」分开存，界面能区分口径
         gt = b.get("granted_total")
         if gt is not None:
             g["granted_total"] = _f(g.get("granted_total")) + _f(gt)
-        g["total"] += t
+        if b.get("official_pool") and b.get("unit") == BOHRIUM_QUOTA_UNIT and b.get("total") is None:
+            g["total"] = None
+        elif g["total"] is not None:
+            g["total"] += t
         g["left"] += r
         g["used"] += u
         items = b.get("items")
@@ -9818,7 +10575,7 @@ def credit_groups(buckets, now=None):
             "live_left": r4(g_left if g.get("official_pool") or not known_left else sum(known_left)),
             "expires": exp_dates[0] if exp_dates else EXPIRY_UNKNOWN,
             "left": r4(g_left), "total": r4(g_total),
-            "used": r4(g_used),
+            "used": None if g.get("unit") == BOHRIUM_QUOTA_UNIT and g.get("used_known") is False else r4(g_used),
         })
         # 已过期那一堆自己的合计：明细弹窗要能说清"这些作废的里头用掉了多少、剩多少作废"
         if dead:
@@ -9878,14 +10635,36 @@ def _pack_sig(it):
     return (exp, None if it.get("total") is None else round(_f(it.get("total")), 6))
 
 
-def _pack_ident(it):
+# Trae 的签到/月度积分 id 尾部挂着「签发主体」的 uid：
+#     checkin_20261112_860256117728512 / monthly_bonus_202611_860256117728512
+# 这个 uid 会换发。2026-11-27 02:06:18→02:07:54（驾驶舱前后两次读数之间）账号的
+# 签发主体从 …860… 换成 …864…，当时还没过期的 31 笔被重新挂到新 uid 下，同一笔
+# 于是有了两个 id：旧的那条冻结在换发那一刻（已用停在 0）、新的那条由 expired_ents
+# 给出真实用量（100/100），「已过期」里就并排成两条一模一样的签到。
+# 签到日期本身不会变，所以身份只认到日期，uid 不进身份——否则每换发一次就多一层重影。
+_TRAE_RID_UID = re.compile(r"^(checkin_\d{8}|monthly_bonus_\d{6})_\d{6,}$")
+
+
+def _norm_pack_rid(product, rid):
+    """去掉 Trae 资源包里那个会换发的签发 uid；其它产品、其它格式原样返回。"""
+    rid = str(rid or "").strip()
+    if product in ("trae-cn", "traework-cn") and _TRAE_RID_UID.match(rid):
+        return rid.rsplit("_", 1)[0]
+    return rid
+
+
+def _pack_ident(it, product=None):
     """一笔包的稳定身份。厂商资源 ID（resource_id）优先；没有才退到 到期+发放额。
 
     **已用（used）绝不进身份**：它随消费变化，2026-11-17 的隔离复现里
     同一笔已用 0→20 就被存成两条过期记录。**组名也不进身份**：改分类
     只改记录上的 group 属性，不造新条目。两个不同资源 ID 的同额同到期包
-    各自一条，不再被合并。"""
-    rid = str(it.get("resource_id") or "").strip()
+    各自一条，不再被合并。
+
+    Trae 的签到包另有一条：**签发 uid 也不进身份**（见 `_norm_pack_rid`）——
+    它换发过一次，同一笔被记成了两条。记录上的 resource_id 仍存厂商原值，
+    只有认人用的键走归一化。"""
+    rid = _norm_pack_rid(product, it.get("resource_id"))
     if rid:
         return "r" + _QUOTA_LEDGER_SEP + rid
     exp, total = _pack_sig(it)
@@ -10080,11 +10859,14 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
 
     def _adopt(it, gname, matched):
         """给这次读到的一笔找到台账里对应的那条记录；找不到返回 None。"""
-        key = mine + _pack_ident(it)
+        key = mine + _pack_ident(it, product)
         rid = str(it.get("resource_id") or "").strip()
+        rid_n = _norm_pack_rid(product, rid)
         def compatible(k):
-            old_id = packs[k].get("resource_id")
-            return not old_id or (old_id == rid if rid else old_id not in incoming_ids)
+            # 两边都按归一化后的 ID 比：Trae 换发过的签到包，旧记录里存的是旧 uid，
+            # 直接字符串比会认不出来（2026-12-13 那 17 对重复就是这么留下的）
+            old_id = _norm_pack_rid(product, packs[k].get("resource_id"))
+            return not old_id or (old_id == rid_n if rid_n else old_id not in incoming_ids)
         if key in packs and key not in matched:
             return key
         # period_rolled 是上一周期的历史快照（见 _pack_archive_period），
@@ -10116,7 +10898,8 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
 
     out, seen_groups = [], set()
     matched = set()          # 全局：这次返回了的台账记录键
-    incoming_ids = {str(i["resource_id"]) for g in groups or [] for i in g.get("items", []) if i.get("resource_id")}
+    incoming_ids = {_norm_pack_rid(product, str(i["resource_id"]))
+                    for g in groups or [] for i in g.get("items", []) if i.get("resource_id")}
     prepared = []            # [(组, 组名, 逐笔)]
     # 第一阶段：**所有组**的返回笔先全量并进台账。
     # 不能按组"边匹配边补回"：旧分类（如积分返还）的记录会在先处理的组里被补回，
@@ -10133,7 +10916,7 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
             key = _adopt(it, gname, matched)
             rec = dict(packs.get(key) or {}) if key else {}
             if key is None:
-                key = mine + _pack_ident(it)
+                key = mine + _pack_ident(it, product)
                 if key in matched and not it.get("resource_id"):
                     base = key
                     ordinal = 2
@@ -10151,10 +10934,22 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
             #   "这包还剩多少 / 这包用掉多少"），所以对推算型产品必须**一起**处理：
             #   只修 left 不修 used，界面就会出现「剩 849 / 用掉 0」——
             #   明明花了 3,251，逐笔却全写 0（2026-11-26 用户截图实测）。
+            # 玻尔旧版按总差额倒摊的数字没有逐笔依据，不能回填到新读数。
+            if product == "bohrium":
+                for field in ("used", "left", "voided"):
+                    rec.pop(field, None)
             u = it.get("used")
             if u is not None:
                 rec["used"] = u
             elif rec.get("used") is not None and product not in _DERIVED_LEFT_PRODUCTS:
+                it["used"] = rec["used"]
+            elif rec.get("used") is not None and rec.get("expired") is True:
+                # ⚠ 已过期的这一笔，台账里的 used 是**厂商流水核实过的真值**：
+                #   它过期那一刻厂商就不再返回明细了，这个数是那之前唯一一次
+                #   对得上账的读数。绝不能因为"本轮算不出来"就清掉——
+                #   2026-12-07 实测：清一次就丢了 31 笔的已用记录，界面全部退回
+                #   「获得 100 积分」，用户报"这些的记录怎么又没了"。
+                #   本轮推算值不可信 ≠ 历史真值不可信，两回事。
                 it["used"] = rec["used"]
             elif rec.get("used") is not None:
                 rec.pop("used", None)
@@ -10164,6 +10959,9 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
                 # 逐笔剩余是厂商真给的（WorkBuddy / 小浣熊…）：这轮没给就沿用上次。
                 # AStudio 例外，见 _DERIVED_LEFT_PRODUCTS——它的 left 是我们按 FEFO
                 # 推算的，这轮摊派对不上账就不该把上轮那个数搬回来。
+                it["left"] = rec["left"]
+            elif rec.get("left") is not None and rec.get("expired") is True:
+                # 同上：已过期那一笔的剩余也是历史真值（过期即作废，但要留住）。
                 it["left"] = rec["left"]
             elif rec.get("left") is not None:
                 # 推算值且本轮算不出来：旧值同样不可信，连台账里那条一起清掉，
@@ -10194,14 +10992,30 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
             rec["expired"] = it.get("expired") is True
             if it.get("voided") is not None:
                 rec["voided"] = it["voided"]
-            elif product == "astudio":
+            elif product == "astudio" and rec.get("expired") is not True:
+                # 只有**活包**才允许清 voided：活包的作废额是本轮推算出来的，
+                # 算不出来就不该留旧值。已过期那一笔的 voided 是历史真值
+                # （过期那一刻剩余被官方作废了多少），清掉就再也找不回来了
+                # （2026-12-07 实测：清一次，25 笔的「过期作废」全变 0）。
                 rec.pop("voided", None)
+            elif product == "astudio":
+                # 已过期但厂商这轮没给 voided：把台账里的历史真值带出来显示。
+                it["voided"] = rec.get("voided")
             if product == "astudio":
                 # 只延续本版核实过的终态；旧算法的作废/已用绝不能跨版本回填。
                 settled = rec.get("astudio_settled")
-                if it.get("used") is not None and it.get("left") is not None:
+                if it.get("used_derived") is True:
+                    # 按官方余额反推的估算值**不是终态**，绝不能固化：
+                    # 一旦写进 astudio_settled，这个包就被永久钉成「已用完」，
+                    # 之后余额回升（签到到账、厂商补账）也不会再变——那才是
+                    # 真正的「逐包额度一直没变化」。估算每轮重算，只用于这一轮显示。
+                    # 但**不能连累台账里已有的真值**：那是历史核实过的数，
+                    # 估算值只是这一轮的临时显示，settled 留给真值用。
+                    rec["astudio_settled_est"] = True
+                elif it.get("used") is not None and it.get("left") is not None:
                     if it.get("expired") or (it["left"] == 0 and it["used"] == it.get("total")):
                         rec["astudio_settled"] = {k: it.get(k) for k in ("used", "left", "voided")}
+                        rec.pop("astudio_settled_est", None)
                     else:
                         rec.pop("astudio_settled", None)
                 elif settled and it.get("total") == settled["left"] + settled["used"]:
@@ -10241,6 +11055,11 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
         # 补回：台账里这一档、这次没给、且确实已经过期的笔。
         # 身份匹配已经把"这次返回了的"都认走了，剩下的未匹配记录就是真正
         # 消失的笔——两个同额同到期但 ID 不同的包各是一条记录，各补各的。
+        # 玻尔返回含过期记录的完整历史。旧版无编号快照、误记的消费不能补作发放。
+        if product == "bohrium":
+            g["items"] = items
+            out.append(g)
+            continue
         for key, rec in list(packs.items()):
             if not key.startswith(mine) or key in matched:
                 continue
@@ -10265,6 +11084,8 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
         out.append(g)
 
     # 整档都没了的（套餐结束 / 产品把空桶收起来）：按台账把过期记录单独立一档
+    if product == "bohrium":
+        return out
     gone = {}
     for key, rec in list(packs.items()):
         if not key.startswith(mine):
@@ -10294,7 +11115,14 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
 
 def _ledger_item(rec, gname, unit=None):
     """台账里的一条记录 → 一笔「已过期」明细。"""
-    if rec.get("product") == "astudio" and not rec.get("astudio_settled"):
+    # 只有「这台的 used 是估算值」时才剥掉 used/left/voided。
+    # 判据是**估算标记**，不是「有没有 settled」：
+    #   · 2026-12-07 修：以前用「没有 settled 就当不可信」，而 settled 只有在
+    #     本轮读到 used+left 时才写。流水缺账 → 本轮算不出 → settled 没写 →
+    #     31 笔历史真值全被剥掉，界面退回「获得 100 积分」（用户报"记录又没了"）。
+    #   · 估算值（astudio_settled_est）才该剥：它是这轮的临时推算，不能留档。
+    if (rec.get("product") == "astudio" and rec.get("astudio_settled_est") is True
+            and not rec.get("astudio_settled")):
         rec = {k: v for k, v in rec.items() if k not in ("used", "left", "voided")}
     it = {
         "label": rec.get("label") or gname,
@@ -10317,6 +11145,19 @@ def _ledger_item(rec, gname, unit=None):
     if rec.get("granted_est"):
         it["granted_est"] = True
     return it
+
+
+def day_text(ms):
+    """毫秒 → 'YYYY-MM-DD'，**只到日**。给"厂商本来就只给日期"的产品用。
+
+    为什么要单独一个：`exp_text` 会把毫秒格式化成「日期 时:分」，而这类产品的
+    时刻是我们自己补的（早先补 23:59:59 显示成 23:59，用户会以为厂商精确到分钟）。
+    厂商只给日就给日，别替它编。"""
+    if not ms:
+        return EXPIRY_UNKNOWN
+    if ms >= FOREVER_MS:
+        return "无限期"
+    return dt.datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d")
 
 
 def exp_text(ms):
@@ -10509,10 +11350,10 @@ def _wb_activity_dir(intl=False):
     return d
 
 
-# 国际版桌面端的本地会话库。`sessions` 表逐会话记着 user_id 与最后活动时间——
+# WorkBuddy AI 桌面端的本地会话库。`sessions` 表逐会话记着 user_id 与最后活动时间——
 # 服务端只给"次日到账的 30 积分流水"，没有"今天活跃过没有"这个接口，
 # 所以"她今天自己在客户端发过对话"这件事只能从这里读出来。
-# 国内的 ~/.workbuddy 排第二只是兜底：uid 对不上就不会误判成国际版那个号。
+# 国内的 ~/.workbuddy 排第二只是兜底：uid 对不上就不会误判成 WorkBuddy AI 那个号。
 WB_INTL_SESSION_DBS = (("~/.workbuddy-ai", "workbuddy.db"), ("~/.workbuddy", "workbuddy.db"))
 
 
@@ -10524,7 +11365,7 @@ def _wb_local_activity(uid, intl=True, day=None):
     只报 other_today 让上层说明"库里有对话但认不出是哪个号"。
     """
     if not intl:
-        return {"ok": False, "count": 0, "why": "只有国际版需要这条证据"}
+        return {"ok": False, "count": 0, "why": "只有 WorkBuddy AI 需要这条证据"}
     # 没有 user_id 就不判"这个号今天活跃过"：整个库今天有对话不代表是它，
     # 拿别的号的活跃给它记完成，等于把两家都判错（跟共用档案那类串号一个道理）
     if not uid:
@@ -10535,7 +11376,7 @@ def _wb_local_activity(uid, intl=True, day=None):
     cands = [Path(rel).expanduser() / name for rel, name in WB_INTL_SESSION_DBS]
     cands = [p for p in cands if p.is_file()]
     if not cands:
-        return {"ok": False, "count": 0, "why": "没找到国际版的本地会话库"}
+        return {"ok": False, "count": 0, "why": "没找到 WorkBuddy AI 的本地会话库"}
     why = ""
     for p in cands:
         try:
@@ -10636,7 +11477,7 @@ def _wb_intl_free_activity_models(login):
         if not isinstance(models, list):
             raise ValueError("模型目录缺少 models")
     except Exception as e:  # noqa: BLE001
-        return [], f"无法读取国际版实时模型价格（{type(e).__name__}），未发送对话"
+        return [], f"无法读取 WorkBuddy AI 实时模型价格（{type(e).__name__}），未发送对话"
     free = []
     excluded = ("image", "video", "t2v", "i2v", "completion", "rewrite", "-nes",
                 "jump", "codewise", "embed", "rerank", "kling", "tts")
@@ -10730,7 +11571,7 @@ def _wb_send_activity(intl=False, auth_file=None):
       但绝不该拿她的仓库当这个定时任务的 cwd。）"""
     cli = _wb_cli_path(intl)
     if cli is None or not cli.is_file():
-        return {"error": f"没找到 {'国际版' if intl else '国内版'}自带的命令行。找过 "
+        return {"error": f"没找到 {'WorkBuddy AI' if intl else '国内版'}自带的命令行。找过 "
                          + "；".join(_WB_CLI_TRIED[:3])
                          + "。客户端换过安装盘的话，到「程序」页把它的 exe 重新指一下"}
     login, err = _wb_read_login(intl, auth_file)
@@ -10747,9 +11588,9 @@ def _wb_send_activity(intl=False, auth_file=None):
         if want:
             models = [m for m in models if m.lower() == want.lower()]
             if not models:
-                return {"error": "指定模型不在国际版实时零倍率目录中，未发送对话"}
+                return {"error": "指定模型不在 WorkBuddy AI 实时零倍率目录中，未发送对话"}
         if not models:
-            return {"error": "国际版实时目录没有明确零倍率的聊天模型，未发送对话"}
+            return {"error": "WorkBuddy AI 实时目录没有明确零倍率的聊天模型，未发送对话"}
     else:
         models = [None] if want.lower() == "none" else ([want] if want else list(WB_ACTIVITY_MODELS) + [None])
     r = None
@@ -10793,7 +11634,7 @@ def _wb_send_activity(intl=False, auth_file=None):
                              "可能过期了，把客户端打开一次让它续期"}
         return {"error": f"命令行返回 {r.returncode}（{bundle} 通道）：{raw[:200]}"}
     # ⚠ 令牌拿错那份 CLI 时它 **rc=0** 却把 "401 Authentication required" 当正文吐出来
-    # （实测：国内版令牌 + 国际版那份 CLI）。只看 returncode 会把没登录当成发成功。
+    # （实测：国内版令牌 + WorkBuddy AI 那份 CLI）。只看 returncode 会把没登录当成发成功。
     tokens, ok = 0, False
     try:
         for m in json.loads(r.stdout or "[]"):
@@ -10817,7 +11658,7 @@ def _wb_send_activity(intl=False, auth_file=None):
         pass
     return {"claimed": True, "message": "已发一句对话", "credit": None,
             "tokens": tokens, "model": used or "（客户端默认）",
-            "model_price_source": "国际版实时模型配置 x0.00" if intl else "",
+            "model_price_source": "WorkBuddy AI 实时模型配置 x0.00" if intl else "",
             "account": login.get("nickname") or "",
             "session_dir": sess_dir}
 
@@ -10931,6 +11772,9 @@ def ci_workbuddy_travel(claim=False, auth_file=None):
             "claimable": bool(can_claim or can_depart),
             "reward": reward, "unit": "积分", "travel_state": state,
             "next_action": next_action, "arrive_at": arrive_text,
+            # 「今天派过没有」的权威判据，只有服务端知道。驾驶舱补日志要用它：
+            # 猫在路上不代表今天派的（昨晚派、今早还在路上是常事），靠 traveling 猜会记错天
+            "daily_limit_reached": bool(st.get("daily_limit_reached")),
             "words": {
                 "done": "今天已领取", "go": "今天可派可领",
                 "depart": "派出", "wait": "等待中", "claim": "领取",
@@ -10983,12 +11827,55 @@ def ci_workbuddy_travel(claim=False, auth_file=None):
             "message": f"猫猫还在路上（状态 {state}），到点再领"}
 
 
+def _ci_num_text(v):
+    try:
+        f = float(v)
+        return str(int(f)) if f.is_integer() else f"{f:g}"
+    except (TypeError, ValueError):
+        return ""
+
+
+def _wb_growth_tasks(auth_file=None):
+    """WorkBuddy 国内版「成长计划」任务清单（只读）。
+    GET /v2/activity/growth/tasks，和旅行猫同一个桌面 bearer；失败只回 error，
+    不能影响签到状态本身。字段只留驾驶舱做「新任务」判定和弹提示要用的那几项。"""
+    data, err = _wb_cn_api("/v2/activity/growth/tasks", auth_file=auth_file)
+    if data is None:
+        return None, err
+    tasks = data.get("tasks")
+    if not isinstance(tasks, list):
+        return None, "成长计划任务回包没有 tasks 列表"
+    out = []
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        code = str(t.get("task_code") or "").strip()
+        if not code:
+            continue
+        out.append({
+            "task_code": code,
+            "title": str(t.get("title") or ""),
+            "desc": str(t.get("task_desc") or t.get("description") or ""),
+            "accept_status": str(t.get("accept_status") or ""),
+            "reward_credit": t.get("reward_credit"),
+            "reward_energy": t.get("reward_energy"),
+            "valid_end": t.get("valid_end"),
+            "is_new": bool(t.get("is_new")),
+            "locked": bool(t.get("locked")),
+            "task_type": str(t.get("task_type") or ""),
+        })
+    return out, ""
+
+
 def ci_workbuddy(intl=False, claim=False, auth_file=None):
-    """WorkBuddy / CodeBuddy 系签到。实测（2026-10-12）：
-    只有 `checkin-activity-status` 这条给真状态，同族老接口 `checkin-status`
-    对这个号返回 active=false——照老的判就会以为活动没开，别用那条。
-    国内版走 www.codebuddy.cn（登录态在 codebuddy.cn 侧），国际版走 www.workbuddy.ai
-    且活动未开（active=false），所以国际版我们如实报"没开"，不去点领取。"""
+    """WorkBuddy / WorkBuddy AI 签到。
+
+    2026-12-17 起 WorkBuddy AI 改用「签到领积分」：
+      POST /v2/billing/meter/checkin-activity-status 读状态（today_checked_in / daily_credit /
+           cumulative_days / milestones / total_credits …）
+      POST /v2/billing/meter/daily-checkin 领取（实时到账；1001=今天已签）
+    旧的「每日活跃奖励」（发一句对话、30 积分次日到账）已停止发放，不再使用。
+    国内版仍走 checkin-activity-status + daily-checkin。"""
     login, err = _wb_read_login(intl, auth_file)
     if login is None:
         return {"error": err}
@@ -11006,47 +11893,50 @@ def ci_workbuddy(intl=False, claim=False, auth_file=None):
         b = _ci_body(d)
         active = _ci_pick(b, "active")
         signed = _ci_pick(b, "today_checked_in", "todayCheckedIn")
-        if intl and active is not True:
-            # 国际版没有"签到"这个活动，30 积分/天写在 Free 套餐页的基础权益里
-            # （「每日活跃奖励：30 积分/天」）。到账只能读额度里的逐笔账，
-            # 而"今天活跃过没有"服务端不给——那条只能从桌面端自己的会话库读（按 user_id）。
-            # 她 2026-11-03："我这个账号今天已经自己发起过对话了…总因为各种原因识别不到，
-            # 还让我重新发"——以前只认驾驶舱自己点过的那次，她自己在客户端聊过就白瞎了。
-            entries, n, berr = _wb_bonus_today(intl=True, auth_file=auth_file)
-            if entries is None:
-                return {"error": berr, "account": login.get("nickname") or ""}
-            today = dt.date.today().isoformat()
-            act = _wb_local_activity(login.get("uid"), intl=True)
-            yesterday = dt.date.fromisoformat(today) - dt.timedelta(days=1)
-            previous = _wb_local_activity(login.get("uid"), day=yesterday)
-            latest = entries[0] if entries else {}
-            inferred_today = next((x for x in entries if x["inferred_activity_date"] == today), None)
-            detail = (f"最近到账 {latest['arrived_at']}，按次日结算惯例推测属于 "
-                      f"{latest['inferred_activity_date']} 的活跃（厂商未提供活跃日期）"
-                      if latest else "未发现可解析的 30 积分到账记录")
-            done_today = bool(act.get("count"))
-            words = {"go": "今天可签到", "act": "发一句对话"}
-            if done_today:
-                # 今天这一档已经完成，别再把「发一句对话」摆在她面前
-                words.update({"done": "今天已活跃", "done_act": "今天已用过"})
+        if intl:
+            # WorkBuddy AI「签到领积分」：状态接口字段与国内版同形，但语义是
+            # 自然月累计签到（断签不清零），3/7/14 天阶梯奖励随当天签到自动发放。
+            cumulative = _ci_pick(b, "cumulative_days", "cumulativeDays")
+            streak_days = _ci_pick(b, "streak_days", "streakDays")
+            daily_credit = _ci_pick(b, "daily_credit", "dailyCredit")
+            today_credit = _ci_pick(b, "today_credit", "todayCredit")
+            total = _ci_pick(b, "total_credits", "totalCredits")
+            bonus_credit = _ci_pick(b, "bonus_credit", "bonusCredit")
+            tomorrow_credit = _ci_pick(b, "tomorrow_credit", "tomorrowCredit")
+            dates = b.get("checkin_dates") or b.get("checkinDates") or []
+            milestones = b.get("milestones") if isinstance(b.get("milestones"), list) else []
+            signed = signed is True
+            active_on = active is True
+            days = len(dates) if isinstance(dates, list) and dates else int(_wb_num(cumulative))
+            words = {"go": "今天可签到", "act": "立刻签到",
+                     "done": "今天已签", "done_act": "今天已领完"}
+            parts = ["每天签到领固定积分，当月累计签到满 3、7、14 天额外加赠；签到积分当月有效，次月 1 日清零。"]
+            if cumulative is not None:
+                parts.append(f"本月已累计签到 {_ci_num_text(cumulative)} 天，已领 {_ci_num_text(total) if total is not None else '0'} 积分。")
+            if signed and today_credit is not None and daily_credit is not None \
+                    and _wb_num(today_credit) != _wb_num(daily_credit):
+                parts.append(f"今日共领 {_ci_num_text(today_credit)} 积分（含阶梯奖励）。")
+            if not active_on:
+                parts.append("当前活动未开放。")
             return {
-                "supported": True, "auto": True, "mode": "activity",
+                "supported": True, "auto": True, "mode": "checkin",
                 "account": login.get("nickname") or "",
                 "user_id": str(login.get("uid") or ""),
-                "activity_on": True,
-                "signed_today": done_today, "claimable": not done_today,
-                "reward": 30, "bonus_packs": n, "unit": "积分",
-                "previous_activity_at": previous.get("last") or "",
-                "previous_activity_day": yesterday.isoformat() if previous.get("count") else "",
-                "bonus_entries": entries, "inferred_today_arrival": bool(inferred_today),
-                "activity_at": act.get("last") or "",
-                "activity_count": int(act.get("count") or 0),
-                "words": words,
-                "note": _wb_activity_note(act) + "；" + detail
-                        + "。国际版这 30 积分按次日到账，不用点领取。",
-                "source": f"{base}/billing/meter/get-user-resource-free-packages",
+                "activity_on": active_on,
+                "signed_today": signed, "claimable": active_on and not signed,
+                "streak": cumulative if cumulative is not None else streak_days,
+                "streak_days": streak_days,
+                "reward": daily_credit, "today_credit": today_credit,
+                "bonus_credit": bonus_credit, "tomorrow_credit": tomorrow_credit,
+                "total": total, "days_signed": days,
+                "cumulative_days": cumulative, "milestones": milestones,
+                "checkin_dates": dates,
+                "ends_on": str(_ci_pick(b, "end_time", "endTime") or ""),
+                "unit": "积分", "words": words,
+                "note": "".join(parts),
+                "source": f"{base}/v2/billing/meter/checkin-activity-status",
             }
-        return {
+        out = {
             "supported": True, "auto": True,
             "account": login.get("nickname") or "", "user_id": str(login.get("uid") or ""),
             "activity_on": active, "signed_today": signed,
@@ -11061,65 +11951,81 @@ def ci_workbuddy(intl=False, claim=False, auth_file=None):
             "ends_on": str(_ci_pick(b, "end_time", "endTime") or ""),
             "unit": "积分", "source": f"{base}/v2/billing/meter/checkin-activity-status",
         }
-    if intl:
-        # 发之前先看本地证据：今天这个号已经聊过（她自己开的客户端、或早先驾驶舱发过的那句），
-        # 就不再起一次命令行会话——重复发既烧 token，也是她抱怨的"还让我重新发"。
-        # 真要强制再发一次：AGENTHUB_ACTIVITY_FORCE=1（给自己排查用，界面不暴露）。
-        act = _wb_local_activity(login.get("uid"), intl=True)
-        forced = os.environ.get("AGENTHUB_ACTIVITY_FORCE", "").strip().lower() in ("1", "true", "yes")
-        if act.get("count") and not forced:
-            return {
-                "claimed": False, "already": True, "settling": True, "settling_final": True,
-                "activity_at": act.get("last") or "", "activity_count": int(act.get("count") or 0),
-                "account": login.get("nickname") or "",
-                "message": (f"本地会话记录显示这个号今天 {act.get('last') or ''} 已经发过对话"
-                            f"（{act['count']} 条会话），这次没再重复发；今天的 30 积分按次日到账"),
-            }
-        entries, n, berr = _wb_bonus_today(intl=True, auth_file=auth_file)
-        if entries is None:
-            return {"error": berr}
-        r = _wb_send_activity(intl=True, auth_file=auth_file)
-        if r.get("error"):
-            return r
-        r["claimed"] = False
-        r["settling"] = True
-        r["settling_final"] = True
-        latest = entries[0] if entries else None
-        detail = (f"；最近一笔于 {latest['arrived_at']} 到账，按次日结算惯例推测属于 "
-                  f"{latest['inferred_activity_date']} 的活跃" if latest else "")
-        r["message"] = (f"今天的对话已完成（{r.get('tokens')} token，{r.get('model')}；"
-                        f"{r.get('model_price_source')}），今天的积分尚待到账"
-                        + detail + "。归属日期为推测，厂商未提供活跃日期。")
-        return r
+        # 成长计划任务：只读、best-effort。失败只带 growth_tasks_error，不碰签到状态。
+        gt, gerr = _wb_growth_tasks(auth_file=auth_file)
+        if gt is not None:
+            out["growth_tasks"] = gt
+        elif gerr:
+            out["growth_tasks_error"] = gerr
+        return out
     d, e = _ci_req(base + "/v2/billing/meter/daily-checkin", headers, {}, tag="wb claim")
     if d is None:
         return {"error": e}
     b = _ci_body(d)
     code = d.get("code")
-    # 这个网关的话术键是 msg 不是 message（"今天已签到，请明天再来"就靠它判 already），
-    # 只认 message 的话这条会被当成一次普通失败，界面上一片红
     msg = str(_ci_pick(b, "message", "msg") or d.get("message") or d.get("msg") or "")
-    # 已经签过不是异常：服务端 code!=0 + "已签到"，重试会一直撞在这句上
-    already = ("已签" in msg) or ("已领" in msg) or ("already" in msg.lower())
-    ok = (code in (0, None, 200)) and (_ci_pick(b, "success") is not False)
+    already = code == 1001 or ("已签" in msg) or ("已领" in msg) or ("already" in msg.lower())
+    ok = (code in (0, None, 200)) and (_ci_pick(b, "success") is not False) and not already
+    if intl:
+        if already:
+            return {"claimed": False, "already": True,
+                    "message": msg or "今天已签到，请明天再来",
+                    "account": login.get("nickname") or ""}
+        if not ok:
+            return {"error": msg or f"服务端拒绝签到（code={code}）",
+                    "code": code, "account": login.get("nickname") or ""}
+        credit = _ci_pick(b, "credit", "today_credit", "todayCredit")
+        daily_credit = _ci_pick(b, "daily_credit", "dailyCredit")
+        bonus_credit = _ci_pick(b, "bonus_credit", "bonusCredit")
+        cumulative = _ci_pick(b, "cumulative_days", "cumulativeDays")
+        streak_days = _ci_pick(b, "streak_days", "streakDays")
+        text = "签到成功"
+        if _wb_num(bonus_credit) > 0:
+            text += f"（含累计奖励 {_ci_num_text(bonus_credit)} 积分）"
+        if not msg or msg.lower() == "ok":
+            msg = text
+        return {"claimed": True, "message": msg,
+                "credit": credit,
+                "reward": daily_credit if daily_credit is not None else credit,
+                "bonus_credit": bonus_credit,
+                "streak": cumulative if cumulative is not None else streak_days,
+                "streak_days": streak_days, "cumulative_days": cumulative,
+                "unit": "积分", "account": login.get("nickname") or ""}
     return {"claimed": bool(ok), "already": already, "message": msg or ("领取成功" if ok else "没领成"),
             "credit": _ci_pick(b, "credit", "today_credit", "todayCredit"),
             "streak": _ci_pick(b, "streak_days", "streakDays"),
             "rewards": b.get("rewards") or _ci_pick(b, "reward")}
 
 
-def ci_trae(claim=False):
+def ci_trae(claim=False, profile=None, auth_file=None):
     """Trae CN 签到。令牌在 storage.json 的 iCubeAuthInfo://icube.cloudide（byteCrypto，
-    我们这边已能解）；status 与 claim 都要带 x-device-id，缺了服务端会退化身份。"""
-    appdata = Path(os.environ.get("APPDATA", ""))
+    我们这边已能解）；status 与 claim 都要带 x-device-id，缺了服务端会退化身份。
+
+    profile / auth_file：驾驶舱"按账号查"时把该号存过的登录态铺到临时目录/文件再指过来
+    （12-02：多开/多账号下每个号各查各的签到，不再只查本机当前登着的那个号）。
+    两者都省略＝照旧查 %APPDATA% 下本机当前登录。"""
     login = None
-    for name in ("Trae CN", "TRAE SOLO CN"):
-        info, _err = _trae_read_login(appdata / name)
-        if info:
-            login = info
-            break
+    if auth_file:
+        # 铺出来的就是 storage.json 本身：包成临时档案目录布局再读
+        p = Path(auth_file)
+        if p.is_file():
+            tmp = p.parent / "User" / "globalStorage"
+            tmp.mkdir(parents=True, exist_ok=True)
+            staged = tmp / "storage.json"
+            if not staged.exists():
+                staged.write_bytes(p.read_bytes())
+            login, _err = _trae_read_login(p.parent)
+    elif profile:
+        login, _err = _trae_read_login(Path(profile))
+    else:
+        appdata = Path(os.environ.get("APPDATA", ""))
+        for name in ("Trae CN", "TRAE SOLO CN"):
+            info, _err = _trae_read_login(appdata / name)
+            if info:
+                login = info
+                break
     if login is None:
-        return {"error": "没找到 Trae CN 的登录态（%APPDATA%\\Trae CN 或 TRAE SOLO CN）"}
+        return {"error": "没找到 Trae CN 的登录态（指定的账号档案或 %APPDATA%\\Trae CN / TRAE SOLO CN）"}
     host = (login.get("host") or "https://api.trae.cn").rstrip("/")
     uid = str(login.get("user_id") or "")
     headers = {
@@ -11140,9 +12046,22 @@ def ci_trae(claim=False):
         # Trae 侧非 0 基本都是令牌过期
         return {"error": f"Trae 返回 code={code} {str(d.get('message') or '')[:100]}"}
     if claim:
+        # 和 status 一样要解包 data：直接 _ci_pick(d, ...) 查的是外层信封，
+        # credits 在 data 里，于是 57 笔 Trae 领取全记成没有金额（2026-12-10 查台账发现）
+        cb = _ci_body(d)
+        credit = (_ci_pick(cb, "credits", "credit", "reward_credits", "reward")
+                  or _ci_pick(d, "credits"))
+        if not credit:
+            # 领取回包实测确实不带金额（2026-12-10 两笔 claimed=True 的 credit 还是空）：
+            # 回读一次 status，那里有 credits。多一次请求，但一天最多一次，
+            # 换来的是台账/日志里有金额——「每天如实统计」靠的就是这一笔。
+            sd, _se = _ci_req(host + "/trae/api/v2/ug/checkin_credits/status", headers, {})
+            if sd is not None:
+                credit = _ci_pick(_ci_body(sd), "credits", "credit")
         return {"claimed": True, "account": (login.get("who") or {}).get("name") or uid[:8],
                 "message": str(d.get("message") or "已提交领取"),
-                "credit": _ci_pick(d, "credits"), "extra": _ci_pick(d, "extra_credits")}
+                "credit": credit,
+                "extra": _ci_pick(cb, "extra_credits", "extraCredits")}
     signed = _ci_pick(d, "checked_in", "checkedIn")
     did = _ci_pick(d, "did_checked_in", "didCheckedIn")
     return {
@@ -11366,7 +12285,7 @@ def _qoder_campaigns(base, headers, claim=False, campaign_id=""):
     #   今天这份还没领 / 领过了 / 服务端确实没挂（showCampaign=false 且一条都没有）/ 这次没读到。
     # 2026-10-17 她截图：客户端弹窗明明白白写着「每天领 100 Credits」，驾驶舱却说
     # "服务端今天没挂可领的活动"——那条 Cosy-* 机器身份头是**会失配**的，
-    # 失配时服务端不报错、只回一个空列表（早先"国际版没活动"就是这么误判出来的）。
+    # 失配时服务端不报错、只回一个空列表（早先"WorkBuddy AI 没活动"就是这么误判出来的）。
     # 所以：列表空但 showCampaign 还是 true → 只能是"这次没读到"，不许下结论。
     if benefit:
         state = "claimable"
@@ -11439,7 +12358,10 @@ def ci_qoder(store, claim=False, profile=None):
                                    campaign_id=camp.get("campaign_id") or "")
         if res is None:
             return {"error": e2}
-        res.setdefault("credit", camp.get("reward"))
+        # 领取回包里 credit 可能是显式 null，setdefault 不会覆盖 None——
+        # 2026-12-10 查台账才发现 qoder 的 22 笔 claimed 全没金额，累计列因此算不出来
+        if not res.get("credit"):
+            res["credit"] = camp.get("reward")
         return res
     if camp is None:
         return {"error": cerr or "读不到活动"}
@@ -11453,8 +12375,8 @@ def ci_qoder(store, claim=False, profile=None):
         return {"claimed": False, "already": camp.get("state") == "claimed", "message": msg}
     if camp.get("state") != "none":
         ea = camp.get("ends_at")
-        # 两家现在都领得动：CN 只要 Cosy-* 那套身份头；国际版再加设备令牌（见上面那段）。
-        # 没拿到令牌时国际版的 POST 会回 503 SAME_PERSON_DEPENDENCY_UNAVAILABLE，
+        # 两家现在都领得动：CN 只要 Cosy-* 那套身份头；WorkBuddy AI 再加设备令牌（见上面那段）。
+        # 没拿到令牌时 WorkBuddy AI 的 POST 会回 503 SAME_PERSON_DEPENDENCY_UNAVAILABLE，
         # 那种情况下 auto 只能是 false，界面写清"要在客户端里点"。
         autoable = store != "qoder" or bool(ident)
         return {
@@ -11477,7 +12399,7 @@ def ci_qoder(store, claim=False, profile=None):
             "source": base + "/sash/api/v1/me/campaigns",
         }
     if store != "qoder-cn":
-        # 国际版：campaigns 里没有 CLAIM_BENEFIT 条目。先分清是"真没活动"还是"这次没读到"，
+        # WorkBuddy AI：campaigns 里没有 CLAIM_BENEFIT 条目。先分清是"真没活动"还是"这次没读到"，
         # 别把"没读到"写成"没有"——她明明登录着、客户端弹窗也弹着（2026-10-17）。
         # 2026-10-18 补：**没拿到设备令牌时也属于"没读到"**，因为服务端会把每日领取那条
         # 对没有令牌的调用方藏起来，这时候回一句"今天确实没挂活动"是在替服务端撒谎。
@@ -11510,7 +12432,10 @@ def ci_qoder(store, claim=False, profile=None):
         "signed_today": st == "CLAIMED_TODAY",
         "claimable": st == "CLAIMABLE",
         "streak": _ci_pick(b, "currentStreakDays", "current_streak_days"),
-        "total": _ci_pick(b, "totalClaimDays", "total_claim_days"),
+        # 这条是**签到天数**，不是积分：以前挂在 total 上，界面「累计」列把它当积分显示，
+        # Qoder CN 那一行因此常年写着一个 0（2026-12-10 用真实数据截图才看出来）。
+        # 累计积分改由积分包台账算（checkin.rs 的 apply_earned），这里只留天数。
+        "days_signed": _ci_pick(b, "totalClaimDays", "total_claim_days"),
         "reward": _ci_pick(b, "rewardCredits", "reward_credits"),
         "campaign": str(_ci_pick(b, "campaignKey", "campaign_key") or ""),
         "unit": "积分", "source": base + path,
@@ -11611,8 +12536,13 @@ def _astudio_claim(headers, pop):
     # 11003002 是"这条已经完成了"——重复点领取撞的就是它，不能当错误重试
     already = code == 11003002 or "已" in msg
     ok = d.get("flag") is True and code == 0
+    # 运营位的 payload 里不一定带 points（实测有些档只有标题），那就用这家的每日固定额。
+    # 空着会让台账把这一笔记成"没有金额"，累计列永远算不出来（2026-12-10）。
+    amount = (pop.get("payload") or {}).get("points")
+    if amount in (None, "", 0):
+        amount = ASTUDIO_DAILY
     return {"claimed": bool(ok), "already": bool(already), "message": msg or ("已提交领取" if ok else "没领成"),
-            "code": code, "credit": (pop.get("payload") or {}).get("points")}
+            "code": code, "credit": amount}
 
 
 def _astudio_daily_granted(headers):
@@ -11636,13 +12566,16 @@ def _astudio_daily_granted(headers):
 # 千问办公网关未路由、DSH/Marvis/MiMo 全量 grep 无任何签到端点）一律不做自动，
 # 界面上也不会出现那几家。
 ASTUDIO_POPUP_URL = "https://agent.xfyun.cn/xingchen-studio/client-popups"
+# 「限时每日福利」固定 100 积分/天。运营位 payload 偶尔不带 points，记账时拿它兜底，
+# 别让一笔领取在台账里变成"没金额"（2026-12-10 补）。
+ASTUDIO_DAILY = 100
 
 CHECKIN_STORES = {
     "workbuddy": lambda claim, **kw: ci_workbuddy(intl=False, claim=claim, **kw),
     "workbuddy-activity": ci_workbuddy_activity,
     "workbuddy-travel": ci_workbuddy_travel,
     "workbuddy-intl": lambda claim, **kw: ci_workbuddy(intl=True, claim=claim, **kw),
-    "trae-cn": lambda claim, **kw: ci_trae(claim=claim),
+    "trae-cn": lambda claim, **kw: ci_trae(claim=claim, **kw),
     "minimax": lambda claim, **kw: ci_minimax(claim=claim),
     "astudio": lambda claim, **kw: ci_astudio(claim=claim),
     "qoder-cn": lambda claim, **kw: ci_qoder("qoder-cn", claim=claim, **kw),
@@ -11656,7 +12589,7 @@ CHECKIN_STORES = {
 
 # 产品显示名放在这一处：Rust 侧的提醒文案和界面的行标题都读它，别再各存一份
 CHECKIN_LABELS = {
-    "workbuddy": "WorkBuddy", "workbuddy-intl": "WorkBuddy 国际版",
+    "workbuddy": "WorkBuddy", "workbuddy-intl": "WorkBuddy AI",
     "workbuddy-activity": "WorkBuddy 活跃地图", "workbuddy-travel": "WorkBuddy 旅行猫",
     "trae-cn": "Trae CN", "minimax": "MiniMax Code", "astudio": "AStudio",
     "qoder-cn": "Qoder CN", "qoder": "Qoder", "raccoon": "商汤小浣熊",
@@ -11812,17 +12745,27 @@ def cmd_quota(con, args):
         # 一笔额度都没有时输出 null 而不是 0：把"这产品读不到额度"显示成"剩 0 积分"是撒谎
         # （Xiaomi MiMo 只有登录态可读，见 xiaomi_mimo_credit 那段）
         # 汇总只按**效期内**的笔算：过期的额度已经作废，不能算进"总剩余"。
-        gl = [g.get("left") for g in groups if g.get("left") is not None]
-        gt = [g.get("total") for g in groups if g.get("total") is not None]
+        # 单位不一致的档（Trae 企业版席位 ¥ 层 vs 个人积分池）不许加成同一个数——
+        # 顶层 left/total 只加主单位（第一档）那一类，其余档各自在 groups 里带单位显示。
+        main_unit = next((g.get("unit") or "credits" for g in groups), "credits")
+        same = [g for g in groups if (g.get("unit") or "credits") == main_unit]
+        gl = [g.get("left") for g in same if g.get("left") is not None]
+        gt = [g.get("total") for g in same if g.get("total") is not None]
         left = round(sum(_f(v) for v in gl), 8) if gl else None
         total = round(sum(_f(v) for v in gt), 8) if gt else None
+        if p == "bohrium" and len(gt) < len(same):
+            total = None
         live_err = r.get("live_error", "")
         # 登录态实际是从哪个档案读到的：换了档案位置（0.4.x 新壳）时，这是唯一的线索
         auth_from = r.get("auth_from", "")
         rows.append((p, (d, buckets, left, total, acct, live_err, auth_from), None))
         entry = {"product": p, "account": acct, "userId": d.get("userId"),
                  "userType": d.get("userType"), "left": left, "total": total,
-                 "expires": exp_text(d.get("expiresAt")), "exceeded": d.get("isQuotaExceeded"),
+                 # 产品声明了"到期日只到日"就只显示日期（玻尔的光子：厂商给的是 2027-01-15）
+                 "expires": (day_text(d.get("expiresAt"))
+                             if str(d.get("expiryGranularity") or "").lower() == "day"
+                             else exp_text(d.get("expiresAt"))),
+                 "exceeded": d.get("isQuotaExceeded"),
                  "source": r.get("source", "local-cache"), "liveError": live_err,
                  "authFrom": auth_from, "authKind": r.get("auth_kind", ""),
                  "plan": d.get("subscriptionPackageName") or "",

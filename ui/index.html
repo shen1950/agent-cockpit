@@ -61,12 +61,10 @@
     <!-- 上半截：Agent 列表，只有这一块滚动 -->
     <div class="side-scroll">
       <ul id="applist" class="applist"></ul>
-      <div class="sidebtns">
-        <button class="btn sm" id="btn-scan" title="扫描开始菜单与桌面，收录新装的 AI 程序">重新扫描</button>
-        <button class="btn sm" id="btn-inv" title="盘点注册表/快捷方式/安装目录，把新认出的收进列表并修复失效路径">扫描登记</button>
-      </div>
-      <button class="btn addapp" id="btn-add-app"
-              title="登记一个本机程序：选择或粘贴可执行文件路径。装到别处、没快捷方式的也可以在这里收进来">＋ 添加程序</button>
+    </div>
+    <div class="sidebtns">
+      <button class="btn sm" id="btn-scan" title="查找本机 Agent，自动收录已识别的程序并查看结果" aria-label="扫描 Agent">扫描 Agent</button>
+      <button class="btn sm" id="btn-add-app" title="选择或粘贴程序路径" aria-label="手动添加程序">手动添加</button>
     </div>
     <!-- 下半截：首页 / 更多 / 设置 三行打底，「更多」收纳多余的管理项（默认
          协作/密钥管理/模型反代/每日签到/远程控制 + 分界线 + 编辑侧导菜单），「设置」收设置页分组；
@@ -150,7 +148,7 @@
         <button class="btn" id="btn-agent-sessions">查看会话</button>
         <button class="btn primary" id="btn-new">＋ 添加账号</button>
         <button class="btn" id="btn-hide" title="把误收的程序从列表里隐藏（不会卸载，可在设置里恢复）">隐藏程序</button>
-        <button class="btn" id="btn-forget" title="移除这条已卸载程序的记录（账号目录原样保留）" hidden>清理记录</button>
+        <button class="btn" id="btn-forget" title="移除这条未找到程序的记录（账号目录原样保留）" hidden>清理记录</button>
         <button class="btn" id="btn-reload" title="立即刷新账号与进程状态">刷新</button>
       </div>
       <div class="pagebody">
@@ -197,7 +195,14 @@
       <div class="pagebody">
         <div class="setlayout">
           <div class="setbody col-side">
-            <p class="flabel">AgentHub 看板<span class="ihelp" data-tip="项目 / 工作流波次进度 / Agent 负载 / 派工时间线 / 桌面桥接箱，以及可拖拽编排的工作流编辑器。数据都在看板服务那边。">?</span></p>
+            <p class="flabel">AgentHub 看板<span class="ihelp" data-tip="项目 / 工作流波次进度 / Agent 负载 / 派工时间线 / 桌面桥接箱，以及可拖拽编排的工作流编辑器。频道、验收、空间是协作层入口：@ 派工、成品验收、跨机派工。数据都在看板服务那边。">?</span></p>
+            <div id="collab-nav" style="display:flex;flex-direction:column;gap:6px;margin-top:8px">
+              <button class="btn sm primary" data-collab-tab="">看板</button>
+              <button class="btn sm" data-collab-tab="channel">频道</button>
+              <button class="btn sm" data-collab-tab="acceptance">验收</button>
+              <button class="btn sm" data-collab-tab="spaces">空间</button>
+            </div>
+            <p class="hintline" style="margin-top:10px">频道：@角色 / @产品 / @空间 才建单，@人 只留痕。验收：一屏过成品，人也能直接改产物。空间：跨机派工，对端只放行三个带 token 的接口。</p>
           </div>
           <div class="setbody">
             <div class="hintline" id="collab-hint" hidden></div>
@@ -432,7 +437,7 @@
     <div class="fields">
       <label for="am-exe">程序路径</label>
       <div class="filepick">
-        <input id="am-exe" placeholder="选择或粘贴 .exe 路径" autocomplete="off" spellcheck="false">
+        <input id="am-exe" placeholder="选择或粘贴程序路径" autocomplete="off" spellcheck="false">
         <button class="btn sm" id="am-pick" type="button" title="打开资源管理器选择可执行文件">选择…</button>
       </div>
       <label for="am-name">显示名</label>
@@ -442,7 +447,7 @@
       只需可执行文件路径，不改动该程序的任何文件；能否多开由内核实测判定。
     </p>
     <footer class="dialogfoot">
-      <button class="btn" id="am-scan">重新扫描</button>
+      <button class="btn" id="am-scan">扫描 Agent</button>
       <span class="sp"></span>
       <button class="btn" id="am-cancel">取消</button>
       <button class="btn primary" id="am-add">添加</button>
@@ -502,14 +507,16 @@
         <option value="relay">中转站</option>
         <option value="local">本地服务</option>
       </select>
-      <label for="s-bases">兼容格式</label>
-      <div id="s-bases" class="sbases"><!-- JS 动态行：默认四种协议，行尾加号可无限加 --></div>
-      <label for="s-models">可用模型</label>
-      <input id="s-models" placeholder="逗号分隔；存好后也可以点站点头上的「获取模型」自动填" autocomplete="off">
-      <label for="s-total">总额度</label>
-      <input id="s-total" type="number" step="any" autocomplete="off">
-      <label for="s-left">剩余</label>
-      <input id="s-left" type="number" step="any" autocomplete="off">
+      <label for="s-bases">Base URL</label>
+      <div id="s-bases" class="sbases"><!-- JS 动态行：默认一行，行尾 ＋ 可再加（多个 WorkSpace 各一行） --></div>
+      <label>POST</label>
+      <div class="sposts-wrap">
+        <div class="sposthead">
+          <span class="muted">按上面的 Base URL 自动补全；可以改、可以删，也可以自己加</span>
+          <button class="sbase-add" id="s-post-add" type="button" title="手动加一条 POST">+</button>
+        </div>
+        <div id="s-posts" class="sposts"></div>
+      </div>
       <label for="s-home">主页</label>
       <input id="s-home" placeholder="可选，登记 key 的那个网站" autocomplete="off">
       <label for="s-note">备注</label>
@@ -865,6 +872,15 @@
   </div>
 </div>
 
+<!-- 福利 / 邀请的填写浮窗：表单以前内嵌在列表最底部，点「＋ 添加邀请」时它其实在屏幕外，
+     看着像"点了没反应"（2026-12-16 反馈）。现在点添加 / 编辑都在这一层里填。 -->
+<div class="modal" id="perk-modal" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="perk-modal-title">
+    <h3 id="perk-modal-title">添加福利</h3>
+    <div id="perk-modal-body"></div>
+  </div>
+</div>
+
 <div class="toasts" id="toast" aria-live="polite"></div>
 
 <script src="instance-presentation.js"></script>
@@ -884,6 +900,7 @@
 <script src="expiry-alerts.js"></script>
 <script src="extensions.js"></script>
 <script src="app.js"></script>
+<script src="growth-tasks.js"></script>
 <script src="home-agent-sort.js"></script>
 <script src="remote-online.js"></script>
 <script src="proxy-guide.js"></script>
