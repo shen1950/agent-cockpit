@@ -675,7 +675,7 @@ mod tests {
 
     #[test]
     fn used_count_is_never_shown_as_remaining() {
-        let q = parse_quota_rows(&[quota_row("2802645431")], "2802645431").unwrap();
+        let q = parse_quota_rows(&[quota_row("9000000001")], "9000000001").unwrap();
         assert_eq!(q.limit, 1000.0);
         assert_eq!(q.used, 304.0);
         assert_eq!(q.remaining, 696.0, "304 是已用，剩余必须是 696");
@@ -685,27 +685,27 @@ mod tests {
 
     #[test]
     fn inconsistent_or_abnormal_cache_is_refused_instead_of_faked() {
-        let mut bad = quota_row("2802645431"); bad["pointsRemaining"] = json!(500.0);
-        assert!(parse_quota_rows(&[bad], "2802645431").is_err(), "剩余对不上就不许画");
-        let mut used_over = quota_row("2802645431"); used_over["pointsUsed"] = json!(1200.0);
-        assert!(parse_quota_rows(&[used_over], "2802645431").is_err());
-        let mut abnormal = quota_row("2802645431"); abnormal["abnormal"] = json!(true);
-        assert!(parse_quota_rows(&[abnormal], "2802645431").is_err());
-        let mut no_limit = quota_row("2802645431"); no_limit["pointsLimit"] = json!(0.0);
-        assert!(parse_quota_rows(&[no_limit], "2802645431").is_err());
+        let mut bad = quota_row("9000000001"); bad["pointsRemaining"] = json!(500.0);
+        assert!(parse_quota_rows(&[bad], "9000000001").is_err(), "剩余对不上就不许画");
+        let mut used_over = quota_row("9000000001"); used_over["pointsUsed"] = json!(1200.0);
+        assert!(parse_quota_rows(&[used_over], "9000000001").is_err());
+        let mut abnormal = quota_row("9000000001"); abnormal["abnormal"] = json!(true);
+        assert!(parse_quota_rows(&[abnormal], "9000000001").is_err());
+        let mut no_limit = quota_row("9000000001"); no_limit["pointsLimit"] = json!(0.0);
+        assert!(parse_quota_rows(&[no_limit], "9000000001").is_err());
     }
 
     #[test]
     fn another_accounts_cache_cannot_be_attached_to_this_card() {
-        assert!(parse_quota_rows(&[quota_row("2802645431")], "1111111111").is_err());
-        assert!(parse_quota_rows(&[], "2802645431").is_err());
+        assert!(parse_quota_rows(&[quota_row("9000000001")], "1111111111").is_err());
+        assert!(parse_quota_rows(&[], "9000000001").is_err());
     }
 
     #[test]
     fn expiry_without_dates_and_missing_plan_are_left_empty_or_free() {
-        let mut row = quota_row("2802645431");
+        let mut row = quota_row("9000000001");
         row["quotaResetAt"] = json!(0.0); row["membershipLevelName"] = json!(""); row["membershipType"] = json!("");
-        let q = parse_quota_rows(&[row], "2802645431").unwrap();
+        let q = parse_quota_rows(&[row], "9000000001").unwrap();
         assert_eq!(q.reset_at, "");
         assert_eq!(q.plan, "免费");
         assert_eq!(fmt_num(Some(696.0)), "696");

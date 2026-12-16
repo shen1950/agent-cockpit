@@ -30,7 +30,7 @@ const PERKS = [
 ];
 
 const INVITES = [
-  { id: 'i1', kind: 'invite', app: 'qoder-cn', app_name: 'Qoder CN', name: '任璐的账号 A', title: '改绑前的旧名', detail: '两人各得 3 天会员', url: 'https://example.test/r/' + 'abcdef0123456789'.repeat(24) + '?inviteCode=A%2BB&utm_source=copy_link#join', ends_on: '', daily: false, days_left: null, live: true },
+  { id: 'i1', kind: 'invite', app: 'qoder-cn', app_name: 'Qoder CN', name: '演示账号 A', title: '改绑前的旧名', detail: '两人各得 3 天会员', url: 'https://example.test/r/' + 'abcdef0123456789'.repeat(24) + '?inviteCode=A%2BB&utm_source=copy_link#join', ends_on: '', daily: false, days_left: null, live: true },
 ];
 
 async function seed(page) {
@@ -226,7 +226,7 @@ async function verifyPage(page, base) {
     const sels = await page.locator('.perkform select').count();
     check(sels >= 2, `[${width}px] 邀请表单应有「程序 + 账号」两个下拉，实际 ${sels}`);
     const accOpts = await page.locator('.perkform select').nth(1).locator('option').allTextContents();
-    check(accOpts.some((t) => t.includes('任璐的账号 A')), `[${width}px] 账号下拉没列出这个程序的账号：${accOpts.join('/')}`);
+    check(accOpts.some((t) => t.includes('演示账号 A')), `[${width}px] 账号下拉没列出这个程序的账号：${accOpts.join('/')}`);
     const imageHandled = await page.evaluate(() => {
       const data = new DataTransfer();
       data.items.add(new File(['test'], 'invite.png', { type: 'image/png' }));

@@ -1727,7 +1727,7 @@ mod tests {
     fn live_read_quota() {
         crate::secrets::load();
         let email = std::env::var("AG_LIVE_EMAIL")
-            .unwrap_or_else(|_| "irshadbintaj@gmail.com".to_string());
+            .expect("需设置 AG_LIVE_EMAIL 指向保管箱里已有凭据的账号");
         let payload = snapshot_for_email(&email).expect("保管箱里应有该账号凭据");
         let (tier, portions) = read_quota(&payload).expect("应能读到额度");
         println!("tier = {tier}");

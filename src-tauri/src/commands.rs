@@ -4221,16 +4221,16 @@ mod tests {
     #[test]
     fn force_rebind_cannot_double_bind_one_login() {
         let insts = vec![
-            json!({"name": "nick9994374911", "quota_user_id": "u-nick"}),
+            json!({"name": "demo_account_b", "quota_user_id": "u-nick"}),
             json!({"name": "shen1950", "quota_user_id": "u-shen"}),
         ];
         // shen1950 想改绑成 nick 的 uid：被 nick 的卡占着，必须拒
         assert_eq!(
             rebind_target_taken(&insts, "shen1950", "u-nick").as_deref(),
-            Some("nick9994374911")
+            Some("demo_account_b")
         );
         // 自己卡上已绑的 uid 不算占用
-        assert_eq!(rebind_target_taken(&insts, "nick9994374911", "u-nick"), None);
+        assert_eq!(rebind_target_taken(&insts, "demo_account_b", "u-nick"), None);
         // 没人绑过的 uid 放行
         assert_eq!(rebind_target_taken(&insts, "shen1950", "u-other"), None);
         // 空 uid 不匹配一堆没绑过的卡

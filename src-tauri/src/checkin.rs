@@ -626,7 +626,7 @@ fn earned_kind(label: &str) -> Option<bool> {
     Some(signin)
 }
 
-/// 台账里的账号名常常带后缀：Trae 存的是「0998〈838jwkt3s5@qq.com〉」，
+/// 台账里的账号名常常带后缀：Trae 存的是「0998〈demo@example.com〉」，
 /// 而签到行只写「0998」。按「全等，或后面紧跟 〈/（/(/@」认人——
 /// 用裸 starts_with 会让 0998 把 09980 的包也吞掉。
 fn earned_acct_match(rec: &str, want: &str) -> bool {

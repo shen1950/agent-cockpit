@@ -1495,7 +1495,7 @@ mod tests {
         let v = json!({
             "token": "a".repeat(200),
             "blob": "a".repeat(200),
-            "email": "x@y.com",
+            "email": "demo@example.com",
             "username": "someone",
             "invite_code": "INV123",
             "items": [1, 2, 3, 4, 5],
