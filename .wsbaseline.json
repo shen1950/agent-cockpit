@@ -1,5 +1,5 @@
 {
-  "ts": "2026-12-17T13:50:24",
+  "ts": "2026-12-17T14:17:17",
   "root_stray": [],
   "archive": [],
   "review": [
@@ -34,6 +34,7 @@
     "_scratch/2026-12-16/discovery-ebc7/before/ui/discovery-review.js",
     "_scratch/2026-12-16/discovery-ebc7/before/ui/mock.js",
     "_scratch/2026-12-16/discovery-ebc7/before/ui/settings-ui.js",
+    "_scratch/2026-12-17/bohr-640d/screenshot.py",
     "_scratch/2026-12-17/bohr-640d/verify.py",
     "_scratch/2026-12-17/bohr-640d/views.cjs",
     "_scratch/2026-12-17/discovery-d649/before/tests/discovery-review.test.cjs",
