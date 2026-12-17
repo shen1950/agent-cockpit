@@ -4132,6 +4132,24 @@ function closeQuotaDetail() {
   $('qmodal').hidden = true;
   $('qm-save').hidden = true;
 }
+function photonUsageBar(item) {
+  const { total, used } = item;
+  if (!(total > 0)) return null;
+  const pct = usedPct(total, used);
+  if (pct == null) {
+    const label = `共 ${nfmt(total)} 光子，逐包用量待核。斜纹表示暂无可靠比例。`;
+    return el('div', { class: 'cbar photon-pending', role: 'img', aria: { label }, title: label });
+  }
+  const label = `已用 ${nfmt(used)} / ${nfmt(total)} 光子`
+    + (item.voided ? `，过期作废 ${nfmt(item.voided)} 光子` : '')
+    + (!item.expired && item.left != null ? `，剩 ${nfmt(item.left)} 光子` : '')
+    + (item.detail ? `（${item.detail}）` : '');
+  return el('div', {
+    class: 'cbar', role: 'progressbar', title: label,
+    aria: { label, valuemin: 0, valuemax: total, valuenow: used },
+  }, el('b', { style: `width:${pct}%` }));
+}
+
 function renderQuotaDetail() {
   if (!qdetail) return;
   const inst = (S.data.instances || []).find((x) => x.app === qdetail.app && x.name === qdetail.name);
@@ -4193,7 +4211,7 @@ function renderQuotaDetail() {
           ? `${partialUsed || (deadTab && snapshots.length) ? '已记录用量' : '用掉'} ${nfmt(sumUsed)} ${gu}` : '',
       sumVoided != null && deadTab ? `${settlements.length < summable.length ? '已知作废' : '过期作废'} ${nfmt(sumVoided)} ${gu}` : '',
       deadTab && snapshots.length ? `${snapshots.length} 笔仅有过期前记录` : '',
-      official && g.left != null ? `官方余额 ${nfmt(g.left)} ${gu}${partialLeft ? `（${summable.length - lefts.length} 笔剩余待核）` : ''}`
+      official && g.left != null ? `官方余额 ${nfmt(g.left)} ${gu}${partialLeft ? `（${summable.length - lefts.length} 笔剩余待核${gu === '光子' ? '，以斜纹标示' : ''}）` : ''}`
         : sumLeft != null && !deadTab ? `${partialLeft ? '已知剩余' : '合计剩'} ${nfmt(sumLeft)} ${gu}` : '',
       // 逐笔全都没有剩余时说什么，要分两种：
       //   · 这一档**有**官方余额（AStudio 这种，厂商只给发放额、剩余要摊派，
@@ -4246,7 +4264,7 @@ function renderQuotaDetail() {
     // 只有发放额一列）时，空槽配右边那句「获得 100 积分」本来就是自洽的；
     // 整条消失才让人以为功能坏了（2026-11-26）。
     // 进度槽按用量填；摊分笔的 used 就是"已摊掉的量"，满槽/空槽与数字自洽。
-    const p = t != null && t !== 0 && !(iu === '光子' && u == null) ? usedPct(t, u == null ? 0 : u) : null;
+    const p = usedPct(t, u ?? 0);
     // 到账时刻：厂商给到秒就显示到秒，只给日期就只显示日期。
     // 统一放**右上角**（固定位置，扫一眼就能沿着同一列往下比先后），
     // 不跟名字挤在一行——名字长短不一，标签位置会左右乱跳。
@@ -4317,7 +4335,7 @@ function renderQuotaDetail() {
           ),
         // 过期包里"没用完的那部分"被官方作废了：写出来，别让进度条满格冒充用完
         it.voided ? el('span', { class: 'qistat faint' }, `过期作废 ${nfmt(it.voided)} ${iu}`) : null),
-      p != null ? el('div', {
+      iu === '光子' ? photonUsageBar(it) : p != null ? el('div', {
         class: 'cbar',
         // used 为 null = 厂商没给这一笔用了多少，空槽只表示"没有已用数据"，
         // 不是"一分没用"——title 里必须这么说，否则悬停看到的「已用 0」是假话

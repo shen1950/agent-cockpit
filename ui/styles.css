@@ -841,6 +841,10 @@ html[data-theme="light"] .card.running { border-color: rgba(20, 125, 90, .30) }
 .qgfoot .btn { margin-left: auto }
 .cbar { display: block; height: 5px; border-radius: 3px; background: var(--track); overflow: hidden }
 .cbar b { display: block; height: 100%; border-radius: 3px; background: var(--accent) }
+.cbar.photon-pending {
+  background-image: repeating-linear-gradient(120deg, transparent 0 4px,
+    color-mix(in srgb, var(--text-faint) 48%, transparent) 4px 6px);
+}
 
 /* 查看明细弹层：有效期内 / 已过期 两个页签 + 逐笔列表 */
 .qtabs {
