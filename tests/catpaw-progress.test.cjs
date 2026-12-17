@@ -24,7 +24,7 @@ const ctx = vm.createContext({
 });
 for (const name of ['nfmt', 'utxt', 'numv', 'unitPlan', 'scopeTag', 'quotaHasData', 'quotaRows',
   'quotaGroups', 'quotaPct', 'usedPct', 'pctTxt', 'quotaAgg', 'quotaCaveat', 'expKey',
-  'expCls', 'expText', 'expiryLabel', 'expiryLine', 'srcTxt', 'detailStamp', 'quotaPanel', 'renderQuotaDetail']) {
+  'expCls', 'expText', 'quotaPendingText', 'expiryLabel', 'expiryLine', 'srcTxt', 'detailStamp', 'quotaPanel', 'renderQuotaDetail']) {
   const fn = source.match(new RegExp('^function ' + name + '\\([^]*?^}', 'm'));
   assert.ok(fn, `missing function ${name}`);
   vm.runInContext(fn[0], ctx);
@@ -152,3 +152,25 @@ console.log('PASS: srcTxt 把 partial 标成「服务端实时（明细不全）
 
 }
 console.log('PASS: 逐笔用量未知时留空槽（不消失、也不宣称已用 0）。');
+
+{
+  const group = {
+    name: '平台奖励积分', unit: '光子', total: 800, left: 498, official_pool: true,
+    scope: '额外光子适用范围', detail: '全账户流水说明',
+    items: [
+      { total: 300, used: 2, left: 298, expires_on: '2026-12-18 00:00', detail: '官方临期余额' },
+      { total: 200, used: null, left: null, expires_on: '2027-01-14', detail: '余额待核' },
+      { total: 300, used: 39, left: 0, expired: true, voided: 261, expires_on: '2026-12-17 00:00' },
+    ],
+  };
+  ctx.S.data.instances = [{ app: 'bohrium', name: '示例', quota: { groups: [group] } }];
+  ctx.qdetail = { app: 'bohrium', name: '示例', group: group.name, tab: 'live' };
+  vm.runInContext('renderQuotaDetail()', ctx);
+  const list = ids.get('qm-list'), sum = ids.get('qm-sum');
+  assert.match(sum.textContent, /2 笔 · 共获得 500 光子 · 用掉 — 光子 · 合计剩 498 光子/);
+  assert.doesNotMatch(sum.textContent, /全账户|适用范围|待核|斜纹/);
+  assert.deepEqual(findClass(list, 'qistat').map(n => n.textContent), ['已用 2 / 300 光子', '已用 — / 200 光子']);
+  assert.deepEqual(findClass(list, 'cbar').map(n => n.attrs.class), ['cbar', 'cbar']);
+  assert.doesNotMatch(list.textContent, /剩 298|已用 0|余额待核/);
+  console.log('PASS: 玻尔共用逐包进度条和简洁用量格式。');
+}

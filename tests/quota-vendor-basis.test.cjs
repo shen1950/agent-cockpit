@@ -61,20 +61,19 @@ const sandbox = {
   parseFloat,
   parseInt,
   EXP_NONE: '未给出',
-  el: (tag, attrs, ...children) => ({ tag, attrs, children }),
   module: { exports: {} },
 };
 sandbox.globalThis = sandbox;
 
 const code = [
   numvSrc, unitCnSrc, utxtSrc, diffSrc, unitPlanSrc, nfmtSrc, otherLeftsSrc,
-  quotaAggSrc, usedPctSrc, quotaGroupsSrc, extract('quotaPendingText'), extract('expText'), extract('photonUsageBar'),
-  `module.exports = { quotaGroups, quotaAgg, usedPct, otherLefts, quotaPendingText, expText, photonUsageBar };`,
+  quotaAggSrc, usedPctSrc, quotaGroupsSrc, extract('quotaPendingText'), extract('expText'),
+  `module.exports = { quotaGroups, quotaAgg, usedPct, otherLefts, quotaPendingText, expText };`,
 ].join('\n\n');
 
 vm.createContext(sandbox);
 vm.runInContext(code, sandbox, { filename: 'quota-basis.js' });
-const { quotaGroups, quotaAgg, otherLefts, quotaPendingText, expText, photonUsageBar } = sandbox.module.exports;
+const { quotaGroups, quotaAgg, otherLefts, quotaPendingText, expText } = sandbox.module.exports;
 
 let pass = 0, fail = 0;
 function check(name, cond, extra) {
@@ -186,14 +185,11 @@ check('日期次日零点的光子今晚到期', expText(1, '光子', '2026-12-1
 check('只给日期时不提前到期', expText(1, '光子', '2026-12-18') === '1 天后过期');
 check('其他单位保留原提示', expText(1, '积分', '2026-12-18 00:00') === '1 天后过期');
 
-const unknownBar = photonUsageBar(photon.items[3]);
-check('待核包有斜纹槽，不能冒充已用零', unknownBar.attrs.class === 'cbar photon-pending'
-  && !('valuenow' in unknownBar.attrs.aria) && !unknownBar.children.length);
-check('已核未用与待核有区别', photonUsageBar(photon.items[1]).children[0].attrs.style === 'width:0%');
-const expiredBar = photonUsageBar(photon.items[0]);
-check('作废部分不填进消费进度', expiredBar.children[0].attrs.style === 'width:13%'
-  && expiredBar.attrs.title.includes('过期作废 261'));
-check('用完的包有完整的进度条', photonUsageBar({ total: 300, used: 300 }).children[0].attrs.style === 'width:100%');
+const barPct = sandbox.module.exports.usedPct;
+check('待核用量保留空值', barPct(200, photon.items[3].used) === null);
+check('已核未用的包进度为零', barPct(300, photon.items[1].used) === 0);
+check('作废不填进已用进度', barPct(300, photon.items[0].used) === 13);
+check('用完的包进度为 100%', barPct(300, 300) === 100);
 
 // 非摊分笔（厂商真给了逐笔扣减）行为不变：仍允许 total−left 兜底
 const realCase = quotaGroups({

@@ -4134,24 +4134,6 @@ function closeQuotaDetail() {
   $('qmodal').hidden = true;
   $('qm-save').hidden = true;
 }
-function photonUsageBar(item) {
-  const { total, used } = item;
-  if (!(total > 0)) return null;
-  const pct = usedPct(total, used);
-  if (pct == null) {
-    const label = `共 ${nfmt(total)} 光子，逐包用量待核。斜纹表示暂无可靠比例。`;
-    return el('div', { class: 'cbar photon-pending', role: 'img', aria: { label }, title: label });
-  }
-  const label = `已用 ${nfmt(used)} / ${nfmt(total)} 光子`
-    + (item.voided ? `，过期作废 ${nfmt(item.voided)} 光子` : '')
-    + (!item.expired && item.left != null ? `，剩 ${nfmt(item.left)} 光子` : '')
-    + (item.detail ? `（${item.detail}）` : '');
-  return el('div', {
-    class: 'cbar', role: 'progressbar', title: label,
-    aria: { label, valuemin: 0, valuemax: total, valuenow: used },
-  }, el('b', { style: `width:${pct}%` }));
-}
-
 function renderQuotaDetail() {
   if (!qdetail) return;
   const inst = (S.data.instances || []).find((x) => x.app === qdetail.app && x.name === qdetail.name);
@@ -4160,6 +4142,7 @@ function renderQuotaDetail() {
   if (!g) { closeQuotaDetail(); return; }
   const gu = utxt(g.unit);
   const stale = (inst.quota || {}).stale;
+  const photon = gu === '光子';
   $('qm-title').textContent = `${g.name}明细`;
   // 按到期时间升序：最早要作废的那一笔排最上面（没给日期 / 无限期的沉底）
   const byExp = (a, b) => expKey(a.expires_on).localeCompare(expKey(b.expires_on));
@@ -4198,7 +4181,10 @@ function renderQuotaDetail() {
     // 「最近到期」照抄卡片那一行（g.expires，已经是"还有余额的笔里最早到期"那个口径）。
     // 早先是这里自己按到期时间取最早一笔，于是已经扣光、正等着作废的包被报成"最近到期"——
     // 卡片说 11-09、弹窗说 11-02，同一个数两个出处就是这么来的。
+    // 光子历史累计发放额包含已过期的包，当前页只合计所列发放。
     const official = g.official_pool && !deadTab;
+    const granted = official && !photon && g.total != null ? g.total : sumTotal;
+    const remaining = official && g.left != null ? g.left : sumLeft;
     const partialLeft = lefts.length < summable.length;
     const partialUsed = useds.length < summable.length;
     const nearest = qdetail.tab === 'live'
@@ -4207,14 +4193,14 @@ function renderQuotaDetail() {
     // 已过期那一堆：剩余已经没有意义（官方作废了），要说的是"用掉多少、剩多少作废"
     sum.append([
       `${shown.length} 笔`,
-      official && g.total != null ? `${gu === '光子' ? '累计发放' : '共获得'} ${nfmt(g.total)} ${gu}` : sumTotal != null ? `共获得 ${nfmt(sumTotal)} ${gu}` : '',
-      official && g.used != null ? `用掉 ${nfmt(g.used)} ${gu}`
-        : sumUsed != null && !(official && gu === '光子' && partialUsed)
-          ? `${partialUsed || (deadTab && snapshots.length) ? '已记录用量' : '用掉'} ${nfmt(sumUsed)} ${gu}` : '',
+      granted != null ? `共获得 ${nfmt(granted)} ${gu}` : '',
+      photon && partialUsed ? `用掉 — ${gu}`
+        : official && !photon && g.used != null ? `用掉 ${nfmt(g.used)} ${gu}`
+          : sumUsed != null ? `${partialUsed || (deadTab && snapshots.length) ? '已记录用量' : '用掉'} ${nfmt(sumUsed)} ${gu}` : '',
       sumVoided != null && deadTab ? `${settlements.length < summable.length ? '已知作废' : '过期作废'} ${nfmt(sumVoided)} ${gu}` : '',
       deadTab && snapshots.length ? `${snapshots.length} 笔仅有过期前记录` : '',
-      official && g.left != null ? `官方余额 ${nfmt(g.left)} ${gu}${partialLeft ? `（${summable.length - lefts.length} 笔剩余待核${gu === '光子' ? '，以斜纹标示' : ''}）` : ''}`
-        : sumLeft != null && !deadTab ? `${partialLeft ? '已知剩余' : '合计剩'} ${nfmt(sumLeft)} ${gu}` : '',
+      official && !photon && g.left != null ? `官方余额 ${nfmt(g.left)} ${gu}${partialLeft ? `（${summable.length - lefts.length} 笔剩余待核）` : ''}`
+        : remaining != null && !deadTab ? `${partialLeft && !(official && g.left != null) ? '已知剩余' : '合计剩'} ${nfmt(remaining)} ${gu}` : '',
       // 逐笔全都没有剩余时说什么，要分两种：
       //   · 这一档**有**官方余额（AStudio 这种，厂商只给发放额、剩余要摊派，
       //     摊派对不上账时逐笔一律不给）→ 说清"逐笔不给、看上面那个官方数"，
@@ -4247,9 +4233,9 @@ function renderQuotaDetail() {
       : '还没有过期的笔。台账已经在记这一档的每一笔，到期后不会随厂商删除而消失';
   }
   // scope 完整句子在明细层直接写出来：这一档到底只能花在什么上，别让人猜
-  if (g.scope) sum.appendChild(el('span', { class: 'qscope' }, `这一档只用于：${g.scope}`));
+  if (!photon && g.scope) sum.appendChild(el('span', { class: 'qscope' }, `这一档只用于：${g.scope}`));
   // 档位级的长说明（摊分口径 / 退还冲销这类）只在弹窗里说，卡片上那句短的已够。
-  if (g.detail) sum.appendChild(el('span', { class: 'qscope' }, g.detail));
+  if (!photon && g.detail) sum.appendChild(el('span', { class: 'qscope' }, g.detail));
   // 这份逐笔是从哪一层读来的、几点读的：只有官网逐包才给得出每一笔自己的到期日，
   // 本机那条接口给的是「主额度 + 附加包」两个汇总数——点开明细先看这一句就知道差在哪
   const dsrc = detailStamp(inst.quota || {});
@@ -4290,7 +4276,7 @@ function renderQuotaDetail() {
         el('b', {}, it.label || g.name),
         // 改过名的笔标出来：这一笔厂商原名叫什么，悬停就能看到
         it.renamed ? el('em', { class: 'qtag', title: `厂商原名「${it.orig || ''}」，显示名是你改的` }, '改名') : null,
-        it.detail ? el('span', { class: 'qtag' }, it.detail) : null,
+        it.detail && (!photon || it.used_est || it.detail.includes('推算')) ? el('span', { class: 'qtag' }, it.detail) : null,
         it.from_ledger ? el('em', {
           class: 'qtag',
           title: `厂商接口已经不再返回这一笔（Qoder 过期即消失、ZCode 套餐结束连桶都不给）。`
@@ -4321,10 +4307,8 @@ function renderQuotaDetail() {
         el('span', { class: 'qistat' }, l == null && t == null ? '官方没给出数值'
           // 规格（妙手「每期 200 Credits」）：不是已到账，别写成「获得 200」
           : it.spec ? `规格 ${nfmt(t)} ${iu} / 期`
-            : l == null ? `获得 ${nfmt(t)} ${iu}`
+            : l == null && !photon ? `获得 ${nfmt(t)} ${iu}`
               : t == null ? `剩 ${nfmt(l)} ${iu}（没给总额）`
-                : iu === '光子' && !it.expired && u != null
-                  ? `已用 ${nfmt(u)} / ${nfmt(t)} ${iu}，剩 ${nfmt(l)}`
                 // 厂商的逐笔消耗流水齐全时，这里的已用是逐笔扣出来的实数。
                 // 反代那条通道只扣余额、不写消耗明细（2026-12-07 实测：25 次付费请求
                 // 扣了 33 分，DEBIT 一条没加），这时逐笔是**按官方余额摊派**出来的。
@@ -4333,12 +4317,15 @@ function renderQuotaDetail() {
                 // 与其它档位同一个说法：能算出用量的就写「已用 X / Y」。
                 // 摊分笔的 X 是"按到期先后摊掉的量"，来源写在明细顶部那行说明里，
                 // 不在每一行重复（否则 16 行全挂着"摊分"两个字，反而看不清）。
-                : u != null ? `已用 ${nfmt(u)} / ${nfmt(t)} ${iu}` : `剩 ${nfmt(l)} / ${nfmt(t)} ${iu}`,
+                : u != null || photon ? `已用 ${nfmt(u)} / ${nfmt(t)} ${iu}` : `剩 ${nfmt(l)} / ${nfmt(t)} ${iu}`,
           ),
         // 过期包里"没用完的那部分"被官方作废了：写出来，别让进度条满格冒充用完
         it.voided ? el('span', { class: 'qistat faint' }, `过期作废 ${nfmt(it.voided)} ${iu}`) : null),
-      iu === '光子' ? photonUsageBar(it) : p != null ? el('div', {
+      p != null ? el('div', {
         class: 'cbar',
+        role: u == null ? 'img' : 'progressbar',
+        aria: u == null ? { label: `共 ${nfmt(t)} ${iu}，用量待核` }
+          : { label: `已用 ${nfmt(u)} / ${nfmt(t)} ${iu}`, valuemin: 0, valuemax: t, valuenow: u },
         // used 为 null = 厂商没给这一笔用了多少，空槽只表示"没有已用数据"，
         // 不是"一分没用"——title 里必须这么说，否则悬停看到的「已用 0」是假话
         title: u == null
