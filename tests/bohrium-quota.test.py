@@ -244,6 +244,44 @@ class BohriumQuotaTest(unittest.TestCase):
         g, by = self.replay(rows, 5065, [dict(official, remaining=301)])
         self.assertIsNone(by["4"]["left"])
 
+    def test_spent_daily_with_unrelated_gap_and_oversized_expiry(self):
+        rows = [
+            _pack(4000, "Plus会员权益", "2026-12-15 17:00:00", "2027-01-14", 1),
+            _pack(20000, "奖励", "2026-12-15 18:00:00", "2027-01-14", 2),
+            _pack(300, "Carsi用户专属权益", "2026-12-15 18:46:48", "2026-12-16", 3),
+            _pack(200, "任务", "2026-12-15 19:01:30", "", 4, 2),
+            _pack(200, "任务-退还", "2026-12-15 19:01:48", "", 5),
+            _pack(733, "消费", "2026-12-15 20:00:00", "", 6, 2),
+            _pack(5000, "过期", "2026-12-17 00:15:29", "2026-12-16", 7, 3),
+            _pack(300, "Carsi用户专属权益", "2026-12-16 23:45:25", "2026-12-17", 8),
+        ]
+        ns = self.stub()
+        def ledger():
+            plan = dict(name="本月套餐光子", total=4000, remaining=3826, used=174)
+            extra = dict(name="额外光子", remaining=15000)
+            ns["_bohrium_reconcile"]([plan, extra], rows[::-1], [], ns["_bohrium_time"]("2026-12-17 00:23:00"))
+            self.assertIsNone(extra["used"])
+            return {p["resource_id"]: p for p in extra["items"]}
+        by = ledger()
+        self.assertEqual((by["3"]["used"], by["3"]["left"], by["3"]["voided"]), (300, 0, 0))
+        self.assertTrue(by["3"]["used_est"])
+        self.assertIsNone(by["8"]["used"])
+        self.assertIsNone(by["2"]["used"])
+        rows[5]["changeNum"] = 473  # 退款抵销、套餐预留后只够 299
+        self.assertIsNone(ledger()["3"]["used"])
+        rows[5]["changeNum"] = 733
+        rows[2]["createTime"] = "2026-12-15 20:00:01"
+        self.assertIsNone(ledger()["3"]["used"])
+        rows[2]["createTime"] = "2026-12-15 18:46:48"
+        rows[5]["createTime"] = "2026-12-16 00:00:00"
+        self.assertIsNone(ledger()["3"]["used"])
+        rows[5]["createTime"] = "2026-12-15 20:00:00"
+        rows[1]["expireAt"] = "2026-12-16"
+        self.assertIsNone(ledger()["3"]["used"])
+        rows[1]["expireAt"] = "2027-01-14"
+        rows.append(_pack(30, "过期", "2026-12-17 00:16:00", "2026-12-16", 9, 3))
+        self.assertIsNone(ledger()["3"]["used"])
+
     def test_ambiguous_and_duplicate_expiry_records_are_not_matched(self):
         rows = [_pack(300, "奖励", "2026-12-17 00:22:02", "2026-12-18", i) for i in (1, 2)]
         entry = dict(createdTime="2026-12-17 00:22:02", expireTime="2026-12-18 00:00:00", remaining=300)

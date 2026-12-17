@@ -10045,16 +10045,52 @@ def _bohrium_events(rows):
     return grants, sorted(spends), refunds, expiries
 
 
-def _bohrium_replay(items, spends, refunds, balance):
-    """仅对完整可对平的历史做推算。每笔退款撤回原消费，不把退款当成新包。"""
+def _bohrium_net_debits(spends, refunds):
+    """按退款原消费的时间冲销。无法定位原消费时放弃推算。"""
     debits = [row[:] for row in spends]
     for r in sorted(refunds, key=lambda x: _bohrium_time(x["granted_on"])):
         when = _bohrium_time(r["granted_on"])
         debit = next((d for d in reversed(debits) if d[0] <= when and d[1] == r["amount"]
                       and r["label"].lower().startswith(d[2].lower())), None)
         if debit is None:
-            return False
+            return None
         debit[1] = 0
+    return debits
+
+
+def _bohrium_spent_daily(items, debits, expiries, plan_used):
+    """总账有缺口时，只推算有效期内净消费足够覆盖的最早到期日包。"""
+    for p in items:
+        if (not p.get("expired") or p["used"] is not None or "carsi" not in p["label"].lower()
+                or not p["expires_on"].endswith(" 00:00")):
+            continue
+        start, end = _bohrium_time(p["granted_on"]), _bohrium_time(p["expires_on"])
+        if not end or not start < end <= start + dt.timedelta(days=1):
+            continue
+        # 有可能属于该包的作废记录时，不猜用完。超出包面额的作废不能扣在它上面。
+        if any((not day or day == p["expires_on"][:10]) and n <= p["total"] for day, n in expiries):
+            continue
+        # 只有该包在有效期内独占最早到期顺序时才推算。相同期限、日期不明均保留待核。
+        def competes(q):
+            if q is p or _bohrium_time(q["granted_on"]) >= end:
+                return False
+            expiry = _bohrium_time(q["expires_on"])
+            if not expiry:
+                return True
+            if len(q["expires_on"]) == 10:
+                return start.date() <= expiry.date() <= end.date()
+            return start < expiry <= end
+
+        if any(competes(q) for q in items):
+            continue
+        # 将整个套餐用量都预留给这个时段，防止把套餐消费算进日包。
+        net = sum(n for when, n, _ in debits if start <= when < end)
+        if net - plan_used >= p["total"]:
+            p.update(left=0, used=p["total"], voided=0, used_est=True, detail="按有效期内流水推算")
+
+
+def _bohrium_replay(items, debits, balance):
+    """只在全账核对成功后回填其余包。"""
     # 已有独立依据的包（套餐、临期、已结算）最多承担核实过的用量。
     limits = [p["used"] if p["used"] is not None else p["total"] for p in items]
     start = [_bohrium_time(p["granted_on"]) for p in items]
@@ -10165,11 +10201,15 @@ def _bohrium_reconcile(groups, rows, upcoming, now):
     total = sum(p["total"] for p in items)
     plan_ok = (not plan and not subscriptions) or (plan and len(subscriptions) == 1
                                                      and subscriptions[0]["used"] is not None)
-    reliable = not gap and not unassigned and plan_ok and not ambiguous
+    debits = _bohrium_net_debits(spends, refunds)
+    can_estimate = plan_ok and not ambiguous and debits is not None
+    reliable = not gap and not unassigned and can_estimate
     if reliable:
         # 临期页给出的精确时刻可能改变同一天内的扣减顺序。
         ordered = sorted(packs, key=lambda p: (p["expires_on"] + (" 23:59:59" if len(p["expires_on"]) == 10 else "")) or "9999")
-        reliable = _bohrium_replay(ordered, spends, refunds, balance)
+        reliable = _bohrium_replay(ordered, debits, balance)
+    if not reliable and can_estimate:
+        _bohrium_spent_daily(items, debits, expiries, plan["used"] if plan else 0)
     for p in items:
         if p["left"] is None:
             p.setdefault("detail", "余额待核")
