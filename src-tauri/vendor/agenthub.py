@@ -10089,8 +10089,8 @@ def _bohrium_spent_daily(items, debits, expiries, plan_used):
             p.update(left=0, used=p["total"], voided=0, used_est=True, detail="按有效期内流水推算")
 
 
-def _bohrium_replay(items, debits, balance):
-    """只在全账核对成功后回填其余包。"""
+def _bohrium_replay(items, debits, balance, now, can_settle):
+    """按发生时间重算有效包。只有全账相符时才据此结算已过期的包。"""
     # 已有独立依据的包（套餐、临期、已结算）最多承担核实过的用量。
     limits = [p["used"] if p["used"] is not None else p["total"] for p in items]
     start = [_bohrium_time(p["granted_on"]) for p in items]
@@ -10102,8 +10102,15 @@ def _bohrium_replay(items, debits, balance):
         if t and len(p["expires_on"]) == 10 and t.date() < dt.date.max:
             t += dt.timedelta(days=1)
         end.append(t)
+    # 同一到期时刻按到账时间和流水编号打破平局。临期页可能补全精确到期时刻。
+    order = sorted(range(len(items)), key=lambda i: (
+        end[i] or dt.datetime.max, start[i], items[i]["resource_id"]))
+    allocated = 0
     for when, n, _ in debits:
-        for i, p in enumerate(items):
+        if when > now:
+            can_settle = False
+            continue
+        for i in order:
             if not n:
                 break
             if start[i] > when or (end[i] and when >= end[i]):
@@ -10111,24 +10118,30 @@ def _bohrium_replay(items, debits, balance):
             take = min(n, limits[i])
             n -= take
             limits[i] -= take
+            allocated += take
         if n:
-            return False
+            # 该时刻无包可扣的部分绝不能挪给后来才到账的包。
+            can_settle = False
+
     left = 0
     for i, p in enumerate(items):
         if p["used"] is not None:
             if limits[i]:
-                return False
+                can_settle = False
             left += p["left"]
         elif p.get("expired") and limits[i]:
-            return False
+            can_settle = False
         else:
             left += limits[i]
-    if left != balance:
+    settled = can_settle and left == balance
+    # 总账有差额时保留已能定位到时段的消费，未归属的作废和缺失的消费都不倒摊。
+    if not settled and not allocated:
         return False
     for i, p in enumerate(items):
-        if p["used"] is None:
-            p.update(left=limits[i], used=p["total"]-limits[i], used_est=True, detail="按流水推算")
-    return True
+        if p["used"] is not None or start[i] > now or (p.get("expired") and not settled):
+            continue
+        p.update(left=limits[i], used=p["total"]-limits[i], used_est=True, detail="按流水推算")
+    return settled
 
 
 def _bohrium_reconcile(groups, rows, upcoming, now):
@@ -10203,13 +10216,11 @@ def _bohrium_reconcile(groups, rows, upcoming, now):
                                                      and subscriptions[0]["used"] is not None)
     debits = _bohrium_net_debits(spends, refunds)
     can_estimate = plan_ok and not ambiguous and debits is not None
-    reliable = not gap and not unassigned and can_estimate
-    if reliable:
-        # 临期页给出的精确时刻可能改变同一天内的扣减顺序。
-        ordered = sorted(packs, key=lambda p: (p["expires_on"] + (" 23:59:59" if len(p["expires_on"]) == 10 else "")) or "9999")
-        reliable = _bohrium_replay(ordered, debits, balance)
-    if not reliable and can_estimate:
-        _bohrium_spent_daily(items, debits, expiries, plan["used"] if plan else 0)
+    reliable = False
+    if can_estimate:
+        reliable = _bohrium_replay(packs, debits, balance, now, not gap and not unassigned)
+        if not reliable:
+            _bohrium_spent_daily(items, debits, expiries, plan["used"] if plan else 0)
     for p in items:
         if p["left"] is None:
             p.setdefault("detail", "余额待核")

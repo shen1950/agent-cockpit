@@ -4187,6 +4187,7 @@ function renderQuotaDetail() {
     const remaining = official && g.left != null ? g.left : sumLeft;
     const partialLeft = lefts.length < summable.length;
     const partialUsed = useds.length < summable.length;
+    const estimated = photon && !deadTab && summable.some((it) => it.used_est);
     const nearest = qdetail.tab === 'live'
       ? (g.expires && g.expires !== EXP_NONE && g.expires !== '—' && g.expires !== '无限期' ? g.expires : '')
       : exps[exps.length - 1];
@@ -4195,11 +4196,13 @@ function renderQuotaDetail() {
       `${shown.length} 笔`,
       granted != null ? `共获得 ${nfmt(granted)} ${gu}` : '',
       photon && partialUsed ? `用掉 — ${gu}`
+        : estimated ? `估计用掉 ${nfmt(sumUsed)} ${gu}`
         : official && !photon && g.used != null ? `用掉 ${nfmt(g.used)} ${gu}`
           : sumUsed != null ? `${partialUsed || (deadTab && snapshots.length) ? '已记录用量' : '用掉'} ${nfmt(sumUsed)} ${gu}` : '',
       sumVoided != null && deadTab ? `${settlements.length < summable.length ? '已知作废' : '过期作废'} ${nfmt(sumVoided)} ${gu}` : '',
       deadTab && snapshots.length ? `${snapshots.length} 笔仅有过期前记录` : '',
       official && !photon && g.left != null ? `官方余额 ${nfmt(g.left)} ${gu}${partialLeft ? `（${summable.length - lefts.length} 笔剩余待核）` : ''}`
+        : estimated && official && g.left != null ? `官方余额 ${nfmt(g.left)} ${gu}`
         : remaining != null && !deadTab ? `${partialLeft && !(official && g.left != null) ? '已知剩余' : '合计剩'} ${nfmt(remaining)} ${gu}` : '',
       // 逐笔全都没有剩余时说什么，要分两种：
       //   · 这一档**有**官方余额（AStudio 这种，厂商只给发放额、剩余要摊派，
@@ -4276,7 +4279,7 @@ function renderQuotaDetail() {
         el('b', {}, it.label || g.name),
         // 改过名的笔标出来：这一笔厂商原名叫什么，悬停就能看到
         it.renamed ? el('em', { class: 'qtag', title: `厂商原名「${it.orig || ''}」，显示名是你改的` }, '改名') : null,
-        it.detail && (!photon || it.used_est || it.detail.includes('推算')) ? el('span', { class: 'qtag' }, it.detail) : null,
+        it.detail && (!photon || (deadTab && it.detail.includes('推算'))) ? el('span', { class: 'qtag' }, it.detail) : null,
         it.from_ledger ? el('em', {
           class: 'qtag',
           title: `厂商接口已经不再返回这一笔（Qoder 过期即消失、ZCode 套餐结束连桶都不给）。`
@@ -4304,7 +4307,7 @@ function renderQuotaDetail() {
           // 小浣熊的活动奖励：流水只给到账时刻、不给 expire_at，公告写「自到账起 1 年」
           title: '厂商没给这一笔的到期日，按公告「活动奖励自到账起 1 年内有效」用到账时刻 +1 年推算',
         }, '推算') : null),
-        el('span', { class: 'qistat' }, l == null && t == null ? '官方没给出数值'
+        el('span', { class: 'qistat', title: photon ? it.detail : null }, l == null && t == null ? '官方没给出数值'
           // 规格（妙手「每期 200 Credits」）：不是已到账，别写成「获得 200」
           : it.spec ? `规格 ${nfmt(t)} ${iu} / 期`
             : l == null && !photon ? `获得 ${nfmt(t)} ${iu}`
@@ -4334,7 +4337,7 @@ function renderQuotaDetail() {
             // 悬停说清来源，避免被当成厂商口径
             ? `共 ${nfmt(t)} ${iu}（厂商只给整档剩余，这一笔的用量与剩余按到期先后摊分${l != null ? `：剩 ${nfmt(l)}` : ''}）`
             : `共 ${nfmt(t)} ${iu}（这一笔的用量官方没给）${l != null ? `，剩 ${nfmt(l)}` : ''}`)
-          : `已用 ${nfmt(u)} / 共 ${nfmt(t)} ${iu}${l != null ? `（剩 ${nfmt(l)}）` : ''}${it.voided ? `，过期作废 ${nfmt(it.voided)}` : ''}`,
+          : `${photon && it.used_est ? '按流水推算，' : ''}已用 ${nfmt(u)} / 共 ${nfmt(t)} ${iu}${l != null ? `（剩 ${nfmt(l)}）` : ''}${it.voided ? `，过期作废 ${nfmt(it.voided)}` : ''}`,
       }, el('b', { style: `width:${p}%` })) : null));
   }
   if (!shown.length) list.appendChild(el('p', { class: 'qempty' }, '这一堆没有笔。'));

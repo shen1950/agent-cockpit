@@ -266,7 +266,9 @@ class BohriumQuotaTest(unittest.TestCase):
         self.assertEqual((by["3"]["used"], by["3"]["left"], by["3"]["voided"]), (300, 0, 0))
         self.assertTrue(by["3"]["used_est"])
         self.assertIsNone(by["8"]["used"])
-        self.assertIsNone(by["2"]["used"])
+        # 733 净消费先抵日包 300，再按同日到期的到账顺序抵套餐 174，余 259。
+        self.assertEqual((by["2"]["used"], by["2"]["left"]), (259, 19741))
+        self.assertTrue(by["2"]["used_est"])
         rows[5]["changeNum"] = 473  # 退款抵销、套餐预留后只够 299
         self.assertIsNone(ledger()["3"]["used"])
         rows[5]["changeNum"] = 733
@@ -281,6 +283,46 @@ class BohriumQuotaTest(unittest.TestCase):
         rows[1]["expireAt"] = "2027-01-14"
         rows.append(_pack(30, "过期", "2026-12-17 00:16:00", "2026-12-16", 9, 3))
         self.assertIsNone(ledger()["3"]["used"])
+
+    def test_gap_replay_uses_only_eligible_grants_and_recalibrates(self):
+        rows = [
+            _pack(1000, "长期", "2026-12-15 09:00:00", "2027-06-15", 1),
+            _pack(220, "旧消费", "2026-12-15 11:00:00", "", 2, 2),
+            _pack(300, "新包", "2026-12-16 18:30:00", "2026-12-21", 3),
+            _pack(150, "新消费", "2026-12-16 18:31:00", "", 4, 2),
+            _pack(50, "退款任务", "2026-12-16 18:32:00", "", 5, 2),
+            _pack(80, "最后到账", "2026-12-16 20:30:00", "2026-12-19", 6),
+            _pack(50, "退款任务-退还", "2026-12-16 21:00:00", "", 7),
+            _pack(5000, "无对应包的作废", "2026-12-17 00:15:00", "2026-12-16", 8, 3),
+        ]
+        g, by = self.replay(rows[::-1], 999)
+        self.assertEqual([by[k]["used"] for k in ("1", "3", "6")], [220, 150, 0])
+        self.assertTrue(all(p["used_est"] for p in by.values()))
+        self.assertIsNone(g["used"])
+        self.assertEqual(g["remaining"], 999)
+        official = dict(createdTime="2026-12-16 18:30:00", expireTime="2026-12-21 00:00:00",
+                        grantAmount=300, remaining=260)
+        _, by = self.replay(rows, 999, [official])
+        # 官方确认只用了 40，另 110 在原消费时刻只能扣长期包。
+        self.assertEqual([by[k]["used"] for k in ("1", "3", "6")], [330, 40, 0])
+        self.assertEqual(by["3"]["left"], 260)
+        self.assertFalse(by["3"].get("used_est"))
+        # 临期余额反映出流水没有记录的用量，不能把早于新包发放的消费移过来。
+        _, by = self.replay(rows, 949, [dict(official, remaining=100)])
+        self.assertEqual([by[k]["used"] for k in ("1", "3", "6")], [220, 200, 0])
+
+    def test_gap_replay_excludes_expired_and_unfunded_debits(self):
+        rows = [
+            _pack(500, "无有效包", "2026-12-15 09:00:00", "", 1, 2),
+            _pack(300, "Carsi", "2026-12-15 20:00:00", "2026-12-16", 2),
+            _pack(250, "先到", "2026-12-15 20:30:00", "2027-01-20", 3),
+            _pack(300, "后到", "2026-12-15 21:00:00", "2027-01-20", 4),
+            _pack(90, "跨日", "2026-12-16 00:00:00", "", 5, 2),
+            _pack(230, "消费", "2026-12-16 01:00:00", "", 6, 2),
+        ]
+        _, by = self.replay(rows[::-1], 222)
+        self.assertIsNone(by["2"]["used"])
+        self.assertEqual((by["3"]["used"], by["4"]["used"]), (250, 70))
 
     def test_ambiguous_and_duplicate_expiry_records_are_not_matched(self):
         rows = [_pack(300, "奖励", "2026-12-17 00:22:02", "2026-12-18", i) for i in (1, 2)]

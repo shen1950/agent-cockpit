@@ -172,5 +172,11 @@ console.log('PASS: 逐笔用量未知时留空槽（不消失、也不宣称已�
   assert.deepEqual(findClass(list, 'qistat').map(n => n.textContent), ['已用 2 / 300 光子', '已用 — / 200 光子']);
   assert.deepEqual(findClass(list, 'cbar').map(n => n.attrs.class), ['cbar', 'cbar']);
   assert.doesNotMatch(list.textContent, /剩 298|已用 0|余额待核/);
+  Object.assign(group.items[1], { used: 50, left: 150, used_est: true, detail: '按流水推算' });
+  vm.runInContext('renderQuotaDetail()', ctx);
+  assert.deepEqual(findClass(list, 'qistat').map(n => n.textContent), ['已用 2 / 300 光子', '已用 50 / 200 光子']);
+  assert.equal(findClass(list, 'cbar')[1].children[0].attrs.style, 'width:25%');
+  assert.match(sum.textContent, /估计用掉 52 光子 · 官方余额 498 光子/);
+  assert.doesNotMatch(list.textContent, /按流水推算|已用 —/);
   console.log('PASS: 玻尔共用逐包进度条和简洁用量格式。');
 }
