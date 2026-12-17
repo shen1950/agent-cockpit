@@ -694,6 +694,7 @@ let cardsPaintedAt = 0;
 function cardsSignature(d) {
   return [
     S.cur, d.stats?.instances ?? '', (d.alerts || []).length,
+    JSON.stringify(d.apps?.find(a => a.id === S.cur)?.adaptive),
     d.proxy?.running ? 1 : 0, JSON.stringify(d.instances || []),
     // 卡片上的邀请复制图标来自 perks：不加进指纹的话，刚加/删的邀请要等 60 秒兜底重画才生效
     JSON.stringify((d.perks || []).filter((p) => p.kind === 'invite')
@@ -927,7 +928,8 @@ function renderNav(d) {
     // 只有"有窗口"才算这个程序开着：后台驻留的进程不该让侧栏亮绿灯
     const running = d.instances.some((i) => ids.includes(i.app) && i.running)
       || d.procs.some((p) => ids.includes(p.app_id) && (p.windows ?? 1) > 0)
-      || a.independent_windows?.some(w => w.running);
+      || a.independent_windows?.some(w => w.running)
+      || a.adaptive?.profiles?.some(p => p.running) || !!a.adaptive?.windows?.length;
     const cap = capabilityLabel(a);
     // 「现在用的是哪个号」：共用一份档案的产品以客户端登录态为准（磁盘换号记录不随登录变化）；
     // 只有这个产品压根没有本机直读通道、登录态读不到时，才退回按档案认领关系标。

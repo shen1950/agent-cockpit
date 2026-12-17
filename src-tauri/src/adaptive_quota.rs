@@ -1,0 +1,342 @@
+//! Only dedicated, bounded quota snapshots. No auth stores, URLs or executable adapters.
+use serde::Serialize;
+use serde_json::Value;
+use std::{fs, io::Read, path::Path, time::UNIX_EPOCH};
+
+const LIMIT: u64 = 128 * 1024;
+const FILES: &[&str] = &[
+    "quota.json",
+    "credits.json",
+    "usage.json",
+    "rate_limits.json",
+    "rate-limits.json",
+];
+#[derive(Debug, Serialize)]
+pub(super) struct Meter {
+    pub left: f64,
+    pub total: Option<f64>,
+    pub unit: &'static str,
+    pub source: &'static str,
+    pub updated: u64,
+    pub stale: bool,
+    // Compared within this snapshot only. Never serialize client identities.
+    #[serde(skip)]
+    pub subject: Option<String>,
+}
+
+pub(super) fn safe_path(p: &Path) -> bool {
+    crate::software_probe::local(p)
+        && !p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        && !p.to_string_lossy().get(2..).unwrap_or("").contains(':')
+        && p.ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .all(|a| !crate::software_probe::is_link(a))
+}
+
+fn num(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str()?.trim().parse().ok())
+        .filter(|n| n.is_finite() && *n >= 0. && *n <= 9_007_199_254_740_991.)
+}
+fn number(v: &Value, keys: &[&str]) -> Option<Option<f64>> {
+    let mut found = None;
+    for val in keys.iter().filter_map(|k| v.get(*k)) {
+        let n = num(val)?;
+        if found.is_some_and(|x| x != n) {
+            return None;
+        }
+        found = Some(n);
+    }
+    Some(found)
+}
+fn subject(v: &Value) -> Option<Option<String>> {
+    let mut found = None;
+    for key in [
+        "/user_id",
+        "/account_id",
+        "/userId",
+        "/accountId",
+        "/user/id",
+        "/account/id",
+    ] {
+        if let Some(val) = v.pointer(key) {
+            let id = val
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| val.as_u64().map(|n| n.to_string()))?;
+            if id.trim().is_empty() || id.len() > 256 {
+                return None;
+            }
+            let namespace = if key.starts_with("/user") {
+                "user"
+            } else {
+                "account"
+            };
+            let id = format!("{namespace}:{id}");
+            if found.as_ref().is_some_and(|x| x != &id) {
+                return None;
+            }
+            found = Some(id);
+        }
+    }
+    Some(found)
+}
+
+fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Meter> {
+    let mut candidates = Vec::new();
+    for key in [
+        "",
+        "/data",
+        "/quota",
+        "/credits",
+        "/usage",
+        "/data/quota",
+        "/data/credits",
+        "/data/usage",
+        "/rate_limits/primary",
+        "/rate_limit/primary_window",
+    ] {
+        let Some(v) = doc.pointer(key).filter(|v| v.is_object()) else {
+            continue;
+        };
+        if [
+            "remaining",
+            "remainingQuota",
+            "remaining_quota",
+            "balance",
+            "used",
+            "used_quota",
+            "total_used",
+            "total_available",
+            "used_percent",
+            "remaining_percent",
+            "usedPercent",
+            "remainingPercent",
+        ]
+        .iter()
+        .any(|k| v.get(*k).is_some())
+        {
+            candidates.push((key, v));
+        }
+    }
+    if candidates.len() != 1
+        || doc.get("error").is_some_and(|e| !e.is_null())
+        || doc["success"] == false
+    {
+        return None;
+    }
+    let (key, v) = candidates[0];
+    let mut account = None;
+    let mut updated = mtime;
+    for o in [doc, &doc["data"], v] {
+        if let Some(id) = subject(o)? {
+            if account.as_ref().is_some_and(|x| x != &id) {
+                return None;
+            }
+            account = Some(id);
+        }
+        for stamp in ["updated_at", "updatedAt", "timestamp", "as_of"]
+            .iter()
+            .filter_map(|k| o.get(*k))
+        {
+            let time = num(stamp)
+                .map(|s| {
+                    if s > 1e12 {
+                        (s / 1000.) as u64
+                    } else {
+                        s as u64
+                    }
+                })
+                .or_else(|| {
+                    chrono::DateTime::parse_from_rfc3339(stamp.as_str()?)
+                        .ok()?
+                        .timestamp()
+                        .try_into()
+                        .ok()
+                })?;
+            if time == 0 || time > now + 300 {
+                return None;
+            }
+            updated = updated.min(time);
+        }
+    }
+    if mtime == 0 || mtime > now + 300 {
+        return None;
+    }
+    let percent = number(v, &["used_percent", "usedPercent"])?;
+    let rest = number(v, &["remaining_percent", "remainingPercent"])?;
+    let mut left = number(
+        v,
+        &[
+            "remaining",
+            "remainingQuota",
+            "remaining_quota",
+            "balance",
+            "total_available",
+        ],
+    )?;
+    let mut total = number(
+        v,
+        &[
+            "total",
+            "limit",
+            "totalQuota",
+            "total_quota",
+            "total_granted",
+        ],
+    )?;
+    let mut used = number(v, &["used", "used_quota", "total_used"])?;
+    let unit = if percent.is_some() || rest.is_some() {
+        if left.is_some() || total.is_some() || used.is_some() {
+            return None;
+        }
+        left = rest;
+        used = percent;
+        total = Some(100.);
+        if v.get("reset_at")
+            .or_else(|| v.get("resets_at"))
+            .and_then(num)
+            .is_some_and(|x| x <= now as f64)
+        {
+            return None;
+        }
+        "%"
+    } else {
+        match v
+            .get("unit")
+            .or_else(|| v.get("currency"))
+            .or_else(|| doc.get("unit"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase()
+            .as_str()
+        {
+            "credits" | "credit" | "points" | "积分" => "积分",
+            "token" | "tokens" => "Tokens",
+            "requests" | "次" => "次",
+            "usd" => "USD",
+            "cny" | "rmb" => "CNY",
+            "" if key.ends_with("credits") || source == "credits.json" => "积分",
+            "" => "",
+            _ => return None,
+        }
+    };
+    let left = match left {
+        Some(n) => n,
+        None => total? - used?,
+    };
+    if left < 0.
+        || total.is_some_and(|t| left > t || used.is_some_and(|u| (left + u - t).abs() > 0.00001))
+    {
+        return None;
+    }
+    // Unqualified usage/balance in a usage report need not be an allowance.
+    if total.is_none()
+        && source == "usage.json"
+        && !key.ends_with("/quota")
+        && !key.ends_with("/credits")
+    {
+        return None;
+    }
+    if key.starts_with("/rate_limit") && unit != "%" {
+        return None;
+    }
+    Some(Meter {
+        left,
+        total,
+        unit,
+        source,
+        updated,
+        stale: now.saturating_sub(updated) > 86400,
+        subject: account,
+    })
+}
+
+pub(super) fn read(root: &Path) -> Option<Meter> {
+    if !safe_path(root) || !root.is_dir() {
+        return None;
+    }
+    let mut paths = FILES
+        .iter()
+        .map(|s| (*s, root.join(s)))
+        .filter(|(_, p)| fs::symlink_metadata(p).is_ok());
+    let (name, path) = paths.next()?;
+    if paths.next().is_some() || !safe_path(&path) {
+        return None;
+    }
+    let f = fs::File::open(&path).ok()?;
+    let info = f.metadata().ok()?;
+    if !info.is_file() || info.len() > LIMIT {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take(LIMIT + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 != info.len() {
+        return None;
+    }
+    let doc = serde_json::from_slice(&buf).ok()?;
+    parse(
+        &doc,
+        name,
+        info.modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+        crate::registry::now_secs(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn handles_local_formats_without_leaking_identity() {
+        let read = |d| parse(&d, "quota.json", 199900, 200000).unwrap();
+        let m = read(
+            json!({"data":{"credits":{"limit":"80","used":"50.5"}},"user_id":"private","token":"private"}),
+        );
+        assert_eq!((m.left, m.total, m.unit), (29.5, Some(80.), "积分"));
+        assert!(!serde_json::to_string(&m).unwrap().contains("private"));
+        assert_eq!(read(json!({"remaining":0,"total":0})).left, 0.);
+        assert_eq!(
+            read(json!({"rate_limits":{"primary":{"used_percent":28}}})).left,
+            72.
+        );
+        assert!(read(json!({"total_granted":100,"total_used":25,"timestamp":300})).stale);
+    }
+    #[test]
+    fn ambiguity_and_invalid_math_fail_closed() {
+        for doc in [
+            json!({"used":1}),
+            json!({"total":5,"used":10}),
+            json!({"balance":"NaN"}),
+            json!({"total":30,"remaining":10,"used":2}),
+            json!({"used_percent":102}),
+            json!({"quota":{"user_id":"B","remaining":5},"user_id":"A"}),
+            json!({"balance":3,"quota":{"remaining":2}}),
+            json!({"remaining":2,"balance":4}),
+            json!({"remaining":4,"updated_at":987654321}),
+            json!({"remaining":2,"success":false}),
+        ] {
+            assert!(parse(&doc, "quota.json", 900, 1000).is_none(), "{doc}");
+        }
+    }
+    #[test]
+    fn only_reads_one_bounded_dedicated_file() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::write(root.join("auth.json"), br#"{"remaining":7}"#).unwrap();
+        assert!(read(root).is_none());
+        fs::write(root.join("quota.json"), br#"{"remaining":0}"#).unwrap();
+        assert_eq!(read(root).unwrap().left, 0.);
+        fs::write(root.join("credits.json"), vec![0; LIMIT as usize + 1]).unwrap();
+        assert!(read(root).is_none());
+        assert!(!safe_path(&root.join("../")));
+    }
+}

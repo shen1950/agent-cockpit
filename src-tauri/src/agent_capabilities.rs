@@ -1,4 +1,8 @@
 //! 能力策略只接受登记后的应用和本机设置。证据、分数、产品描述和外部规则不能授权。
+#[path = "adaptive_quota.rs"]
+mod meter;
+#[path = "adaptive_profiles.rs"]
+pub(crate) mod profiles;
 use crate::registry::{self, AppDef};
 use serde_json::Value;
 use std::path::Path;
@@ -19,6 +23,7 @@ pub(crate) fn new_entry(id: String, name: String, path: String) -> AppDef {
         exes: vec![path],
         env: String::new(),
         discovered: true,
+        adaptive: true,
         isolatable: false,
         profile: None,
         first_seen: 0,
@@ -29,6 +34,7 @@ pub(crate) fn new_entry(id: String, name: String, path: String) -> AppDef {
 #[derive(Default, Debug, serde::Serialize)]
 pub(crate) struct Capabilities {
     pub launch_only: bool,
+    pub adaptive: Option<Value>,
     pub identity_only: bool,
     pub isolatable: bool,
     pub auth_switch: bool,
@@ -37,8 +43,40 @@ pub(crate) struct Capabilities {
     pub web_quota: bool,
 }
 
+impl Capabilities {
+    pub(crate) fn attach(
+        &mut self,
+        app: &AppDef,
+        exe: &Path,
+        direct: bool,
+        cfg: &Value,
+        snap: &std::collections::HashMap<u32, crate::procs::ProcInfo>,
+    ) {
+        if !self.launch_only || !eligible(app) {
+            return;
+        }
+        self.adaptive = profiles::overview(app, exe, direct, cfg, snap);
+        if let Some(a) = &self.adaptive {
+            // The legacy booleans authorize old credential and instance paths. Never set
+            // them from a runtime fingerprint, profile evidence, or a quota snapshot.
+            self.launch_only = !(a["quota"] == true
+                || a["multi"] == true
+                || a["windows"].as_array().is_some_and(|v| !v.is_empty())
+                || a["profiles"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|p| p["initialized"] == true)));
+        }
+    }
+}
+
+pub(crate) fn eligible(app: &AppDef) -> bool {
+    (app.id.starts_with("auto-inventory-") && app.discovered
+        || app.id.starts_with("custom-") && app.adaptive)
+        && !crate::machine::xiaoai::matches_app(app)
+}
 fn launch_only(app: &AppDef) -> bool {
-    (app.discovered || app.id == "officeplus-agent") && !crate::machine::xiaoai::matches_app(app)
+    (app.discovered || eligible(app) || app.id == "officeplus-agent")
+        && !crate::machine::xiaoai::matches_app(app)
 }
 
 pub(crate) fn allows_action(app: &AppDef, action: &str) -> bool {
@@ -87,7 +125,7 @@ pub(crate) fn resolve(cfg: &Value, app: &AppDef) -> Capabilities {
 
 /// 该 Agent 能否真正多开：先看静态判定，再看实测结论（启动后校验失败会写进 app_caps）
 pub(crate) fn isolate_ok(cfg: &Value, app: &crate::registry::AppDef) -> bool {
-    if app.discovered || crate::machine::xiaoai::matches_app(app) {
+    if app.discovered || eligible(app) || crate::machine::xiaoai::matches_app(app) {
         return false;
     }
     if matches!(app.id.as_str(), "antigravity" | "antigravity-ide" | "zcode") {

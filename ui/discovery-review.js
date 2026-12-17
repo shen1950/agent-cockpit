@@ -33,6 +33,12 @@ export function formatSources(sources) {
 
 export function capabilitySummary(caps) {
   if (!caps) return '';
+  if (caps.adaptive) {
+    const a = caps.adaptive;
+    return [a.multi ? '已验证多开' : a.family ? '可试独立档案' : '',
+      a.accounts ? '账号窗口切换' : a.windows?.length || a.profiles?.some(p => p.running) ? '窗口切换' : '',
+      a.quota ? '本机额度' : ''].filter(Boolean).join(' · ') || '仅启动';
+  }
   if (caps.launch_only) return '仅启动';
   if (caps.identity_only) return '只读本机账号';
   const labels = [];
@@ -169,7 +175,7 @@ export function createDiscoveryReview({ el, btn, invoke, toast, reload, add, onB
       note(!c.executable ? '未找到可启动的程序文件' : [
         c.publisher || formatSources(c.sources),
         c.decision === 'include' ? '手动收录' : c.decision === 'exclude' ? '已忽略'
-          : c.inferred && status === 'recognized' ? '自动识别 · 仅启动'
+          : c.inferred && status === 'recognized' ? '自动识别 · ' + (capabilitySummary(view?.capabilities?.[c.id]) || '仅启动')
           : status === 'pending' ? (suggested(c) ? '可能是 Agent' : '未识别') : formatCandidateStatus(c),
       ].join(' · ')), detail);
   }
@@ -211,7 +217,7 @@ export function createDiscoveryReview({ el, btn, invoke, toast, reload, add, onB
       note('把绿色软件所在的文件夹加到这里，每行一个。扫描本目录及下一级文件夹中的程序。移除目录会停止监测，已收录的程序保留。'),
       folders, saveFolders);
     const section = el('section', { class: 'discovery-review', aria: { label: 'Agent 发现' } },
-      summary, inbox, note('本机扫描不会启动候选程序。新识别的 Agent 默认仅支持启动，可在「自动识别」中查看依据或忽略。'), folderPanel, rules);
+      summary, inbox, note('本机扫描不会启动候选程序。新识别的 Agent 会分别检测独立窗口和本机额度。可在「自动识别」中查看依据或忽略。'), folderPanel, rules);
     host.replaceChildren(section);
 
     function drawList() {

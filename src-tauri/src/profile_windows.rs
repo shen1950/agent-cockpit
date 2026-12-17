@@ -64,6 +64,7 @@ enum Client {
     LegacyIde,
 }
 fn client(app: &AppDef, exe: &Path) -> Option<Client> {
+    if crate::agent_capabilities::eligible(app) { return None; }
     if app.id.contains(['/', '\\', ':']) || app.id.contains("..") {
         return None;
     }

@@ -275,3 +275,12 @@ test('extra scan folders are explicitly saved and only then scanned',async () =>
   assert.deepEqual(fixture.apiCalls.at(-2).args.payload,{action:'discovery_roots',roots:['D:/AI','D:/New']});
   assert.equal(fixture.apiCalls.at(-1).command,'scan_inventory');
 });
+
+test('automatic capabilities appear independently in discovery',async ()=>{
+  const {capabilitySummary}=await modPromise;
+  const summarize=adaptive=>capabilitySummary({adaptive,launch_only:true});
+  assert.equal(summarize({quota:true}), '本机额度');
+  assert.equal(summarize({family:'Electron'}), '可试独立档案');
+  assert.equal(summarize({multi:true,accounts:true,quota:true}), '已验证多开 · 账号窗口切换 · 本机额度');
+  assert.equal(summarize({windows:[{pid:27}]}),'窗口切换');
+});

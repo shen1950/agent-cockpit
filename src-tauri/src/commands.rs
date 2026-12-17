@@ -197,6 +197,7 @@ pub async fn add_app(exe: String, name: Option<String>) -> Value {
         || crate::discover::norm(&a.name) == crate::discover::norm(&name)) {
         return err("已有同名程序，但启动文件不同。请确认文件或改用不同的显示名");
     }
+    if let Some(reason)=reg::bad_account_name(&name) { return err(format!("程序名称无效，{reason}")); }
     let def = reg::make_custom(&name, &exe);
     if let Err(e) = reg::save_custom(&def) { return err(e); }
     json!({
@@ -441,6 +442,12 @@ pub async fn action(
     handle: tauri::AppHandle,
     payload: Value,
 ) -> Result<Value, String> {
+    // Desktop IPC only. Remote control cannot enroll or activate automatic profiles.
+    if matches!(payload["action"].as_str(),Some("adaptive_create"|"adaptive_open"|"adaptive_switch"|"adaptive_focus"|"adaptive_bind"|"adaptive_unbind")) {
+        return tauri::async_runtime::spawn_blocking(move || match crate::agent_capabilities::profiles::action(&payload){
+            Ok(msg)=>ok(msg),Err(msg)=>err(msg),
+        }).await.map_err(|_|"自动适配任务异常结束".into());
+    }
     if crate::qoder_account::supports(payload["app"].as_str().unwrap_or("")) ||
         crate::antigravity::onboarding_action(&payload) || matches!(payload["action"].as_str().unwrap_or(""),
         "key_group_update" | "key_probe_once" | "key_catalog_check" | "group_models" | "key_probe_cancel"

@@ -422,9 +422,17 @@ fn view_of(store: &DiscoveryStore, candidates: &[Candidate], rules_error: &str) 
     let products: Vec<_> = installed.values().filter(|p| p.is_agent()).collect();
     let tools: Vec<_> = installed.values().filter(|p| p.is_tool()).collect();
     let cfg = reg::load_config();
+    let snap = crate::procs::snapshot();
     let capabilities:BTreeMap<_,_> = reg::all_apps_raw().into_iter()
         .filter(|a| installed.contains_key(&a.id))
-        .map(|a| (a.id.clone(),crate::agent_capabilities::resolve(&cfg,&a))).collect();
+        .map(|a| {
+            let mut caps=crate::agent_capabilities::resolve(&cfg,&a);
+            if let Some(p)=installed.get(&a.id).filter(|p|p.is_agent() && caps.launch_only) {
+                let exe=Path::new(&p.path);
+                caps.attach(&a,exe,direct_from_store(store,&a,exe),&cfg,&snap);
+            }
+            (a.id.clone(),caps)
+        }).collect();
     json!({"ok":true,"candidates":candidates,"counts":counts,
         "capabilities":capabilities,"roots":crate::discover::ai_install_roots(),"scanned_at":store.scanned_at,
         "rules_path":rules_file().to_string_lossy(),"rules_error":rules_error,"probe_error":store.probe_error,
@@ -448,6 +456,50 @@ pub(crate) fn preview() -> Result<Vec<Candidate>, String> {
     store.traces = traces;
     Ok(classify_store(&store, &load_rules().0).into_iter()
         .filter(|c| c.status == "recognized" && c.executable).collect())
+}
+
+// Parameterized or shared shortcuts must never be silently turned into direct program launches.
+fn direct_from_store(s:&DiscoveryStore,app:&AppDef,exe:&Path)->bool{
+    let matches=|t:&&ProgramTrace| t.executable && crate::procs::profile_windows::same_path(Path::new(&t.path),exe);
+    if s.traces.iter().filter(matches).any(|t|!t.entry_key.is_empty()){return false;}
+    if let Some(entry)=s.launchers.get(&app.id){
+        return valid_shortcut(entry) && s.traces.iter().filter(matches).any(|t| t.launch==*entry && t.source=="shortcut");
+    }
+    s.traces.iter().any(|t|matches(&t)) || app.id.starts_with("custom-")
+}
+
+pub(crate) fn unique_stem(app:&AppDef,exe:&Path)->bool{
+    let Some(stem)=exe.file_stem() else{return false;};
+    let same=|p:&Path|p.file_stem().is_some_and(|s|s.eq_ignore_ascii_case(stem));
+    if reg::all_apps_raw().iter().any(|a|a.id!=app.id &&
+        a.exes.iter().any(|x|same(Path::new(x)))) {return false;}
+    cached_entry_check(app,|data| !data.traces.iter().filter(|t|t.executable).any(|t|{
+        let p=Path::new(&t.path);
+        same(p) && !crate::procs::profile_windows::same_path(exe,p)
+    }))
+}
+
+// State refreshes every few seconds. Decode the inventory once per changed snapshot,
+// never once per program per refresh. Actions bypass the cache.
+pub(crate) fn cached_direct_entry(app:&AppDef,exe:&Path)->bool{
+    cached_entry_check(app, |s| direct_from_store(s,app,exe))
+}
+fn cached_entry_check(app:&AppDef, check:impl FnOnce(&DiscoveryStore)->bool)->bool{
+    type Cached = (PathBuf,std::time::SystemTime,u64,DiscoveryStore);
+    static CACHE:Mutex<Option<Cached>>=Mutex::new(None);
+    let path=state_file();
+    let Ok(meta)=fs::metadata(&path) else{return app.adaptive && !app.discovered && !path.exists()};
+    let Ok(ts)=meta.modified() else{return false};
+    let mut cache=CACHE.lock().unwrap_or_else(|e|e.into_inner());
+    if !cache.as_ref().is_some_and(|(p,t,n,_)|*p==path && *t==ts && *n==meta.len()){
+        let Ok(store)=read_store() else{return false};
+        *cache=Some((path,ts,meta.len(),store));
+    }
+    check(&cache.as_ref().unwrap().3)
+}
+
+pub(crate) fn direct_entry(app:&AppDef,exe:&Path)->bool{
+    read_store().is_ok_and(|s|direct_from_store(&s,app,exe))
 }
 
 pub(crate) fn launch_entry(app_id: &str) -> Result<Option<PathBuf>, String> {
@@ -738,6 +790,20 @@ mod tests {
                 assert_eq!(result["ok"],true,"{}",result["msg"]);
                 assert_eq!(reg::discovered_seen().len(),count);
             }
+            let inspect=||discovery_view()["capabilities"][&id]["adaptive"].clone();
+            let initial=inspect();
+            assert_eq!(initial["family"],"Electron 客户端","{initial:?}");
+            assert_eq!(initial["multi"],false);
+            assert_eq!(initial["quota"],false);
+            let quota=root.join("roaming/Moonrise/quota.json");
+            fs::create_dir_all(quota.parent().unwrap()).unwrap();
+            fs::write(&quota,br#"{"quota":{"total":200,"used":37,"user_id":"not-for-ui"}}"#).unwrap();
+            let with_meter=inspect();
+            assert_eq!(with_meter["default_meter"]["left"],163.0,"{with_meter:?}");
+            assert!(!with_meter.to_string().contains("not-for-ui"));
+            fs::write(&quota,br#"{"quota":{"used":300,"total":200}}"#).unwrap();
+            assert_eq!(inspect()["quota"],false);
+            println!("audit adaptive: unlisted Electron trial offered, multi=false, 163/200 locally, invalid snapshot cleared");
             println!("audit replay: stale removed, repeat stable, ignore and restore persisted");
             return;
         }
@@ -747,6 +813,10 @@ mod tests {
             let dir=folder.path().join(name);
             fs::create_dir_all(dir.join("resources/app")).unwrap();
             fs::write(dir.join(format!("{name}.exe")),b"fixture only").unwrap();
+            if name=="Moonrise" {
+                fs::create_dir(dir.join("locales")).unwrap();
+                for file in ["resources.pak","icudtl.dat"] {fs::write(dir.join(file),b"fixture only").unwrap();}
+            }
             fs::write(dir.join("resources/app/package.json"),json!({"name":name,"description":desc}).to_string()).unwrap();
         }
         // Windows PowerShell 5 的 ConvertFrom-Json 可能返回嵌套数组，必须同时验证两个目录。
@@ -762,12 +832,13 @@ mod tests {
         let app=&apps[0].0;
         assert_eq!(app.name,"Moonrise");
         assert!(crate::agent_capabilities::resolve(&Value::Null,app).launch_only);
-        println!("audit synthetic candidates={} admitted={} launch_only=true",results.len(),app.name);
+        println!("audit synthetic candidates={} admitted={} base_launch_only=true",results.len(),app.name);
         let dir=tempfile::Builder::new().prefix("cockpit-scan-").tempdir().unwrap();
         write_json(&dir.path().join("sample.json"), &sample).unwrap();
         let status=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored","--exact","inventory::tests::real_discovery_new_install","--nocapture"])
             .env("COCKPIT_TEST_DISCOVERY_REPLAY",dir.path())
+            .env("APPDATA",dir.path().join("roaming")).env("LOCALAPPDATA",dir.path().join("local"))
             .env("AGENT_COCKPIT_HOME",dir.path().join("replay"))
             .status().unwrap();
         assert!(status.success());
@@ -812,6 +883,19 @@ mod tests {
         for p in agents {
             assert!(keys.insert((crate::discover::norm_path(&p.path),s.launchers.get(&p.id))), "duplicate launch {}",p.id);
         }
+    }
+
+    #[test]
+    fn parameterized_and_unidentified_launchers_cannot_take_direct_profile_arguments(){
+        let path=std::env::temp_dir().join("example.exe");
+        let app=crate::agent_capabilities::new_entry("auto-inventory-example".into(),"Example".into(),path.to_string_lossy().into_owned());
+        let mut s=DiscoveryStore::default();
+        assert!(!direct_from_store(&s,&app,&path));
+        let t=ProgramTrace{path:path.to_string_lossy().into_owned(),executable:true,source:"registry".into(),..Default::default()};
+        s.traces.push(t.clone());
+        assert!(direct_from_store(&s,&app,&path));
+        s.traces.push(ProgramTrace{entry_key:"separate target".into(),..t});
+        assert!(!direct_from_store(&s,&app,&path));
     }
 
     #[test]

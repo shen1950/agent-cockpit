@@ -579,6 +579,10 @@ pub fn open_dir(path: &str) -> (bool, String) {
 /// 工作目录这种输入框光靠手打很难打对，给一个和资源管理器同款的选法。
 /// 起始路径走环境变量传进去，避免把用户输入拼进命令行。
 pub fn pick_folder(current: &str) -> (bool, String) {
+    pick_folder_for(current, "选择文件夹（只影响默认打开的项目位置）")
+}
+
+pub(crate) fn pick_folder_for(current: &str, title:&str) -> (bool, String) {
     const PS: &str = r#"
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $ErrorActionPreference = 'SilentlyContinue'
@@ -607,7 +611,7 @@ $owner.Dispose()
     c.env("COCKPIT_PICK_START", current);
     // 提示文字走环境变量：嵌在源码里的那段 PowerShell 保持纯 ASCII，
     // 免得被控制台代码页二次编码成乱码（中文标题只在运行时注入）。
-    c.env("COCKPIT_PICK_TITLE", "选择文件夹（只影响默认打开的项目位置）");
+    c.env("COCKPIT_PICK_TITLE", title);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

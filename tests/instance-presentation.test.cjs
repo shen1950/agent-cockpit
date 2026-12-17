@@ -115,3 +115,25 @@ test('newly inferred CLI uses the launch panel without promising isolation', () 
   assert.equal(ctx.capabilityLabel(tool),'启动工具');
   assert.match(ctx.launchToolPurpose(tool), /模型路由/);
 });
+
+test('automatic capabilities separate window, account evidence, and local balances',()=>{
+  const app={id:'auto-inventory-demo',name:'Moonrise',installed:true,
+    adaptive:{family:'Electron 客户端',profiles:[],windows:[],direct:true}};
+  assert.equal(ctx.capabilityLabel(app),'可试独立档案');
+  assert.equal(ctx.isLaunchTool(app),true);
+  assert.match(text(ctx.launchToolPanel(app,{})),/新建独立档案/);
+  app.adaptive={...app.adaptive,multi:true,accounts:false,quota:true,
+    profiles:[{name:'个人',initialized:true,running:true,meter:{left:0,total:30,unit:'积分',source:'quota.json',updated:100}},
+      {name:'临时',running:false}],default_meter:{left:13,total:50,source:'usage.json',updated:123,stale:true}};
+  const body=text(ctx.launchToolPanel(app,{}));
+  assert.match(body,/剩余 0 \/ 30积分/);
+  assert.match(body,/历史剩余 13 \/ 50/);
+  assert.match(body,/切到此窗口/);
+  assert.match(body,/打开档案/);
+  assert.match(body,/没有可确认的额度/);
+  assert.doesNotMatch(ctx.capabilityLabel(app),/账号窗口切换/);
+  app.adaptive.accounts=true;
+  assert.match(ctx.capabilityLabel(app),/账号窗口切换/);
+  app.adaptive={direct:false,profiles:[],windows:[]};
+  assert.doesNotMatch(text(ctx.launchToolPanel(app,{})),/新建独立档案|选择额度目录/);
+});

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[path = "chatgpt_official.rs"] mod official;
 #[path = "chatgpt_history.rs"] mod history;
 #[path = "chatgpt_quota.rs"] mod quota;
-#[path = "chatgpt_windows.rs"] mod windows;
+#[path = "chatgpt_windows.rs"] pub(crate) mod windows;
 
 pub const APP: &str = "codex-desktop";
 const MAX_IMPORT: usize = 8 * 1024 * 1024;

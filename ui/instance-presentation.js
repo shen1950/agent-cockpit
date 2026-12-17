@@ -4,7 +4,7 @@ function isClaudeRuntime(app) {
 }
 
 function isLaunchTool(app) {
-  return !!app?.launch_only || isUtilityProgram(app);
+  return !!app?.adaptive || !!app?.launch_only || isUtilityProgram(app);
 }
 
 function isUtilityProgram(app) {
@@ -30,6 +30,16 @@ function productEntries(apps) {
 function capabilityLabels(app) {
   if (app.runtimeIds) return ['命令行与桌面端'];
   if (isUtilityProgram(app)) return ['启动工具'];
+  if (app.adaptive) {
+    const a = app.adaptive;
+    const labels = [];
+    if (a.multi) labels.push('已验证多开');
+    else if (a.family) labels.push('可试独立档案');
+    if (a.accounts) labels.push('账号窗口切换');
+    else if (a.windows?.length || a.profiles?.some(p => p.running)) labels.push('窗口切换');
+    if (a.quota) labels.push('本机额度');
+    return labels.length ? labels : ['仅启动'];
+  }
   if (app.launch_only) return ['仅启动'];
   if (app.id === 'claude-desktop') return ['桌面客户端'];
   // Trae CN 多开成立后不再有「切换账号」这回事：每个号各开各的窗口，互不覆盖。
@@ -66,6 +76,7 @@ const LAUNCH_TOOL_PURPOSE = {
 };
 
 function launchToolPurpose(app) {
+  if (app?.adaptive && !isUtilityProgram(app)) return '默认启动沿用原程序入口。独立档案、窗口和额度分别检测。';
   if (app?.launch_only && !isUtilityProgram(app)) return '可以从这里打开程序。登录和账号管理请在原程序内完成。';
   const key = String(app?.name || '').toLowerCase().replace(/[\s_-]/g, '');
   return LAUNCH_TOOL_PURPOSE[key] || '启动工具。账号与模型由它自己管理，驾驶舱只负责启动。';
@@ -78,6 +89,53 @@ function launchFileSize(bytes) {
   if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
   if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${n} 字节`;
+}
+
+function adaptiveMeter(m) {
+  if (!m || !Number.isFinite(m.left)) return el('span', { class: 'sub' }, '没有可确认的额度');
+  const total = Number.isFinite(m.total) ? ' / ' + m.total : '';
+  return el('div', {}, el('strong', {}, (m.stale ? '历史剩余 ' : '剩余 ') + m.left + total + (m.unit || '')),
+    el('div', { class: 'sub' }, (m.stale ? '超过一天，可能已失效 · ' : '') +
+      m.source + ' · ' + stampTime(m.updated)));
+}
+
+function adaptivePanel(app) {
+  const a = app.adaptive;
+  if (!a || isUtilityProgram(app)) return null;
+  const extra = { app: app.id, binding: a.binding };
+  const launch = async name => {
+    const creating = !name;
+    if (creating) name = (await askText('为新档案取一个名字。首次打开后在客户端内登录。', '',
+      { title: '试用独立档案', okText: '下一步' }))?.trim();
+    if (!name) return;
+    const confirmed = await askConfirm('将打开「' + app.name + '」的「' + name +
+      '」档案。客户端可能忽略独立目录，或与其他窗口共用登录。请先核对账号，再操作。不会复制原登录数据。',
+      { title: '打开独立窗口', okText: '确认打开' });
+    if (confirmed) await run(creating ? 'adaptive_create' : 'adaptive_open', { ...extra, name, confirmed });
+  };
+  const item = (name, desc, ...actions) => el('div', { class: 'setrow' },
+    el('div', {}, el('div', { class: 'lab' }, name), desc),
+    el('div', { class: 'launch-actions' }, ...actions));
+  const note = t => el('div', { class: 'sub' }, t);
+  const profiles = (a.profiles || []).map(p => item(p.name,
+    el('div', {}, note(p.running ? (p.initialized ? '独立窗口运行中' : '档案尚未验证') : '未检测到窗口'), adaptiveMeter(p.meter)),
+    p.running ? btn('切到此窗口', 'sm', () => run('adaptive_switch', { ...extra, name: p.name }))
+      : a.family ? btn('打开档案', 'sm', () => launch(p.name)) : null));
+  const windows = (a.windows || []).map(w => item('已有窗口 · PID ' + w.pid, note('外部档案，仅切换窗口'),
+    btn('切到此窗口', 'sm', () => run('adaptive_focus', { ...extra, window: w.id }))));
+  return el('div', { class: 'launch-block' }, el('h3', {}, '自动适配'),
+    a.family ? note('识别到 ' + a.family + '。' + (a.multi ? '已核实两个不同档案的窗口同时运行。' :
+      '还需确认客户端是否接受独立档案。'))
+      : note(a.direct ? '未识别出可安全使用的独立档案参数。' : '启动入口带参数或归属不明，继续沿用原入口。'),
+    a.accounts ? note('独立档案的本机额度记录显示不同账号。切换窗口不会替换默认登录。')
+      : note('独立窗口可能共用登录，实际账号以客户端内显示为准。'),
+    ...profiles, ...windows,
+    a.family ? el('div', { class: 'launch-actions' }, btn('新建独立档案', 'sm', () => launch())) : null,
+    a.direct ? item(a.bound ? '指定目录的本机额度' : '默认客户端的本机额度',
+      el('div', {}, adaptiveMeter(a.default_meter), note('仅读取本地额度快照，不分摊给其他档案。')),
+      btn('刷新读数', 'sm', () => load()),
+      btn('选择额度目录', 'sm', () => run('adaptive_bind', extra), '选择包含 quota.json、usage.json、credits.json 或 rate_limits.json 的目录'),
+      a.bound ? btn('恢复自动查找', 'sm', () => run('adaptive_unbind', extra)) : null) : null);
 }
 
 function launchToolPanel(app, d) {
@@ -111,18 +169,19 @@ function launchToolPanel(app, d) {
     field('首次收录', app.first_seen ? stampTime(app.first_seen) : '—'),
     app.native_data_dir ? field('资料目录', app.native_data_dir) : null);
 
+  const unknown = !!app.adaptive && !count;
   const status = el('div', { class: 'launch-block' },
-    el('h3', {}, '运行状态'),
-    field('当前状态', count ? `运行中${windows ? `（${windows} 个窗口）` : ''}` : '未运行'),
-    field('进程数量', count ? `${count} 个` : '0 个'),
+    el('h3', {}, app.adaptive ? '默认入口的运行状态' : '运行状态'),
+    field('当前状态', unknown ? '未确认默认进程' : count ? `运行中${windows ? `（${windows} 个窗口）` : ''}` : '未运行'),
+    field('进程数量', unknown ? '—' : count ? `${count} 个` : '0 个'),
     field('进程编号', pids || '—'),
-    field('进程详情', detail || '当前没有该程序的进程'),
+    field('进程详情', detail || (unknown ? '独立窗口单独列在自动适配中' : '当前没有该程序的进程')),
     el('div', { class: 'launch-actions' },
       btn('启动程序', 'primary', () => run('launch_app', { app: app.id }),
         '打开这个程序。账号与模型由它自己管理'),
       btn('刷新状态', 'sm', () => load(), '重新读取进程与文件信息')));
 
-  const saved = app.launch_only ? (d?.instances || []).filter(i => i.app === app.id && !i.hidden) : [];
+  const saved = (app.launch_only || app.adaptive) ? (d?.instances || []).filter(i => i.app === app.id && !i.hidden) : [];
   const previous = saved.length ? el('details', { class: 'launch-block' },
     el('summary', {}, '历史账号记录 · ' + saved.length),
     ...saved.map(i => el('div', { class: 'launch-actions' }, el('span', {}, i.name),
@@ -132,7 +191,7 @@ function launchToolPanel(app, d) {
     el('div', { class: 'panelhead' },
       el('h2', {}, isUtilityProgram(app) ? '启动工具' : '程序入口'),
       el('span', { class: 'sub' }, launchToolPurpose(app))),
-    el('div', { class: 'launch-tool-grid' }, info, status), previous);
+    adaptivePanel(app), el('div', { class: 'launch-tool-grid' }, info, status), previous);
 }
 
 function capabilityTone(label) {

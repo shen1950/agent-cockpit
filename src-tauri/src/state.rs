@@ -263,7 +263,10 @@ pub fn home_state_with(proxy: &Proxy, with_icons: bool) -> Value {
         let removed = app.discovered && !installed;
         let is_new =
             app.discovered && !app.seen && app.first_seen > 0 && now.saturating_sub(app.first_seen) < 604800;
-        let caps = crate::agent_capabilities::resolve(&cfg, &app);
+        let mut caps = crate::agent_capabilities::resolve(&cfg, &app);
+        if let Some(exe)=exe_path.as_deref().filter(|_|caps.launch_only && crate::agent_capabilities::eligible(&app)) {
+            caps.attach(&app,exe,crate::inventory::cached_direct_entry(&app,exe),&cfg,&snap);
+        }
         let identity_only = caps.identity_only;
         let can_isolate = caps.isolatable;
         // 「当前账号」以磁盘上的 junction 为准：换号记录会过时。Qoder 和 ZCode 都因为
@@ -318,6 +321,7 @@ pub fn home_state_with(proxy: &Proxy, with_icons: bool) -> Value {
             "auth_switch": caps.auth_switch,
             "web_quota": caps.web_quota,
             "launch_only": caps.launch_only,
+            "adaptive": caps.adaptive,
             // 换号记录指向一个已经不存在的账号：档案目录还挂着 junction，得能一键还原
             "swap_orphan": !swapped.is_empty() && !inst_names.iter().any(|n| n == &swapped),
             "discovered": app.discovered, "isolatable": can_isolate,

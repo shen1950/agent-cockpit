@@ -69,11 +69,13 @@ fn snapshot_inner(fresh: bool) -> HashMap<u32, ProcInfo> {
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet));
     let mut out = HashMap::new();
     let independent_root = profile_windows::root();
+    let physical_root = crate::agent_capabilities::profiles::root();
     let mut parents = HashMap::new();
     for (pid, p) in sys.processes() {
         if let Some(parent) = p.parent() { parents.insert(pid.as_u32(), parent.as_u32()); }
         let profile = profile_windows::profile_argument(p.cmd());
-        let independent = profile.as_ref().is_some_and(|p| profile_windows::under_root(p, &independent_root));
+        let independent = profile.as_ref().is_some_and(|p| profile_windows::under_root(p, &independent_root)
+            || physical_root.as_ref().is_some_and(|root|profile_windows::under_root(p,root)));
         out.insert(
             pid.as_u32(),
             ProcInfo {

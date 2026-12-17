@@ -16,6 +16,8 @@ pub struct AppDef {
     pub exes: Vec<String>, // 支持 {LOCALAPPDATA} 占位符，按顺序取第一个存在的
     pub env: String,       // CLI 系的隔离环境变量
     pub discovered: bool,  // 自动发现（非手工适配）
+    #[serde(default)]
+    pub adaptive: bool, // 新手动登记使用通用适配，旧登记保持已有资料位置和操作
     pub isolatable: bool,  // 能否用 --user-data-dir / 环境变量隔离多开
     pub profile: Option<String>, // 默认档案目录（换号模式用）
     #[serde(default)]
@@ -35,6 +37,7 @@ fn curated(
         exes: exes.iter().map(|s| s.to_string()).collect(),
         env: env.into(),
         discovered: false,
+        adaptive: false,
         isolatable,
         profile: profile.map(|s| s.to_string()),
         first_seen: 0,
@@ -660,6 +663,7 @@ pub fn custom_apps() -> Vec<AppDef> {
                 exes: vec![exe.to_string()],
                 env: String::new(),
                 discovered: false,
+                adaptive: c["adaptive"].as_bool().unwrap_or(false),
                 isolatable: c.get("isolatable").and_then(|v| v.as_bool()).unwrap_or(false),
                 profile: c.get("profile").and_then(|v| v.as_str()).map(String::from),
                 first_seen: 0,
@@ -673,26 +677,13 @@ pub fn custom_id(name: &str) -> String {
     format!("custom-{}", crate::discover::slug(name))
 }
 
-/// 按可执行文件同目录的特征判断能不能用 --user-data-dir 多开
+/// 新登记不猜默认账号路径，档案能力由独立适配层验证。
 pub fn make_custom(name: &str, exe: &str) -> AppDef {
-    let cli = Path::new(exe).extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-    let chromium = !cli && crate::discover::is_chromium(Path::new(exe));
-    AppDef {
-        id: custom_id(name),
-        name: name.to_string(),
-        kind: if cli { "cli" } else if chromium { "electron" } else { "plain" }.to_string(),
-        exes: vec![exe.to_string()],
-        env: String::new(),
-        discovered: false,
-        isolatable: crate::discover::can_auto_isolate(name, exe, chromium),
-        profile: if cli || crate::discover::is_xiaoai(name, exe) {
-            None
-        } else {
-            crate::discover::detect_profile(name)
-        },
-        first_seen: 0,
-        seen: true,
-    }
+    let mut app=crate::agent_capabilities::new_entry(custom_id(name),name.into(),exe.into());
+    app.discovered=false;
+    app.adaptive=true;
+    app.seen=true;
+    app
 }
 
 pub fn save_custom(def: &AppDef) -> Result<(), String> {
@@ -709,7 +700,7 @@ pub fn save_custom(def: &AppDef) -> Result<(), String> {
     });
     list.push(json!({
         "id": def.id, "name": def.name, "exe": exe, "kind": def.kind,
-        "isolatable": def.isolatable, "profile": def.profile,
+        "isolatable": def.isolatable, "profile": def.profile, "adaptive": def.adaptive,
     }));
     cfg["custom_apps"] = json!(list);
     save_config_checked(&cfg)
@@ -2508,6 +2499,7 @@ mod tests {
             exes: vec![exe.into()],
             env: String::new(),
             discovered,
+            adaptive: false,
             isolatable: true,
             profile: None,
             first_seen: 0,
