@@ -86,6 +86,24 @@ fn subject(v: &Value) -> Option<Option<String>> {
     Some(found)
 }
 
+fn unix_time(stamp: &Value) -> Option<u64> {
+    num(stamp)
+        .map(|s| {
+            if s > 1e12 {
+                (s / 1000.) as u64
+            } else {
+                s as u64
+            }
+        })
+        .or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(stamp.as_str()?)
+                .ok()?
+                .timestamp()
+                .try_into()
+                .ok()
+        })
+}
+
 fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Meter> {
     let mut candidates = Vec::new();
     for key in [
@@ -110,6 +128,8 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
             "balance",
             "used",
             "used_quota",
+            "pointsRemaining",
+            "pointsUsed",
             "total_used",
             "total_available",
             "used_percent",
@@ -132,32 +152,61 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
     let (key, v) = candidates[0];
     let mut account = None;
     let mut updated = mtime;
-    for o in [doc, &doc["data"], v] {
+    let mut declared = None;
+    let mut node = Some(doc);
+    let mut parts = key.split('/').skip(1);
+    while let Some(o) = node {
+        node = parts.next().and_then(|name| o.get(name));
+        for field in ["unit", "currency"].iter().filter_map(|k| o.get(*k)) {
+            let unit = match field.as_str()?.trim().to_lowercase().as_str() {
+                "credits" | "credit" | "points" | "积分" => "积分",
+                "token" | "tokens" => "Tokens",
+                "requests" | "次" => "次",
+                "usd" => "USD",
+                "cny" | "rmb" => "CNY",
+                "%" | "percent" => "%",
+                _ => return None,
+            };
+            if declared.is_some_and(|d| d != unit) {
+                return None;
+            }
+            declared = Some(unit);
+        }
         if let Some(id) = subject(o)? {
             if account.as_ref().is_some_and(|x| x != &id) {
                 return None;
             }
             account = Some(id);
         }
-        for stamp in ["updated_at", "updatedAt", "timestamp", "as_of"]
-            .iter()
-            .filter_map(|k| o.get(*k))
+        if o.get("error").is_some_and(|e| !e.is_null()) || o["success"] == false {
+            return None;
+        }
+        for expires in [
+            "expires_at",
+            "expiresAt",
+            "reset_at",
+            "resets_at",
+            "resetAt",
+            "quotaResetAt",
+        ]
+        .iter()
+        .filter_map(|k| o.get(*k))
         {
-            let time = num(stamp)
-                .map(|s| {
-                    if s > 1e12 {
-                        (s / 1000.) as u64
-                    } else {
-                        s as u64
-                    }
-                })
-                .or_else(|| {
-                    chrono::DateTime::parse_from_rfc3339(stamp.as_str()?)
-                        .ok()?
-                        .timestamp()
-                        .try_into()
-                        .ok()
-                })?;
+            if unix_time(expires)? <= now {
+                return None;
+            }
+        }
+        for stamp in [
+            "updated_at",
+            "updatedAt",
+            "timestamp",
+            "as_of",
+            "observedAt",
+        ]
+        .iter()
+        .filter_map(|k| o.get(*k))
+        {
+            let time = unix_time(stamp)?;
             if time == 0 || time > now + 300 {
                 return None;
             }
@@ -176,6 +225,7 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
             "remainingQuota",
             "remaining_quota",
             "balance",
+            "pointsRemaining",
             "total_available",
         ],
     )?;
@@ -187,42 +237,31 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
             "totalQuota",
             "total_quota",
             "total_granted",
+            "pointsLimit",
         ],
     )?;
-    let mut used = number(v, &["used", "used_quota", "total_used"])?;
+    let mut used = number(v, &["used", "used_quota", "total_used", "pointsUsed"])?;
     let unit = if percent.is_some() || rest.is_some() {
-        if left.is_some() || total.is_some() || used.is_some() {
+        if left.is_some() || total.is_some() || used.is_some() || declared.is_some_and(|u| u != "%")
+        {
             return None;
         }
         left = rest;
         used = percent;
         total = Some(100.);
-        if v.get("reset_at")
-            .or_else(|| v.get("resets_at"))
-            .and_then(num)
-            .is_some_and(|x| x <= now as f64)
-        {
-            return None;
-        }
         "%"
     } else {
-        match v
-            .get("unit")
-            .or_else(|| v.get("currency"))
-            .or_else(|| doc.get("unit"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_lowercase()
-            .as_str()
-        {
-            "credits" | "credit" | "points" | "积分" => "积分",
-            "token" | "tokens" => "Tokens",
-            "requests" | "次" => "次",
-            "usd" => "USD",
-            "cny" | "rmb" => "CNY",
-            "" if key.ends_with("credits") || source == "credits.json" => "积分",
-            "" => "",
-            _ => return None,
+        match declared {
+            Some("%") => return None,
+            Some(unit) => unit,
+            None if key.ends_with("credits")
+                || source == "credits.json"
+                || v.get("pointsRemaining").is_some()
+                || v.get("pointsLimit").is_some() =>
+            {
+                "积分"
+            }
+            None => "",
         }
     };
     let left = match left {
@@ -242,6 +281,13 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
     {
         return None;
     }
+    if ["pointsRemaining", "pointsLimit", "pointsUsed"]
+        .iter()
+        .any(|k| v.get(*k).is_some())
+        && unit != "积分"
+    {
+        return None;
+    }
     if key.starts_with("/rate_limit") && unit != "%" {
         return None;
     }
@@ -254,6 +300,12 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
         stale: now.saturating_sub(updated) > 86400,
         subject: account,
     })
+}
+
+pub(super) fn has_snapshot(root: &Path) -> bool {
+    FILES
+        .iter()
+        .any(|n| fs::symlink_metadata(root.join(n)).is_ok())
 }
 
 pub(super) fn read(root: &Path) -> Option<Meter> {
@@ -314,6 +366,10 @@ mod tests {
     fn ambiguity_and_invalid_math_fail_closed() {
         for doc in [
             json!({"used":1}),
+            json!({"rate_limits":{"success":false,"primary":{"used_percent":10}}}),
+            json!({"rate_limit":{"reset_at":1,"primary_window":{"used_percent":10}}}),
+            json!({"data":{"currency":"USD","credits":{"remaining":4,"unit":"points"}}}),
+            json!({"rate_limit":{"account_id":"A","primary_window":{"account_id":"B","used_percent":5}}}),
             json!({"total":5,"used":10}),
             json!({"balance":"NaN"}),
             json!({"total":30,"remaining":10,"used":2}),
@@ -326,6 +382,26 @@ mod tests {
         ] {
             assert!(parse(&doc, "quota.json", 900, 1000).is_none(), "{doc}");
         }
+    }
+    #[test]
+    fn ignores_usage_logs_and_expired_points() {
+        let doc =
+            json!({"pointsLimit":99,"pointsUsed":12,"pointsRemaining":87,"observedAt":1700000000});
+        let now = 1700000001;
+        let parse_now = |doc: &Value| parse(doc, "quota.json", now, now);
+        assert_eq!(parse_now(&doc).unwrap().left, 87.);
+        for value in [
+            json!(1700000000000u64),
+            json!("2023-01-01T00:00:00Z"),
+            json!("bad"),
+        ] {
+            let mut expired = doc.clone();
+            expired["quotaResetAt"] = value;
+            assert!(parse_now(&expired).is_none());
+        }
+        assert!(parse_now(&json!({"pointsRemaining":8,"currency":"usd"})).is_none());
+        assert!(parse_now(&json!({"skills":{},"mcps":[],"activeDays":10})).is_none());
+        assert!(parse_now(&json!({"data":{"quota":{"remaining":8},"success":false}})).is_none());
     }
     #[test]
     fn only_reads_one_bounded_dedicated_file() {

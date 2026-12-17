@@ -13,6 +13,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[cfg(test)]
+#[path = "adaptive_audit.rs"]
+mod adaptive_audit;
+
 static DISCOVERY_IO: Mutex<()> = Mutex::new(());
 
 #[derive(Default, Serialize, Deserialize)]
@@ -268,13 +272,18 @@ fn classify_store(store: &DiscoveryStore, rules: &RuleSet) -> Vec<Candidate> {
         if let Some(original) = store.aliases.get(&c.id) { c.id = original.clone(); }
     }
     let legacy = reg::discovered();
+    restore_launchers(store,&known,&legacy,&mut candidates);
+    candidates
+}
+
+fn restore_launchers(store:&DiscoveryStore, known:&[KnownProduct], legacy:&[AppDef], candidates:&mut [Candidate]) {
     // 以实际路径、入口键取回原始快捷方式，避免按规范名反查丢失中英文别名。
     let mut launches = BTreeMap::new();
     for t in store.traces.iter().filter(|t| !t.launch.is_empty()) {
         let key = (crate::discover::norm_path(&t.path), t.entry_key.to_ascii_lowercase());
         launches.entry(key).or_insert_with(Vec::new).push(t);
     }
-    for candidate in &mut candidates {
+    for candidate in candidates {
         if candidate.status == "pending" && candidate.decision.is_empty() && legacy.iter().any(|a|
             !a.id.starts_with("auto-inventory-") && a.name == candidate.name
             && a.exes.first().is_some_and(|p| crate::discover::norm_path(p) == crate::discover::norm_path(&candidate.path))) {
@@ -297,7 +306,6 @@ fn classify_store(store: &DiscoveryStore, rules: &RuleSet) -> Vec<Candidate> {
             candidate.status = "pending".into();
         }
     }
-    candidates
 }
 
 fn candidate_app(c: &Candidate, previous: &[AppDef]) -> AppDef {
@@ -461,11 +469,11 @@ pub(crate) fn preview() -> Result<Vec<Candidate>, String> {
 // Parameterized or shared shortcuts must never be silently turned into direct program launches.
 fn direct_from_store(s:&DiscoveryStore,app:&AppDef,exe:&Path)->bool{
     let matches=|t:&&ProgramTrace| t.executable && crate::procs::profile_windows::same_path(Path::new(&t.path),exe);
-    if s.traces.iter().filter(matches).any(|t|!t.entry_key.is_empty()){return false;}
+    if s.traces.iter().filter(matches).any(|t|!t.entry_key.is_empty() && !classifier::maintenance_entry(&t.name,&t.path)){return false;}
     if let Some(entry)=s.launchers.get(&app.id){
-        return valid_shortcut(entry) && s.traces.iter().filter(matches).any(|t| t.launch==*entry && t.source=="shortcut");
+        return valid_shortcut(entry) && s.traces.iter().filter(matches).any(|t| t.launch==*entry && t.source=="shortcut" && t.entry_key.is_empty() && !classifier::maintenance_entry(&t.name,&t.path));
     }
-    s.traces.iter().any(|t|matches(&t)) || app.id.starts_with("custom-")
+    s.traces.iter().any(|t|matches(&t) && t.entry_key.is_empty() && !classifier::maintenance_entry(&t.name,&t.path)) || app.id.starts_with("custom-")
 }
 
 pub(crate) fn unique_stem(app:&AppDef,exe:&Path)->bool{
@@ -894,6 +902,8 @@ mod tests {
         let t=ProgramTrace{path:path.to_string_lossy().into_owned(),executable:true,source:"registry".into(),..Default::default()};
         s.traces.push(t.clone());
         assert!(direct_from_store(&s,&app,&path));
+        s.traces.push(ProgramTrace{name:"卸载 Example".into(),entry_key:"uninstall".into(),..t.clone()});
+        assert!(direct_from_store(&s,&app,&path));
         s.traces.push(ProgramTrace{entry_key:"separate target".into(),..t});
         assert!(!direct_from_store(&s,&app,&path));
     }
@@ -1016,6 +1026,7 @@ mod tests {
             let input=json!({"name":"Starfall","path":exe,"source":source,"publisher":"Example"}).to_string();
             let read=||software_probe::parse_probe(&input,&BTreeMap::new()).unwrap().0;
             if file.ends_with(".cmd") {
+                fs::write(&exe,br#""%dp0%\node_modules\starfall\cli.js" %*"#).unwrap();
                 assert!(read()[0].manifest.is_empty(), "missing bin script");
                 fs::write(pkg.join("cli.js"),b"fixture").unwrap();
             }

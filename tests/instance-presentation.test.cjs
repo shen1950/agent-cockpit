@@ -137,3 +137,13 @@ test('automatic capabilities separate window, account evidence, and local balanc
   app.adaptive={direct:false,profiles:[],windows:[]};
   assert.doesNotMatch(text(ctx.launchToolPanel(app,{})),/新建独立档案|选择额度目录/);
 });
+
+test('两个已有窗口不能证明已验证多开、换号或可以新建档案',()=>{
+  const app={id:'auto-inventory-package', name:'Packaged', installed:true,
+    adaptive:{direct:false, parallel:true, profiles:[], windows:[{pid:12},{pid:34}]}};
+  assert.match(ctx.capabilityLabel(app),/已观察到并行窗口/);
+  const body=text(ctx.launchToolPanel(app,{}));
+  assert.match(body,/已有窗口 · PID 12/);
+  assert.match(body,/已有窗口 · PID 34/);
+  assert.doesNotMatch(body+ctx.capabilityLabel(app),/已验证多开|新建独立档案|选择额度目录|账号窗口切换/);
+});

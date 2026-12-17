@@ -1,5 +1,7 @@
 //! Generic adapters have no access to swap, auth packs, cookies or client commands.
 //! Scanning and rendering are read only. Launch is an explicit local desktop action.
+#[path = "observed_windows.rs"]
+mod observed;
 use super::meter::{self, safe_path, Meter};
 use crate::{
     procs,
@@ -40,7 +42,7 @@ pub(crate) fn root() -> Option<PathBuf> {
     let path = PathBuf::from(path.to_str()?.trim_start_matches(r"\\?\"));
     safe_path(&path).then(|| path.join("independent-windows"))
 }
-fn dedicated(exe: &Path) -> bool {
+fn dedicated_name(exe: &Path) -> bool {
     let name = exe
         .file_name()
         .unwrap_or_default()
@@ -73,12 +75,29 @@ fn dedicated(exe: &Path) -> bool {
                 | "magpie.exe"
                 | "cockpit-tools.exe"
         )
+}
+fn dedicated(exe: &Path) -> bool {
+    dedicated_name(exe)
         && !exe
             .components()
             .any(|p| p.as_os_str().eq_ignore_ascii_case("WindowsApps"))
 }
 // A static fingerprint offers an experiment, never proof that accounts are isolated.
+fn runtime(exe: &Path) -> Option<PathBuf> {
+    if !dedicated(exe) || !safe_path(exe) {
+        return None;
+    }
+    if native_family(exe).is_some() {
+        return None;
+    }
+    let path = crate::software_probe::desktop_bundle::verified_runtime(exe)?;
+    native_family(&path)?;
+    Some(path)
+}
 fn family(exe: &Path) -> Option<&'static str> {
+    native_family(exe).or_else(|| runtime(exe).map(|_| "Electron 客户端（经启动器）"))
+}
+fn native_family(exe: &Path) -> Option<&'static str> {
     if !dedicated(exe)
         || !exe.extension()?.eq_ignore_ascii_case("exe")
         || !safe_path(exe)
@@ -155,7 +174,9 @@ fn strict_profile(args: &[OsString]) -> Option<PathBuf> {
 }
 
 // Use the actual executable, not argv[0], the file name, or a substring of the command.
-fn live(exe: &Path, snap: &HashMap<u32, procs::ProcInfo>) -> Vec<(u32, PathBuf)> {
+fn live(entry: &Path, snap: &HashMap<u32, procs::ProcInfo>) -> Vec<(u32, PathBuf)> {
+    let runtime = runtime(entry);
+    let exe = runtime.as_deref().unwrap_or(entry);
     let Some(leaf) = exe.file_name().and_then(|n| n.to_str()) else {
         return vec![];
     };
@@ -249,24 +270,25 @@ fn default_meter(app: &AppDef, exe: &Path, cfg: &Value) -> Option<Meter> {
     if crate::discover::norm(&app.name) != crate::discover::norm(stem) {
         return None;
     }
+    automatic_snapshot(stem, |p| {
+        available_root(cfg, &quota_key(app, exe), p) && crate::inventory::unique_stem(app, exe)
+    })
+}
+fn automatic_snapshot(stem: &str, owner: impl Fn(&Path) -> bool) -> Option<Meter> {
     let mut candidates = ["APPDATA", "LOCALAPPDATA"]
         .iter()
         .filter_map(|k| std::env::var_os(k))
         .map(|p| PathBuf::from(p).join(stem))
         .filter(|p| safe_path(p) && p.is_dir())
-        .filter_map(|root| meter::read(&root).map(|m| (root, m)));
+        .filter(|p| meter::has_snapshot(p));
     let first = candidates.next()?;
     if candidates.next().is_some() {
         return None;
     }
-    // A same-stem IDE or renamed tool is not sufficient to take over another product's balance.
-    if !available_root(cfg, &quota_key(app, exe), &first.0) {
+    if !owner(&first) {
         return None;
     }
-    if !crate::inventory::unique_stem(app, exe) {
-        return None;
-    }
-    Some(first.1)
+    meter::read(&first)
 }
 
 fn quota_key(app: &AppDef, exe: &Path) -> String {
@@ -296,7 +318,7 @@ fn bind_meter(app: &AppDef, exe: &Path, bind: bool) -> Result<String, String> {
             return Err("已取消选择，没有更改额度来源".into());
         }
         let p = Path::new(&path);
-        if p.parent().is_none() || p == reg::home() || meter::read(p).is_none() {
+        if !available_root(&reg::load_config(), &key, p) || meter::read(p).is_none() {
             return Err("请选择只包含一份可识别额度快照的目录。原设置未更改。".into());
         }
         Some(path)
@@ -379,26 +401,80 @@ fn rows(parent: &Path, live: &[(u32, PathBuf)]) -> (Vec<Value>, bool, bool) {
     )
 }
 
-fn window_id(exe: &Path, pid: u32, path: &Path) -> String {
-    fingerprint(&format!("{}\0{}\0{}", exe.display(), pid, path.display()))
+fn observed_windows(
+    exe: &Path,
+    direct: bool,
+    snap: &HashMap<u32, procs::ProcInfo>,
+) -> Vec<observed::Window> {
+    // Direct launch and focus are separate. A packaged program may only expose
+    // already visible windows, never launch flags or a profile path.
+    if !dedicated_name(exe) || !crate::software_probe::local(exe) || !exe.is_file() {
+        return vec![];
+    }
+    let packaged = exe
+        .components()
+        .any(|p| p.as_os_str().eq_ignore_ascii_case("WindowsApps"));
+    if !packaged && (!direct || !safe_path(exe)) {
+        return vec![];
+    }
+    let child = runtime(exe);
+    observed::collect(exe, child.as_deref().unwrap_or(exe), snap)
 }
 
-pub(super) fn overview(
+#[cfg(test)]
+pub(crate) fn blind_overview(
+    app: &AppDef,
+    exe: &Path,
+    direct: bool,
+    snap: &HashMap<u32, procs::ProcInfo>,
+    unique: bool,
+) -> Option<Value> {
+    inspect(app, exe, direct, snap, || {
+        let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let matching = crate::discover::norm(&app.name) == crate::discover::norm(stem);
+        (
+            false,
+            if matching
+                && unique
+                && valid_name(stem)
+                && stem.chars().count() >= 3
+                && !stem.starts_with('.')
+            {
+                automatic_snapshot(stem, |p| {
+                    available_root(&reg::load_config(), &quota_key(app, exe), p)
+                })
+            } else {
+                None
+            },
+        )
+    })
+}
+
+pub(crate) fn overview(
     app: &AppDef,
     exe: &Path,
     direct: bool,
     cfg: &Value,
     snap: &HashMap<u32, procs::ProcInfo>,
 ) -> Option<Value> {
+    inspect(app, exe, direct, snap, || select_meter(app, exe, cfg))
+}
+fn inspect(
+    app: &AppDef,
+    exe: &Path,
+    direct: bool,
+    snap: &HashMap<u32, procs::ProcInfo>,
+    meter: impl FnOnce() -> (bool, Option<Meter>),
+) -> Option<Value> {
+    let windows: Vec<_> = observed_windows(exe, direct, snap)
+        .into_iter()
+        .map(|w| json!({"id":w.id,"pid":w.pid}))
+        .collect();
     if !dedicated(exe) || !safe_path(exe) || !exe.is_file() {
-        return None;
+        return (!windows.is_empty()).then(||json!({"windows":windows,"direct":false,"profiles":[],"multi":false,"accounts":false,"quota":false,"parallel":windows.len()>1}));
     }
     let support = if direct { family(exe) } else { None };
-    let (bound, default) = if direct {
-        select_meter(app, exe, cfg)
-    } else {
-        (false, None)
-    };
+    let (bound, default) = if direct { meter() } else { (false, None) };
     let group = format!("auto-{}", namespace(app, exe));
     let parent = root().map(|p| p.join(group));
     let current = if direct { live(exe, snap) } else { vec![] };
@@ -407,21 +483,11 @@ pub(super) fn overview(
         .filter(|_| direct)
         .map(|p| rows(p, &current))
         .unwrap_or_default();
-    // External windows can be focused but never imported, read, or relaunched by path.
-    let windows: Vec<_> = current
-        .iter()
-        .filter(|(_, path)| {
-            owner(&current, path).is_ok()
-                && !parent
-                    .as_ref()
-                    .is_some_and(|p| procs::profile_windows::under_root(path, p))
-        })
-        .map(|(pid, path)| json!({"id":window_id(exe,*pid,path),"pid":pid}))
-        .collect();
-    let quota = default.is_some() || profiles.iter().any(|v| v["meter"].is_object());
+    let quota = default.as_ref().is_some_and(|m| !m.stale)
+        || profiles.iter().any(|v| v["meter"]["stale"] == false);
     Some(
         json!({"bound":bound,"family":support,"binding":binding(app,exe).ok(),"profiles":profiles,"windows":windows,"default_meter":default,
-        "multi":multi,"accounts":accounts,"quota":quota,"direct":direct}),
+        "parallel":windows.len()>1,"multi":multi,"accounts":accounts,"quota":quota,"direct":direct}),
     )
 }
 
@@ -478,11 +544,18 @@ pub(crate) fn action(payload: &Value) -> Result<String, String> {
     let act = payload["action"].as_str().ok_or("未指定动作")?;
     let app = reg::app_def(id).ok_or("程序已不在列表")?;
     let exe = reg::resolve_exe(&app).ok_or("程序入口失效，请重新扫描")?;
-    if !super::eligible(&app)
-        || !dedicated(&exe)
-        || !safe_path(&exe)
-        || !crate::inventory::direct_entry(&app, &exe)
-    {
+    if !super::eligible(&app) {
+        return Err("此程序不使用通用适配".into());
+    }
+    let direct = crate::inventory::direct_entry(&app, &exe);
+    if act == "adaptive_focus" {
+        let target = observed_windows(&exe, direct, &procs::snapshot_fresh())
+            .into_iter()
+            .find(|w| payload["window"] == w.id)
+            .ok_or("原窗口已关闭，请刷新")?;
+        return focus(target.pid);
+    }
+    if !dedicated(&exe) || !safe_path(&exe) || !direct {
         return Err("此程序入口需要专用适配，不能改写启动参数".into());
     }
     if matches!(act, "adaptive_bind" | "adaptive_unbind") {
@@ -492,16 +565,6 @@ pub(crate) fn action(payload: &Value) -> Result<String, String> {
         return bind_meter(&app, &exe, act == "adaptive_bind");
     }
     let running = live(&exe, &procs::snapshot_fresh());
-    if act == "adaptive_focus" {
-        let pid = running
-            .iter()
-            .find(|(pid, p)| {
-                owner(&running, p).is_ok() && payload["window"] == window_id(&exe, *pid, p)
-            })
-            .map(|(pid, _)| *pid)
-            .ok_or("原窗口已关闭，请刷新")?;
-        return focus(pid);
-    }
     let name = payload["name"]
         .as_str()
         .filter(|s| valid_name(s))
@@ -559,20 +622,37 @@ pub(crate) fn action(payload: &Value) -> Result<String, String> {
     {
         return Err("程序或档案路径已变化，启动已取消".into());
     }
+    let launcher = runtime(&exe).is_some();
+    let before = launcher.then(procs::snapshot_fresh);
     let mut child = make_command(&exe, &dir)
         .spawn()
         .map_err(|_| "未能打开程序，没有改动任何已有档案")?;
     let mut ok = false;
     for _ in 0..16 {
         std::thread::sleep(Duration::from_millis(500));
-        if child.try_wait().ok().flatten().is_some() {
+        if !launcher && child.try_wait().ok().flatten().is_some() {
             break;
         }
-        if initialized(&dir)
-            && live(&exe, &procs::snapshot_fresh())
-                .iter()
-                .any(|(pid, p)| *pid == child.id() && same_path(p, &dir))
-        {
+        if !initialized(&dir) {
+            continue;
+        }
+        let Ok(Some(pid)) = owner(&live(&exe, &procs::snapshot_fresh()), &dir) else {
+            continue;
+        };
+        let matched = if let Some(earlier) = &before {
+            let mut sys = System::new();
+            let id = Pid::from_u32(pid);
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[id]),
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            !earlier.contains_key(&pid)
+                && sys.process(id).and_then(|p| p.parent()) == Some(Pid::from_u32(child.id()))
+        } else {
+            pid == child.id()
+        };
+        if matched {
             ok = true;
             break;
         }
@@ -591,8 +671,18 @@ pub(crate) fn action(payload: &Value) -> Result<String, String> {
 fn binding(app: &AppDef, exe: &Path) -> Result<String, String> {
     let meta = fs::metadata(exe).map_err(|_| "程序文件不可读")?;
     let stamp = meta.modified().map_err(|_| "程序版本不可读")?;
+    let child = runtime(exe)
+        .map(|path| {
+            let meta = fs::metadata(&path).map_err(|_| "客户端文件不可读")?;
+            Ok::<_, String>((
+                path,
+                meta.len(),
+                meta.modified().map_err(|_| "客户端版本不可读")?,
+            ))
+        })
+        .transpose()?;
     Ok(fingerprint(&format!(
-        "{}:{}:{stamp:?}",
+        "{}:{}:{stamp:?}:{child:?}",
         namespace(app, exe),
         meta.len()
     )))

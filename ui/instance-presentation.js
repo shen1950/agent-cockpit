@@ -35,6 +35,7 @@ function capabilityLabels(app) {
     const labels = [];
     if (a.multi) labels.push('已验证多开');
     else if (a.family) labels.push('可试独立档案');
+    if (a.parallel && !a.multi) labels.push('已观察到并行窗口');
     if (a.accounts) labels.push('账号窗口切换');
     else if (a.windows?.length || a.profiles?.some(p => p.running)) labels.push('窗口切换');
     if (a.quota) labels.push('本机额度');
@@ -95,7 +96,7 @@ function adaptiveMeter(m) {
   if (!m || !Number.isFinite(m.left)) return el('span', { class: 'sub' }, '没有可确认的额度');
   const total = Number.isFinite(m.total) ? ' / ' + m.total : '';
   return el('div', {}, el('strong', {}, (m.stale ? '历史剩余 ' : '剩余 ') + m.left + total + (m.unit || '')),
-    el('div', { class: 'sub' }, (m.stale ? '超过一天，可能已失效 · ' : '') +
+    el('div', { class: 'sub' }, (m.stale ? '读数已过期 · ' : '') +
       m.source + ' · ' + stampTime(m.updated)));
 }
 
@@ -121,12 +122,13 @@ function adaptivePanel(app) {
     el('div', {}, note(p.running ? (p.initialized ? '独立窗口运行中' : '档案尚未验证') : '未检测到窗口'), adaptiveMeter(p.meter)),
     p.running ? btn('切到此窗口', 'sm', () => run('adaptive_switch', { ...extra, name: p.name }))
       : a.family ? btn('打开档案', 'sm', () => launch(p.name)) : null));
-  const windows = (a.windows || []).map(w => item('已有窗口 · PID ' + w.pid, note('外部档案，仅切换窗口'),
+  const windows = (a.windows || []).map(w => item('已有窗口 · PID ' + w.pid, note('仅切换到已打开的窗口，账号请在客户端核对'),
     btn('切到此窗口', 'sm', () => run('adaptive_focus', { ...extra, window: w.id }))));
   return el('div', { class: 'launch-block' }, el('h3', {}, '自动适配'),
     a.family ? note('识别到 ' + a.family + '。' + (a.multi ? '已核实两个不同档案的窗口同时运行。' :
       '还需确认客户端是否接受独立档案。'))
       : note(a.direct ? '未识别出可安全使用的独立档案参数。' : '启动入口带参数或归属不明，继续沿用原入口。'),
+    a.parallel && !a.multi ? note('检测到多个主进程各有可见窗口。尚未验证驾驶舱能否另开档案。') : null,
     a.accounts ? note('独立档案的本机额度记录显示不同账号。切换窗口不会替换默认登录。')
       : note('独立窗口可能共用登录，实际账号以客户端内显示为准。'),
     ...profiles, ...windows,

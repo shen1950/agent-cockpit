@@ -283,4 +283,5 @@ test('automatic capabilities appear independently in discovery',async ()=>{
   assert.equal(summarize({family:'Electron'}), '可试独立档案');
   assert.equal(summarize({multi:true,accounts:true,quota:true}), '已验证多开 · 账号窗口切换 · 本机额度');
   assert.equal(summarize({windows:[{pid:27}]}),'窗口切换');
+  assert.equal(summarize({parallel:true, windows:[{pid:1},{pid:2}]}),'已观察到并行窗口 · 窗口切换');
 });

@@ -1,4 +1,6 @@
 //! 本机软件元数据。调用方可注入搜索根和目录提示，本层不判定 Agent、不写注册表或账号。
+#[path = "desktop_bundle.rs"]
+pub(crate) mod desktop_bundle;
 use crate::discover::norm;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,7 +39,85 @@ pub(crate) fn is_link(path: &Path) -> bool {
         .unwrap_or(true)
 }
 
-// 仅跟随固定相对位置。不读取脚本正文、依赖、配置或登录档案。
+// Only parse the fixed relative entry of a small npm generated shim. Never run
+// it or persist command text. Derive the package from its target, not its name.
+fn npm_manifest(shim: &Path) -> Option<(PathBuf, String, String)> {
+    use std::io::Read;
+    let base = shim.parent()?;
+    if !local(shim)
+        || shim
+            .ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .any(is_link)
+    {
+        return None;
+    }
+    let mut text = String::new();
+    fs::File::open(shim)
+        .ok()?
+        .take(8193)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() > 8192 {
+        return None;
+    }
+    let mut found = None;
+    for line in text.lines().filter(|line| line.trim_end().ends_with("%*")) {
+        let line = line.trim_end_matches("%*").trim_end().replace('\\', "/");
+        let Some((_, path)) = line.strip_suffix('"').and_then(|s| s.rsplit_once('"')) else {
+            continue;
+        };
+        let Some(rel) = [
+            "%dp0%/node_modules/",
+            "%~dp0/node_modules/",
+            "%~dp0node_modules/",
+        ]
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix)) else {
+            continue;
+        };
+        if rel.split('/').any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b))
+        }) {
+            return None;
+        }
+        if found.as_deref().is_some_and(|v| v != rel) {
+            return None;
+        }
+        found = Some(rel.to_owned());
+    }
+    let path = found?;
+    let mut parts = path.split('/');
+    let package = parts.next()?;
+    let name = if package.starts_with('@') {
+        format!("{package}/{}", parts.next()?)
+    } else {
+        package.to_owned()
+    };
+    let target = parts.collect::<Vec<_>>().join("/");
+    if target.is_empty() {
+        return None;
+    }
+    let manifest = base.join("node_modules").join(&name).join("package.json");
+    if manifest
+        .ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .any(is_link)
+    {
+        return None;
+    }
+    Some((manifest, name, target))
+}
+
 fn manifest_summary(exe: &Path, budget: &mut usize) -> String {
     use std::io::Read;
     let Some(base) = exe.parent() else {
@@ -55,18 +135,21 @@ fn manifest_summary(exe: &Path, budget: &mut usize) -> String {
     {
         return String::new();
     }
-    let parts = if cmd {
-        ["node_modules", stem.as_ref(), "package.json"]
-    } else {
-        ["resources", "app", "package.json"]
-    };
-    let mut path = base.to_owned();
-    for part in parts {
-        path.push(part);
-        if is_link(&path) {
+    let (path, expected, shim_target) = if cmd {
+        let Some(pair) = npm_manifest(exe) else {
             return String::new();
+        };
+        pair
+    } else {
+        let mut path = base.to_owned();
+        for part in ["resources", "app", "package.json"] {
+            path.push(part);
+            if is_link(&path) {
+                return String::new();
+            }
         }
-    }
+        (path, String::new(), String::new())
+    };
     let Ok(file) = fs::File::open(&path) else {
         return String::new();
     };
@@ -86,11 +169,14 @@ fn manifest_summary(exe: &Path, budget: &mut usize) -> String {
         return String::new();
     };
     if cmd {
+        if pkg["name"].as_str() != Some(expected.as_str()) {
+            return String::new();
+        }
         let target = pkg["bin"]
             .get(stem.as_ref())
             .and_then(Value::as_str)
             .or_else(|| {
-                if pkg["name"].as_str() == Some(stem.as_ref()) {
+                if expected.rsplit('/').next() == Some(stem.as_ref()) {
                     pkg["bin"].as_str()
                 } else {
                     None
@@ -99,6 +185,9 @@ fn manifest_summary(exe: &Path, budget: &mut usize) -> String {
         let Some(target) = target.filter(|s| !s.is_empty() && !s.contains(':')) else {
             return String::new();
         };
+        if target.replace('\\', "/").trim_start_matches("./") != shim_target {
+            return String::new();
+        }
         let mut script = path.parent().unwrap().to_owned();
         for part in Path::new(target).components() {
             match part {
@@ -119,6 +208,10 @@ fn manifest_summary(exe: &Path, budget: &mut usize) -> String {
     {
         return String::new();
     }
+    metadata_text(&pkg)
+}
+
+fn metadata_text(pkg: &Value) -> String {
     let mut fields = vec![pkg["description"].as_str().unwrap_or("")];
     fields.extend(
         pkg["keywords"]
@@ -278,6 +371,34 @@ pub(crate) fn directory_exe(name: &str, raw: &str, hints: &DirectoryHints) -> Op
     if let Some(leaf) = root.file_name().and_then(|s| s.to_str()) {
         stems.push(norm(leaf));
     }
+    let mut fallback = None;
+    // Some installers expose only a launcher named Product.Launcher.exe.
+    // Require the complete installation folder and product names to agree.
+    if stems.len() == 2 && stems[0] == stems[1] && stems[0].len() >= 4 {
+        let launcher = root.join("launcher");
+        if !is_link(&launcher) && launcher.is_dir() {
+            let mut matches = fs::read_dir(&launcher)
+                .into_iter()
+                .flatten()
+                .take(64)
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    !is_link(p)
+                        && p.is_file()
+                        && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+                        && p.file_stem().is_some_and(|x| {
+                            norm(&x.to_string_lossy().replace('.', ""))
+                                == format!("{}launcher", stems[0])
+                        })
+                });
+            if let Some(path) = matches.next() {
+                if matches.next().is_none() {
+                    fallback = Some(path);
+                }
+            }
+        }
+    }
     for key in stems.clone() {
         if let Some(names) = hints.get(&key) {
             stems.extend_from_slice(names);
@@ -310,7 +431,7 @@ pub(crate) fn directory_exe(name: &str, raw: &str, hints: &DirectoryHints) -> Op
             }
         }
     }
-    None
+    fallback
 }
 
 pub(crate) fn parse_probe(
@@ -323,6 +444,7 @@ pub(crate) fn parse_probe(
     let mut directory_budget = 384usize;
     let mut manifests = BTreeMap::new();
     let mut manifest_budget = 4 * 1024 * 1024;
+    let mut archive_budget = 192 * 1024 * 1024;
     for line in text
         .lines()
         .filter(|s| !s.trim().is_empty())
@@ -366,7 +488,21 @@ pub(crate) fn parse_probe(
         if t.executable {
             t.manifest = manifests
                 .entry(t.path.to_ascii_lowercase())
-                .or_insert_with(|| manifest_summary(Path::new(&t.path), &mut manifest_budget))
+                .or_insert_with(|| {
+                    let exe = Path::new(&t.path);
+                    let plain = manifest_summary(exe, &mut manifest_budget);
+                    if !plain.is_empty()
+                        || !exe
+                            .extension()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+                    {
+                        return plain;
+                    }
+                    desktop_bundle::packed(exe, &mut archive_budget)
+                        .as_ref()
+                        .map(metadata_text)
+                        .unwrap_or_default()
+                })
                 .clone();
         }
         traces.push(t);
@@ -377,9 +513,43 @@ pub(crate) fn parse_probe(
     if traces.len() >= MAX_TRACES {
         warnings.push("程序数量达到扫描上限".into());
     }
+    // A running versioned binary is not a second installation. Only coalesce
+    // process evidence when the matching registered launcher is unambiguous.
+    fold_versioned_processes(&mut traces);
     Ok((traces, warnings.join("；")))
 }
 
+fn fold_versioned_processes(traces: &mut [ProgramTrace]) {
+    let mut mappings = BTreeMap::<String, Option<String>>::new();
+    for t in traces.iter().filter(|t| {
+        t.executable
+            && t.entry_key.is_empty()
+            && matches!(t.source.as_str(), "shortcut" | "registry" | "portable")
+    }) {
+        let Some(runtime) = desktop_bundle::versioned(Path::new(&t.path)) else {
+            continue;
+        };
+        let key = crate::discover::norm_path(&runtime.to_string_lossy());
+        let path = mappings.entry(key).or_insert_with(|| Some(t.path.clone()));
+        if path
+            .as_ref()
+            .is_some_and(|prior| !prior.eq_ignore_ascii_case(&t.path))
+        {
+            *path = None
+        }
+    }
+    for t in traces
+        .iter_mut()
+        .filter(|t| t.executable && t.source == "process" && t.entry_key.is_empty())
+    {
+        if let Some(Some(entry)) = mappings.get(&crate::discover::norm_path(&t.path)) {
+            if desktop_bundle::verified_runtime(Path::new(entry)).is_some() {
+                t.path = entry.clone();
+                t.manifest.clear();
+            }
+        }
+    }
+}
 pub(crate) fn desktop() -> Option<PathBuf> {
     let root = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
     let shell = root
@@ -462,4 +632,58 @@ pub(crate) fn valid_shortcut(raw: &str) -> bool {
         && path
             .extension()
             .is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
+}
+
+#[test]
+fn scoped_cli_requires_unique_name_and_installed_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let shim = temp.path().join("sample.cmd");
+    fs::write(&shim, b"").unwrap();
+    let modules = temp.path().join("node_modules");
+    let pkg = modules.join("@vendor/sample");
+    fs::create_dir_all(pkg.join("bin")).unwrap();
+    let write = |name: &str| {
+        fs::write(
+            pkg.join("package.json"),
+            json!({
+                "name":name,"description":"A coding agent","bin":{"sample":"bin/demo.js"}
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let scan = || manifest_summary(&shim, &mut 4096);
+    write("@vendor/sample");
+    assert!(scan().is_empty());
+    fs::write(pkg.join("bin/demo.js"), b"").unwrap();
+    assert!(scan().is_empty());
+    fs::write(
+        &shim,
+        br#""%dp0%\node_modules\@vendor\sample\bin\demo.js" %*"#,
+    )
+    .unwrap();
+    assert_eq!(scan(), "A coding agent");
+    write("@other/sample");
+    assert!(scan().is_empty());
+    write("@vendor/sample");
+    fs::write(
+        &shim,
+        br#""%dp0%\node_modules\@other\sample\bin\demo.js" %*"#,
+    )
+    .unwrap();
+    assert!(scan().is_empty());
+}
+
+#[test]
+fn root_executable_precedes_launcher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ExampleAgent");
+    fs::create_dir_all(dir.join("launcher")).unwrap();
+    let alternate = dir.join("launcher/Example.AgentLauncher.exe");
+    fs::write(&alternate, b"").unwrap();
+    let scan = || directory_exe("Example Agent", dir.to_str().unwrap(), &BTreeMap::new());
+    assert_eq!(scan(), Some(alternate));
+    let main = dir.join("ExampleAgent.exe");
+    fs::write(&main, b"").unwrap();
+    assert_eq!(scan(), Some(main));
 }

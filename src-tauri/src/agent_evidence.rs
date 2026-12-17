@@ -47,6 +47,7 @@ fn explicit(s: &str) -> bool {
     ]
     .iter()
     .any(|p| compact.contains(p))
+        || (text.contains(" agent workbench ") && text.contains(" ai "))
         || [
             " ai assistant ",
             " ai agent ",
@@ -68,6 +69,7 @@ fn explicit(s: &str) -> bool {
             " language model chat ",
             " ai copilot ",
             " agentic ide ",
+            " agentic desktop application ",
         ]
         .iter()
         .any(|p| text.contains(p))

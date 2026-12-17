@@ -36,6 +36,7 @@ export function capabilitySummary(caps) {
   if (caps.adaptive) {
     const a = caps.adaptive;
     return [a.multi ? '已验证多开' : a.family ? '可试独立档案' : '',
+      a.parallel && !a.multi ? '已观察到并行窗口' : '',
       a.accounts ? '账号窗口切换' : a.windows?.length || a.profiles?.some(p => p.running) ? '窗口切换' : '',
       a.quota ? '本机额度' : ''].filter(Boolean).join(' · ') || '仅启动';
   }
