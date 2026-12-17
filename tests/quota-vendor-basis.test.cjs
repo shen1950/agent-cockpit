@@ -67,13 +67,13 @@ sandbox.globalThis = sandbox;
 
 const code = [
   numvSrc, unitCnSrc, utxtSrc, diffSrc, unitPlanSrc, nfmtSrc, otherLeftsSrc,
-  quotaAggSrc, usedPctSrc, quotaGroupsSrc,
-  `module.exports = { quotaGroups, quotaAgg, usedPct, otherLefts };`,
+  quotaAggSrc, usedPctSrc, quotaGroupsSrc, extract('quotaPendingText'), extract('expText'),
+  `module.exports = { quotaGroups, quotaAgg, usedPct, otherLefts, quotaPendingText, expText };`,
 ].join('\n\n');
 
 vm.createContext(sandbox);
 vm.runInContext(code, sandbox, { filename: 'quota-basis.js' });
-const { quotaGroups, quotaAgg, otherLefts } = sandbox.module.exports;
+const { quotaGroups, quotaAgg, otherLefts, quotaPendingText, expText } = sandbox.module.exports;
 
 let pass = 0, fail = 0;
 function check(name, cond, extra) {
@@ -177,6 +177,13 @@ check('过期 261 不算已用', photon.items[0].used === 39 && photon.items[0].
 check('新包一分未用', photon.items[1].used === 0 && photon.items[1].left === 300);
 check('旧摊分不能冒充已用', photon.items[2].used === null && photon.items[2].left === null);
 check('未核包保留空值', photon.items[3].used === null && photon.items[4].used === null);
+
+check('仅统计有效包里待核的余额', quotaPendingText({
+  ...photon, items: [...photon.items, { expired: true, left: null }, { spec: true }],
+}) === ' · 2 笔余额待核');
+check('日期次日零点的光子今晚到期', expText(1, '光子', '2026-12-18 00:00') === '今晚到期');
+check('只给日期时不提前到期', expText(1, '光子', '2026-12-18') === '1 天后过期');
+check('其他单位保留原提示', expText(1, '积分', '2026-12-18 00:00') === '1 天后过期');
 
 // 非摊分笔（厂商真给了逐笔扣减）行为不变：仍允许 total−left 兜底
 const realCase = quotaGroups({

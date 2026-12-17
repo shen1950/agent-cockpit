@@ -65,7 +65,10 @@
         const dayOffset = dayNumber(end.date) - today;
         if (dayOffset < -1 || dayOffset > warnDays) return;
         const expired = end.date.getTime() <= now.getTime();
-        const left = number(item.left);
+        const unit = item.unit || quota.unit || 'credits';
+        const photon = unit === '光子';
+        const left = photon && item.left_alloc ? null : number(item.left);
+        const used = photon && item.left_alloc ? null : number(item.used);
         const voided = number(item.voided);
         // 缺少厂商 ID 时 iid 只是「档名:笔名」，多批同名奖励会共用它。
         const identity = item.resource_id || item.pid || [
@@ -78,20 +81,19 @@
         if (seen.has(key)) return;
         seen.add(key);
         const group = expiryGroup(dayOffset, expired);
-        const recomputed = number(item.total) != null && number(item.used) != null
-          ? Math.max(0, number(item.total) - number(item.used)) : null;
+        const recomputed = !photon && number(item.total) != null && used != null
+          ? Math.max(0, number(item.total) - used) : null;
         const known = expired ? (voided ?? left ?? recomputed) : (left ?? recomputed);
         const amount = known;
-        const unit = item.unit || quota.unit || 'credits';
         rows.push({
           key, altKey, appId: instance.app, app: names.get(instance.app) || instance.app,
           account: instance.name, type, label: item.label || '', resourceId: item.resource_id || '',
           group, dayOffset, expired, fresh: accountFresh && (accountSummary || !quota.detail_stale), summary,
-          status: expired ? (dayOffset === -1 ? '昨天已过期' : '今天已过期')
-            : dayOffset === 0 ? '今天将过期' : `${dayOffset} 天后过期`,
+          status: photon && dayOffset === 1 && end.clock === '00:00:00'
+            ? '今晚到期' : rowStatus(dayOffset, expired, false),
           expires: String(item.expires_on), expiresTime: end.date.getTime(),
           date: localDay(end.date), clock: end.clock, dateOnly: end.dateOnly,
-          used: number(item.used), total: number(item.total),
+          used, total: number(item.total),
           usageEstimated: !!(item.used_est || item.used_derived),
           amount, amountKind: expired ? (voided != null ? 'voided' : left != null ? 'snapshot'
             : recomputed != null ? 'estimated' : 'unknown')
@@ -260,11 +262,13 @@
           `${row.date.slice(5)} ${row.clock}`));
     }
     const value = n => n == null ? '—' : format(n);
+    const remaining = row.unit === '光子' && row.expired
+      ? (row.amountKind === 'voided' ? '过期作废 ' : '过期前剩余 ') : '剩余 ';
     return el('div', { class: 'expiry-usage' },
       el('span', { class: 'expiry-used' }, '已使用 ',
         el('span', { class: 'expiry-usednum' }, value(row.used)),
         el('span', { class: 'expiry-total' }, `/${value(row.total)}`), ` ${row.unit}`),
-      el('span', { class: 'expiry-remaining' }, '剩余 ', el('strong', {}, value(row.amount)), ` ${row.unit}`),
+      el('span', { class: 'expiry-remaining' }, remaining, el('strong', {}, value(row.amount)), ` ${row.unit}`),
       el('time', { class: 'expiry-when', title: row.dateOnly ? `${row.expires}（仅提供日期，按当日结束计算）` : row.expires,
         dateTime: `${row.date}T${row.clock}` }, `${row.date.slice(5)} ${row.clock}`));
   }

@@ -434,6 +434,23 @@ test('未过期额度显示真实已用/总量与待使用余额', () => {
   assert.equal(line.children[0].children.some(child => child?.tag === 'strong'), false, '已用数不加粗突出');
 });
 
+test('光子零点到期，作废分列，旧摊分不能当余额', () => {
+  const mod = api();
+  const data = state([item('carsi', '2026-11-23 00:00', { unit: '光子', total: 300, used: 39, left: 261 })]);
+  const [live] = mod.collect(data, now);
+  assert.equal(live.status, '今晚到期');
+  assert.equal(live.amount, 261);
+  const pack = data.instances[0].quota.groups[0].items[0];
+  Object.assign(pack, { voided: 261, left: 0 });
+  const [dead] = mod.collect(data, new Date(2026, 10, 23));
+  assert.deepEqual(mod.usageLine(dead, element).children.map(text),
+    ['已使用 39/300 光子', '过期作废 261 光子', '11-23 00:00:00']);
+  Object.assign(pack, { left_alloc: true, used: 300, voided: null });
+  const [old] = mod.collect(data, now);
+  assert.equal(old.amount, null);
+  assert.equal(old.used, null);
+});
+
 test('已过期额度斜杠前保留已用数，剩余取作废量而非清零的left', () => {
   const mod = api();
   const row = mod.collect(state([item('dead', '2026-11-21', { used: 59, total: 100, left: 0, voided: 41 })]), now)[0];

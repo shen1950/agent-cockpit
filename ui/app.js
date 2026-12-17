@@ -1124,7 +1124,7 @@ function renderHome(d, loading = false) {
   const signed = items.filter((x) => x.signed_today === true);
   const alerts = loading ? [] : expiryAlerts.visible().filter(row => !row.expired && row.fresh).map(row => ({
     app_id: row.appId, app: row.app, name: row.account, label: row.type,
-    days: row.dayOffset, left: row.amount, unit: row.unit,
+    days: row.dayOffset, expires: row.expires, left: row.amount, unit: row.unit,
   }));
   const urgent = alerts.filter((a) => (a.days ?? 999) <= 7);
   const job = d.alljob || null;
@@ -1197,7 +1197,7 @@ function renderHome(d, loading = false) {
           },
             el('span', { class: 'hrow-l' }, `${a.app} · ${a.name}${a.label ? ` · ${a.label}` : ''}`),
             el('span', { class: 'hrow-r' }, `剩 ${nfmt(a.left)}${a.unit ? ` ${utxt(a.unit)}` : ''}`),
-            el('span', { class: `hrow-x ${expCls(a.days, false)}` }, expText(a.days))))
+            el('span', { class: `hrow-x ${expCls(a.days, false)}` }, expText(a.days, a.unit, a.expires))))
         : [el('p', { class: 'qempty' }, loading ? '正在读取…' : '没有临期的积分。')])));
   const ccard = el('section', { class: 'panel' },
     el('header', { class: 'panelhead' }, el('h2', {}, '今日待领取'),
@@ -3258,8 +3258,16 @@ function expCls(days, stale) {
   if (days <= 30) return 'exp warn';
   return 'exp';
 }
-function expText(days) {
+function quotaPendingText(g) {
+  const photon = g.unit === '光子';
+  const missing = (g.items || []).filter((it) => it.left == null && (!photon || (!it.expired && !it.spec)));
+  if (!missing.length) return '';
+  return ` · ${missing.length} 笔${photon ? '余额待核' : '官方只给了获得数'}`;
+}
+
+function expText(days, unit, expires) {
   if (days == null) return '';
+  if (unit === '光子' && days === 1 && /[ T]00:00(?::00)?$/.test(expires)) return '今晚到期';
   return days < 0 ? '已过期' : days === 0 ? '今天到期' : `${days} 天后过期`;
 }
 /* 百分比额度（Antigravity）用的是周期重置时刻，不是"过期作废"：
@@ -3396,7 +3404,7 @@ function quotaBox(i) {
       : null)
     : (q.days_left != null || dl != null
       ? el('span', { class: expCls(q.stale ? null : (q.days_left != null ? q.days_left : dl), q.stale) },
-        expText(q.days_left != null ? q.days_left : dl)) : null);
+        expText(topDays, up.main, q.expires_on || groups.find((g) => g.days_left === topDays)?.expires)) : null);
   // 单位不止一种时，非主单位那几档的剩余直接并排写在大字这一行（`1,300 积分 · 39.63 元`）：
   // 只说"另 1 档不计入"她看不到到底还剩多少元
   const otherNodes = up.mixed && !a.pctMode ? otherLeftNodes(a, 'val', 'unit') : [];
@@ -3474,7 +3482,7 @@ function quotaBox(i) {
               class: expCls(g.days_left, q.stale),
               title: `${g.expires === EXP_NONE || g.expires === '无限期' ? '到期时间' : expiryLabel(g)} ${dtxt(g.expires)}${g.expired_count ? ` · 另有 ${g.expired_count} 笔已过期` : ''}`,
             }, g.expires === EXP_NONE || g.expires === '无限期'
-              ? g.expires : expText(g.days_left) || dtxt(g.expires))
+              ? g.expires : expText(g.days_left, gu, g.expires) || dtxt(g.expires))
             : null),
       sub.length ? el('div', { class: 'row sub' }, sub) : null,
       uPct != null ? el('div', { class: 'cbar', title: `已用 ${nfmt(g.used)} / 共 ${nfmt(g.total)} ${gu}（剩 ${nfmt(g.left)}）` },
@@ -4040,7 +4048,6 @@ function quotaPanel(i) {
     const gu = utxt(g.unit);
     // 百分比额度（Antigravity）：没有"笔"这个概念，但要显示每一档具体的重置时间
     const pctG = String(g.unit) === '%';
-    const noLeft = (g.items || []).filter((it) => it.left == null).length;
     // 到期话术：只有真给了日期才说"最近到期 / 下次刷新"，无限期和没给的说成"到期时间 …"
     const noEnd = !g.expires || g.expires === '—' || g.expires === EXP_NONE || g.expires === '无限期';
     const resetExp = pctG ? groupResetExp(g) : '';
@@ -4052,7 +4059,7 @@ function quotaPanel(i) {
         : el('span', { class: 'qgwhen' }, `重置时间 ${EXP_NONE}`))
       : (!noEnd
         ? el('span', { class: 'qgwhen' }, `${expiryLabel(g)} ${dtxt(g.expires)}`,
-          g.days_left != null ? el('em', { class: expCls(g.days_left, q.stale) }, expText(g.days_left)) : null)
+          g.days_left != null ? el('em', { class: expCls(g.days_left, q.stale) }, expText(g.days_left, gu, g.expires)) : null)
         : el('span', { class: 'qgwhen' }, `到期时间 ${g.expires || EXP_NONE}`));
     const foot = el('div', { class: 'qgfoot' },
       el('span', { class: 'qgcount' },
@@ -4061,7 +4068,7 @@ function quotaPanel(i) {
         // 看着像根本没在留档。这一句是"到期不会被平台删掉"的凭据。
         + (g.expired_count ? ` · 已过期 ${g.expired_count} 笔`
           : ' · 已过期 0 笔 · 到期后自动留档')
-        + (noLeft ? ` · ${noLeft} 笔官方只给了获得数` : '')),
+        + quotaPendingText(g)),
       (g.items || []).length
         ? btn('查看明细 ›', 'sm', () => openQuotaDetail(i, g),
           '这一档里的每一笔资源包，各自什么时候到期、用了多少')
@@ -4180,9 +4187,10 @@ function renderQuotaDetail() {
     // 已过期那一堆：剩余已经没有意义（官方作废了），要说的是"用掉多少、剩多少作废"
     sum.append([
       `${shown.length} 笔`,
-      official && g.total != null ? `共获得 ${nfmt(g.total)} ${gu}` : sumTotal != null ? `共获得 ${nfmt(sumTotal)} ${gu}` : '',
+      official && g.total != null ? `${gu === '光子' ? '累计发放' : '共获得'} ${nfmt(g.total)} ${gu}` : sumTotal != null ? `共获得 ${nfmt(sumTotal)} ${gu}` : '',
       official && g.used != null ? `用掉 ${nfmt(g.used)} ${gu}`
-        : sumUsed != null ? `${partialUsed || (deadTab && snapshots.length) ? '已记录用量' : '用掉'} ${nfmt(sumUsed)} ${gu}` : '',
+        : sumUsed != null && !(official && gu === '光子' && partialUsed)
+          ? `${partialUsed || (deadTab && snapshots.length) ? '已记录用量' : '用掉'} ${nfmt(sumUsed)} ${gu}` : '',
       sumVoided != null && deadTab ? `${settlements.length < summable.length ? '已知作废' : '过期作废'} ${nfmt(sumVoided)} ${gu}` : '',
       deadTab && snapshots.length ? `${snapshots.length} 笔仅有过期前记录` : '',
       official && g.left != null ? `官方余额 ${nfmt(g.left)} ${gu}${partialLeft ? `（${summable.length - lefts.length} 笔剩余待核）` : ''}`
@@ -4281,8 +4289,7 @@ function renderQuotaDetail() {
       el('div', { class: 'qimid' },
         expiryLine(it),
         it.days_left != null ? el('span', { class: expCls(it.days_left, stale) },
-          it.expired ? '已过期' : iu === '光子' && it.days_left === 1 && / 00:00$/.test(it.expires_on)
-            ? '今晚到期' : expText(it.days_left)) : null,
+          it.expired ? '已过期' : expText(it.days_left, iu, it.expires_on)) : null,
         it.expires_manual ? el('em', {
           class: 'qmanual-tag',
           title: it.expires_vendor ? `你自己改的（厂商原给 ${it.expires_vendor}）` : '这个截止日期是你自己填的',
