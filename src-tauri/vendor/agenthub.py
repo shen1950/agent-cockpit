@@ -10144,7 +10144,7 @@ def _bohrium_replay(items, debits, balance, now, can_settle):
     return settled
 
 
-def _bohrium_reconcile(groups, rows, upcoming, now):
+def _bohrium_reconcile(groups, rows, upcoming, now, *, zero_window_at=None):
     """先锚定官网逐包余额和唯一可归属的作废，再按发生时间核算。"""
     packs, spends, refunds, expiries = _bohrium_events(rows)
     plan = next((g for g in groups if g["name"] == "本月套餐光子"), None)
@@ -10195,8 +10195,17 @@ def _bohrium_reconcile(groups, rows, upcoming, now):
             ambiguous = True
             continue
         matched.add(rid)
-        p.update(left=amount, used=p["total"]-amount, detail="官方临期余额",
+        p.update(left=amount, used=p["total"]-amount, detail="官方临期余额", bohrium_basis="upcoming",
                  expires_on=end.strftime("%Y-%m-%d %H:%M"), expired=False)
+    # 耗尽的日包会从临期表消失。仅在完整空表和官方七日临期汇总同时归零，
+    # 且查汇总时已经到账、本次查询结束时仍有效时，才可确认耗尽。
+    if zero_window_at and not upcoming:
+        for p in items:
+            if "carsi" not in p["label"].lower() or p.get("expired"):
+                continue
+            start, end = _bohrium_time(p["granted_on"]), _bohrium_time(p["expires_on"])
+            if end and start <= zero_window_at <= now < end <= start + dt.timedelta(days=1):
+                p.update(left=0, used=p["total"], detail="临期余额归零", bohrium_basis="zero_window")
     # 过期记录没有原包编号，同一天有多个候选、合计超过发放额均不能硬配。
     voided = sum(n for _, n in expiries)
     unassigned = voided
@@ -10205,7 +10214,8 @@ def _bohrium_reconcile(groups, rows, upcoming, now):
         n = sum(v for d, v in expiries if d == day)
         if len(hits) == 1 and hits[0] in items and n <= hits[0]["total"] and id(hits[0]) not in matched:
             p = hits[0]
-            p.update(expired=True, left=0, used=p["total"]-n, voided=n, detail="按过期记录核算")
+            p.update(expired=True, left=0, used=p["total"]-n, voided=n, detail="按过期记录核算",
+                     bohrium_basis="expiry")
             unassigned -= n
     returned = sum(r["amount"] for r in refunds)
     spent = sum(r[1] for r in spends) - returned
@@ -10295,6 +10305,7 @@ def bohrium_credit(profile=None, live=True):
     if not live:
         return botanist_credit_offline(profile)
     info, e1 = _bohrium_req("/bohrapi/v1/account/info", jar)
+    quota_at = dt.datetime.now(_BOHRIUM_TZ).replace(tzinfo=None)
     quota, e2 = _bohrium_req("/platform-gateway/v1/benefits/quota/info", jar)
     member, e3 = _bohrium_req("/platform-gateway/v1/membership/info", jar)
     # 读不到的"空"必须是 None，不能是 {}：一个残留的旧关键字参数（或替身返回空字典）
@@ -10335,7 +10346,11 @@ def bohrium_credit(profile=None, live=True):
             pe.append("临期余额：" + err)
         try:
             now = dt.datetime.now(_BOHRIUM_TZ).replace(tzinfo=None)
-            packs, refunds = _bohrium_reconcile(groups, rows, upcoming, now)
+            zero_window = (not err and not e2 and not quota.get("extraExpireTime")
+                           and quota.get("extraExpire7DayAmount") in (0, "0")
+                           and quota.get("extraNextExpireAmount") in (0, "0"))
+            packs, refunds = _bohrium_reconcile(groups, rows, upcoming, now,
+                                               zero_window_at=quota_at if zero_window else None)
         except ValueError as exc:
             pe.append(str(exc))
     if pe:
@@ -10868,6 +10883,39 @@ def _exp_is_past(s, now):
     return False
 
 
+def _bohrium_daily_snapshot(rec, it, stamp):
+    """只延续有来源的同笔 CARSI 读数。旧版倒摊的 used/left 不能作为凭据。"""
+    if not it.get("resource_id") or "carsi" not in str(it.get("label")).lower():
+        return
+    if any(it.get(k) != rec.get(k) for k in ("resource_id", "granted_on", "expires_on", "total")):
+        rec.pop("bohrium_daily", None)
+    basis = it.get("bohrium_basis")
+    if basis in ("upcoming", "zero_window", "expiry"):
+        rec["bohrium_daily"] = dict(source=basis, used=it["used"], at=stamp)
+        return
+    saved = rec.get("bohrium_daily")
+    if not isinstance(saved, dict):
+        return
+    source, used = saved.get("source"), saved.get("used")
+    if (source not in ("upcoming", "zero_window", "expiry", "user")
+            or not isinstance(used, (int, float)) or not 0 <= used <= it["total"]):
+        return
+    if it.get("expired"):
+        # 作废明细可能迟到。临期时尚有余额只说明已用下限，不能把差额提前算作作废。
+        if it.get("used") is not None and source not in ("expiry", "user"):
+            return
+        final = source in ("expiry", "user") or used == it["total"]
+        it.update(used=used, left=0 if final else None, voided=it["total"]-used if final else None,
+                  detail="用户确认" if source == "user" else "过期前记录" if not final else "已核对")
+        if not final:
+            it.update(from_ledger=True, last_seen=saved.get("at"))
+    elif source in ("upcoming", "zero_window") and (it.get("used") is None or it.get("used_est")):
+        # 临期查询失败时不让残缺流水把已核实的用量回滚到零。
+        if it.get("used") is None or used > it["used"]:
+            it.update(used=used, left=it["total"]-used, detail="上次临期余额")
+            it.pop("used_est", None)
+
+
 def quota_ledger_merge(product, account, groups, now=None, led=None):
     """把这次读数并进台账，并把台账里这次没返回、且已过期的笔补回「已过期」。
 
@@ -10987,6 +11035,7 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
             #   明明花了 3,251，逐笔却全写 0（2026-11-26 用户截图实测）。
             # 玻尔旧版按总差额倒摊的数字没有逐笔依据，不能回填到新读数。
             if product == "bohrium":
+                _bohrium_daily_snapshot(rec, it, stamp)
                 for field in ("used", "left", "voided"):
                     rec.pop(field, None)
             u = it.get("used")
@@ -11109,6 +11158,16 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
         # 玻尔返回含过期记录的完整历史。旧版无编号快照、误记的消费不能补作发放。
         if product == "bohrium":
             g["items"] = items
+            usable = [it for it in items if not it.get("expired") and it.get("left") != 0]
+            if len(usable) != g.get("usable_count"):
+                g["usable_count"] = len(usable)
+                g["expires"] = min((it["expires_on"] for it in usable if it.get("expires_on")),
+                                   default=EXPIRY_UNKNOWN)
+            dead = [it for it in items if it.get("expired")]
+            if dead:
+                for field in ("used", "left"):
+                    g["expired_" + field] = (sum(it[field] for it in dead)
+                                             if all(it.get(field) is not None for it in dead) else None)
             out.append(g)
             continue
         for key, rec in list(packs.items()):

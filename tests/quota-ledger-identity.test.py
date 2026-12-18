@@ -9,21 +9,24 @@
 """
 import ast
 import datetime as dt
+import re
 import sys
 import time
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src-tauri" / "vendor" / "agenthub.py"
 NAMES = {"_trae_shape", "doubao_quota_overview", "_doubao_num", "_f", "_exp_is_past", "_pack_sig", "_pack_ident", "_quota_ledger_migrate",
-         "_pack_period_rolled", "_pack_archive_period",
+         "_pack_period_rolled", "_pack_archive_period", "_norm_pack_rid", "_bohrium_daily_snapshot", "_trae_seat_group",
          "quota_ledger_merge", "_ledger_item", "credit_groups"}
-ns = {"dt": dt, "_QUOTA_LEDGER_SEP": "\x1f", "EXPIRY_UNKNOWN": "未给出",
+ns = {"dt": dt, "re": re, "_QUOTA_LEDGER_SEP": "\x1f", "EXPIRY_UNKNOWN": "未给出",
       "QUOTA_LEDGER_VERSION": 2,
       "GROUP_ORDER": ["套餐基础积分", "平台奖励积分", "购买积分", "其他"],
       "TRAE_GROUP_ALIAS": {"签到奖励": "每日签到", "原速通次数兑换": "原速通次数兑换"}}
 tree = ast.parse(SRC.read_text(encoding="utf-8-sig"))
 for node in tree.body:
-    if isinstance(node, ast.FunctionDef) and node.name in NAMES:
+    if (isinstance(node, ast.FunctionDef) and node.name in NAMES
+            or isinstance(node, ast.Assign) and any(getattr(t, "id", "") in
+                {"_TRAE_RID_UID", "_DERIVED_LEFT_PRODUCTS", "BOHRIUM_QUOTA_UNIT"} for t in node.targets)):
         exec(compile(ast.Module(body=[node], type_ignores=[]), str(SRC), "exec"), ns)
 
 merge = ns["quota_ledger_merge"]

@@ -23,7 +23,7 @@ const ctx = vm.createContext({
   usageTrendPanel: () => null, stampTime: () => '2026-11-18', dtxt: s => String(s),
 });
 for (const name of ['nfmt', 'utxt', 'numv', 'unitPlan', 'scopeTag', 'quotaHasData', 'quotaRows',
-  'quotaGroups', 'quotaPct', 'usedPct', 'pctTxt', 'quotaAgg', 'quotaCaveat', 'expKey',
+  'quotaGroups', 'quotaPct', 'usedPct', 'pctTxt', 'quotaAgg', 'quotaCaveat', 'expKey', 'subscriptionLabel',
   'expCls', 'expText', 'quotaPendingText', 'expiryLabel', 'expiryLine', 'srcTxt', 'detailStamp', 'quotaPanel', 'renderQuotaDetail']) {
   const fn = source.match(new RegExp('^function ' + name + '\\([^]*?^}', 'm'));
   assert.ok(fn, `missing function ${name}`);
@@ -178,5 +178,12 @@ console.log('PASS: 逐笔用量未知时留空槽（不消失、也不宣称已�
   assert.equal(findClass(list, 'cbar')[1].children[0].attrs.style, 'width:25%');
   assert.match(sum.textContent, /估计用掉 52 光子 · 官方余额 498 光子/);
   assert.doesNotMatch(list.textContent, /按流水推算|已用 —/);
+  Object.assign(group.items[0], { expired: true, used: 300, left: 0, voided: 0 });
+  group.items.push({ expired: true, used: 300, left: 0, total: 300, voided: 0, expires_on: '2026-12-16 00:00' });
+  ctx.qdetail.tab = 'dead';
+  vm.runInContext('renderQuotaDetail()', ctx);
+  assert.match(sum.textContent, /共获得 900 光子 · 用掉 639 光子 · 过期作废 261 光子/);
+  assert.equal(findClass(list, 'cbar').filter(b => b.children[0].attrs.style === 'width:100%').length, 2);
+  assert.doesNotMatch(list.textContent, /已用 —/);
   console.log('PASS: 玻尔共用逐包进度条和简洁用量格式。');
 }

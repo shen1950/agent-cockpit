@@ -223,6 +223,70 @@ class BohriumQuotaTest(unittest.TestCase):
         self.assertEqual((by["6"]["used"], by["6"]["left"]), (0, 300))
         self.assertNotIn("5", by)
 
+    def daily_refresh(self, ledger, at, remaining=None, zero_at=None, void=None, account="sample", rid=3):
+        ns = self.ns
+        now = ns["_bohrium_time"](at)
+        rows = [_pack(300, "Carsi用户专属权益", "2026-12-17T00:22:02+08:00", "2026-12-18", rid),
+                _pack(2000, "长期", "2026-12-15 18:00:00", "2027-01-14", 2),
+                _pack(100, "消费", "2026-12-15 19:00:00", "", 4, 2)]
+        if void:
+            rows.append(_pack(void, "过期", "2026-12-18 00:18:00", "2026-12-18", 5, 3))
+        upcoming = [] if remaining is None else [
+            dict(createdTime="2026-12-17 00:22:02", expireTime="2026-12-18 00:00:00", remaining=remaining)]
+        extra = dict(name="额外光子", remaining=1800, official_pool=True, category="平台奖励积分", unit="光子")
+        ns["_bohrium_reconcile"]([extra], rows, upcoming, now, zero_window_at=ns["_bohrium_time"](zero_at))
+        groups = ns["credit_groups"](ns["credit_buckets"]({"vendorGroups": [extra]}), now=now)
+        g, = ns["quota_ledger_merge"]("bohrium", account, groups, now=now, led=ledger)
+        daily, other = g["items"]
+        self.assertEqual((other["used"], g["left"]), (100, 1800))
+        if daily["expired"]:
+            self.assertEqual(g["expired_used"], daily["used"])
+        return daily
+
+    def test_daily_disappears_before_midnight_and_stays_spent(self):
+        self.stub()
+        ledger = {"packs": {}}
+        refresh = self.daily_refresh
+        refresh(ledger, "2026-12-17 23:51:41", remaining=165)
+        # 临期页失败或汇总早于到账，不能当作耗尽，不能用流水推算的 0 覆盖 135。
+        for zero in (None, "2026-12-17 00:22:01"):
+            p = refresh(ledger, "2026-12-17 23:53:00", zero_at=zero)
+            self.assertEqual((p["used"], p["left"]), (135, 165))
+        p = refresh(ledger, "2026-12-17 23:59:15", zero_at="2026-12-17 23:59:10")
+        self.assertEqual((p["used"], p["left"]), (300, 0))
+        for at in ("2026-12-18 00:00:00", "2026-12-18 00:09:00"):
+            p = refresh(ledger, at)
+            self.assertEqual((p["used"], p["voided"], p["left"]), (300, 0, 0))
+        for kw in (dict(account="other"), dict(rid=99)):
+            self.assertIsNone(refresh(ledger, "2026-12-18 00:10:00", **kw)["used"])
+        p = refresh(ledger, "2026-12-18 00:18:10", void=5)
+        self.assertEqual((p["used"], p["voided"]), (295, 5))
+
+    def test_partial_daily_waits_for_late_expiry_and_does_not_fake_zero(self):
+        self.stub()
+        ledger = {"packs": {}}
+        self.daily_refresh(ledger, "2026-12-17 23:59:45", remaining=261)
+        for zero in ("2026-12-17 23:59:59", "2026-12-18 00:01:00"):
+            p = self.daily_refresh(ledger, "2026-12-18 00:01:10", zero_at=zero)
+            self.assertEqual((p["used"], p["voided"], p["from_ledger"]), (39, None, True))
+        p = self.daily_refresh(ledger, "2026-12-18 00:18:10", void=250)
+        self.assertEqual((p["used"], p["voided"]), (50, 250))
+        self.assertFalse(p.get("from_ledger"))
+
+    def test_confirmed_daily_is_specific_and_official_expiry_wins(self):
+        self.stub()
+        ledger = {"packs": {}}
+        p = self.daily_refresh(ledger, "2026-12-18 00:09:00")
+        self.assertIsNone(p["used"])
+        rec = next(x for x in ledger["packs"].values() if x["resource_id"] == "3")
+        rec["bohrium_daily"] = dict(source="user", used=300, at="2026-12-18 00:10:00")
+        p = self.daily_refresh(ledger, "2026-12-18 00:12:00")
+        self.assertEqual((p["used"], p["voided"], p["detail"]), (300, 0, "用户确认"))
+        p = self.daily_refresh(ledger, "2026-12-18 00:19:00", void=20)
+        self.assertEqual((p["used"], p["voided"]), (280, 20))
+        p = self.daily_refresh(ledger, "2026-12-18 00:20:00")
+        self.assertEqual((p["used"], p["voided"]), (280, 20))
+
     def test_verified_amounts_survive_unmatched_expiry_and_missing_spend(self):
         rows = [
             _pack(20000, "赠送", "2026-12-15 10:00:00", "2027-01-14", 1),
