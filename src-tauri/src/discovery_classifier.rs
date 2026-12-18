@@ -362,7 +362,7 @@ fn rank(kind: &str) -> u8 {
 
 /// 注册表 DisplayName 普遍自带版本号（"Coze 1.1.53"、"ZCode 4.2.0"），
 /// 版本一升名字就变。只剥**末尾那个纯数字点分**的词，别的一概不动。
-fn strip_version(name: &str) -> String {
+pub(super) fn strip_version(name: &str) -> String {
     let trimmed = name.trim();
     if let Some((head, tail)) = trimmed.rsplit_once(' ') {
         let tail = tail.trim_start_matches(['v', 'V']);

@@ -1155,11 +1155,12 @@ mod tests {
         for name in [
             "Qoder CN", "WorkBuddy", "千问办公", "DeepSeek Harness", "Marvis", "Xiaomi MiMo",
             // 2026-10-18 两家：只读账号的也登记在册，提示文案不能再把它们漏成"没通道"
-            // 2026-12-12 Coze 的显示名改成中文品牌名「扣子」，这份清单是现拼的，跟着变。
-            "Antigravity", "扣子",
+            "Antigravity",
         ] {
             assert!(s.contains(name), "清单里该有 {name}：{s}");
         }
+        let current = crate::registry::app_def("coze").unwrap().name;
+        assert!(s.split(" / ").any(|n| n == current), "应使用本机已核实的名称");
         // OpenCode 没接直读，不该出现在清单里
         assert!(!s.contains("OpenCode"), "没登记通道的不该进清单：{s}");
     }

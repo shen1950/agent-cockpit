@@ -1,6 +1,9 @@
 //! 能力策略只接受登记后的应用和本机设置。证据、分数、产品描述和外部规则不能授权。
 #[path = "adaptive_quota.rs"]
 mod meter;
+#[path = "adaptive_sources.rs"]
+mod sources;
+pub(crate) use sources::same_source_name;
 #[path = "adaptive_profiles.rs"]
 pub(crate) mod profiles;
 use crate::registry::{self, AppDef};

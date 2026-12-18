@@ -42,6 +42,7 @@ fn real_blind_capabilities() {
     );
     let snap = crate::procs::snapshot_fresh();
     let mut counts = [0usize; 12];
+    let mut totals = [0usize; 6];
     let mut seen = HashSet::new();
     for target in reference.values().filter(|p| p.is_agent()) {
         let exe = Path::new(&target.path);
@@ -55,6 +56,14 @@ fn real_blind_capabilities() {
                 c.executable && c.status != "excluded" && same_path(Path::new(&c.path), exe)
             })
             .max_by_key(|c| (c.inferred, c.entry_key.is_empty(), c.suggested));
+        if best.is_none() {
+            println!(
+                "unmatched {} file={:?} safe={}",
+                target.id,
+                exe.file_name(),
+                exe.is_file()
+            );
+        }
         let hit = best.is_some_and(|c| c.inferred);
         let suggested = best.is_some_and(|c| c.suggested);
         let label = exe.file_stem().unwrap().to_string_lossy().into_owned();
@@ -77,10 +86,51 @@ fn real_blind_capabilities() {
             !same_path(p, exe)
                 && p.file_stem()
                     .zip(exe.file_stem())
-                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                    .is_some_and(|(a, b)| crate::agent_capabilities::same_source_name(a, b))
         });
+        if !unique {
+            let aliases: std::collections::BTreeSet<_> = store
+                .traces
+                .iter()
+                .filter(|t| t.executable)
+                .filter_map(|t| Path::new(&t.path).file_stem())
+                .filter(|stem| {
+                    crate::agent_capabilities::same_source_name(stem, exe.file_stem().unwrap())
+                })
+                .collect();
+            println!("ambiguous {} {:?}", target.id, aliases);
+        }
         // Run the generic engine even for programs that would need manual admission.
-        let a = profiles::blind_overview(&app, exe, direct, &snap, unique).unwrap_or(Value::Null);
+        let a = profiles::blind_overview(
+            &app,
+            exe,
+            direct,
+            &snap,
+            unique,
+            &reg::other_profile_claims(&target.id),
+        )
+        .unwrap_or(Value::Null);
+        let src = &a["sources"];
+        if src["deferred"] == true {
+            println!("deferred {}", target.id);
+        }
+        let profile = src["profile"] == true;
+        let record = src["records"].as_array().is_some_and(|v| !v.is_empty());
+        let plans = src["plan_schema"] == true;
+        for (n, b) in totals.iter_mut().zip([
+            profile,
+            record,
+            plans,
+            hit && record,
+            profile || record,
+            src["files"].as_u64().unwrap_or(0) > 0,
+        ]) {
+            *n += usize::from(b);
+        }
+        println!(
+            "source {} unique={} profile={} records={} plans={}",
+            target.id, unique, profile, src["records"], plans
+        );
         let windows = a["windows"].as_array().map_or(0, Vec::len);
         let multi = a["multi"] == true;
         let accounts = a["accounts"] == true;
@@ -123,6 +173,9 @@ fn real_blind_capabilities() {
             fresh
         );
     }
+    println!(
+        "source totals profile/record/plan_schema/auto_record/either/snapshot_files={totals:?}"
+    );
     assert!(counts[0] > 0);
     println!(
         "blind totals n/auto/trial/windows/multi/accounts/fresh/auto_trial/auto_windows/auto_multi/auto_accounts/auto_fresh={counts:?} traces={}",

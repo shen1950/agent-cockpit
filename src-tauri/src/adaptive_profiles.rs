@@ -3,6 +3,7 @@
 #[path = "observed_windows.rs"]
 mod observed;
 use super::meter::{self, safe_path, Meter};
+use super::sources::{self, Sources};
 use crate::{
     procs,
     procs::profile_windows::same_path,
@@ -242,59 +243,78 @@ fn available_root(cfg: &Value, app_key: &str, p: &Path) -> bool {
     if !safe_path(p) || !p.is_dir() || p.parent().is_none() || same_path(p, &reg::home()) {
         return false;
     }
+    unclaimed(cfg, app_key, p)
+}
+fn unclaimed(cfg: &Value, app_key: &str, p: &Path) -> bool {
+    permitted(cfg, app_key, p, &reg::claimed_profile_dirs())
+}
+fn permitted(
+    cfg: &Value,
+    app_key: &str,
+    p: &Path,
+    claims: &std::collections::HashSet<String>,
+) -> bool {
+    let Some(apps) = root() else { return false };
+    let Some(base) = apps.parent() else {
+        return false;
+    };
+    let relocated = base.parent().filter(|_| {
+        base.file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".agent-cockpit"))
+    });
+    let home = reg::home();
+    let overlaps = |owner: &Path| {
+        same_path(p, owner)
+            || procs::profile_windows::under_root(p, owner)
+            || procs::profile_windows::under_root(owner, p)
+    };
+    // A registered home dot directory may have a second spelling beside
+    // the trusted relocated data root. Guard both even if the link is offline.
+    let conflicts = |owner: &Path| {
+        overlaps(owner)
+            || relocated.is_some_and(|physical| {
+                if !procs::profile_windows::under_root(owner, &home) {
+                    return false;
+                }
+                let tail: PathBuf = owner.components().skip(home.components().count()).collect();
+                tail.components()
+                    .next()
+                    .is_some_and(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+                    && overlaps(&physical.join(tail))
+            })
+    };
     if cfg["adaptive_quota_roots"].as_object().is_some_and(|m| {
         m.iter()
-            .any(|(k, v)| k != app_key && v.as_str().is_some_and(|s| same_path(p, Path::new(s))))
+            .any(|(k, v)| k != app_key && v.as_str().is_some_and(|s| conflicts(Path::new(s))))
     }) {
         return false;
     }
-    let Some(apps) = root() else { return false };
-    if apps
-        .parent()
-        .is_some_and(|b| same_path(p, b) || procs::profile_windows::under_root(p, b))
-    {
+    if conflicts(base) {
         return false;
     }
-    !reg::claimed_profile_dirs().iter().any(|dir| {
+    !claims.iter().any(|dir| {
         let owner = Path::new(dir);
-        same_path(p, owner) || procs::profile_windows::under_root(p, owner)
+        conflicts(owner)
     })
 }
-fn default_meter(app: &AppDef, exe: &Path, cfg: &Value) -> Option<Meter> {
-    // Only a dedicated local client may own a same-stem data directory. No fuzzy
-    // prefix, home dot directory, launch arguments, configuration or token files.
+// A historical account record never supplies the identity of the meter.
+fn default_meter(app: &AppDef, exe: &Path, sources: &Sources) -> Option<Meter> {
     let stem = exe.file_stem()?.to_str()?;
-    if stem.chars().count() < 3 || !valid_name(stem) || stem.starts_with('.') || !dedicated(exe) {
+    if !dedicated(exe)
+        || !valid_name(stem)
+        || stem.chars().count() < 3
+        || stem.starts_with('.')
+        || crate::discover::norm(&app.name) != crate::discover::norm(stem)
+    {
         return None;
     }
-    if crate::discover::norm(&app.name) != crate::discover::norm(stem) {
-        return None;
-    }
-    automatic_snapshot(stem, |p| {
-        available_root(cfg, &quota_key(app, exe), p) && crate::inventory::unique_stem(app, exe)
-    })
-}
-fn automatic_snapshot(stem: &str, owner: impl Fn(&Path) -> bool) -> Option<Meter> {
-    let mut candidates = ["APPDATA", "LOCALAPPDATA"]
-        .iter()
-        .filter_map(|k| std::env::var_os(k))
-        .map(|p| PathBuf::from(p).join(stem))
-        .filter(|p| safe_path(p) && p.is_dir())
-        .filter(|p| meter::has_snapshot(p));
-    let first = candidates.next()?;
-    if candidates.next().is_some() {
-        return None;
-    }
-    if !owner(&first) {
-        return None;
-    }
-    meter::read(&first)
+    meter::read(sources.snapshot.as_deref()?)
 }
 
 fn quota_key(app: &AppDef, exe: &Path) -> String {
     format!("app-{}", namespace(app, exe))
 }
-fn select_meter(app: &AppDef, exe: &Path, cfg: &Value) -> (bool, Option<Meter>) {
+fn select_meter(app: &AppDef, exe: &Path, cfg: &Value, sources: &Sources) -> (bool, Option<Meter>) {
     let key = quota_key(app, exe);
     if let Some(dir) = cfg["adaptive_quota_roots"].get(&key) {
         return (
@@ -305,7 +325,7 @@ fn select_meter(app: &AppDef, exe: &Path, cfg: &Value) -> (bool, Option<Meter>) 
                 .and_then(meter::read),
         );
     }
-    (false, default_meter(app, exe, cfg))
+    (false, default_meter(app, exe, sources))
 }
 
 fn bind_meter(app: &AppDef, exe: &Path, bind: bool) -> Result<String, String> {
@@ -313,7 +333,7 @@ fn bind_meter(app: &AppDef, exe: &Path, bind: bool) -> Result<String, String> {
     // The IPC payload has no field for paths, commands, environment or credentials.
     let key = quota_key(app, exe);
     let path = if bind {
-        let (ok,path)=crate::space::pick_folder_for("", "请选择这个程序自己的额度目录。驾驶舱将持续读取该目录中的 quota.json、credits.json、usage.json 或 rate_limits.json。");
+        let (ok,path)=crate::space::pick_folder_for("", "请选择这个程序自己的额度目录，只保留一份额度快照。驾驶舱也会检查常见子目录，不读取登录凭据。");
         if !ok {
             return Err("已取消选择，没有更改额度来源".into());
         }
@@ -428,26 +448,28 @@ pub(crate) fn blind_overview(
     direct: bool,
     snap: &HashMap<u32, procs::ProcInfo>,
     unique: bool,
+    claims: &std::collections::HashSet<String>,
 ) -> Option<Value> {
-    inspect(app, exe, direct, snap, || {
-        let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let matching = crate::discover::norm(&app.name) == crate::discover::norm(stem);
-        (
-            false,
-            if matching
-                && unique
-                && valid_name(stem)
-                && stem.chars().count() >= 3
-                && !stem.starts_with('.')
-            {
-                automatic_snapshot(stem, |p| {
-                    available_root(&reg::load_config(), &quota_key(app, exe), p)
-                })
+    let cfg = reg::load_config();
+    let key = quota_key(app, exe);
+    let allowed = |p: &Path| permitted(&cfg, &key, p, claims);
+    inspect(
+        app,
+        exe,
+        direct,
+        snap,
+        || {
+            if unique {
+                sources::discover(exe, allowed)
             } else {
-                None
-            },
-        )
-    })
+                Sources {
+                    ambiguous: true,
+                    ..Default::default()
+                }
+            }
+        },
+        |sources| (false, default_meter(app, exe, sources)),
+    )
 }
 
 pub(crate) fn overview(
@@ -457,14 +479,32 @@ pub(crate) fn overview(
     cfg: &Value,
     snap: &HashMap<u32, procs::ProcInfo>,
 ) -> Option<Value> {
-    inspect(app, exe, direct, snap, || select_meter(app, exe, cfg))
+    inspect(
+        app,
+        exe,
+        direct,
+        snap,
+        || {
+            if !crate::inventory::unique_stem(app, exe) {
+                return Sources {
+                    ambiguous: true,
+                    ..Default::default()
+                };
+            }
+            let key = quota_key(app, exe);
+            let claims = reg::claimed_profile_dirs();
+            sources::discover(exe, |p| permitted(cfg, &key, p, &claims))
+        },
+        |sources| select_meter(app, exe, cfg, sources),
+    )
 }
 fn inspect(
     app: &AppDef,
     exe: &Path,
     direct: bool,
     snap: &HashMap<u32, procs::ProcInfo>,
-    meter: impl FnOnce() -> (bool, Option<Meter>),
+    sources: impl FnOnce() -> Sources,
+    meter: impl FnOnce(&Sources) -> (bool, Option<Meter>),
 ) -> Option<Value> {
     let windows: Vec<_> = observed_windows(exe, direct, snap)
         .into_iter()
@@ -474,7 +514,14 @@ fn inspect(
         return (!windows.is_empty()).then(||json!({"windows":windows,"direct":false,"profiles":[],"multi":false,"accounts":false,"quota":false,"parallel":windows.len()>1}));
     }
     let support = if direct { family(exe) } else { None };
-    let (bound, default) = if direct { meter() } else { (false, None) };
+    // Advisory storage evidence needs a unique dedicated executable,
+    // independent of whether it is safe to replace the original launch flags.
+    let sources = sources();
+    let (bound, default) = if direct {
+        meter(&sources)
+    } else {
+        (false, None)
+    };
     let group = format!("auto-{}", namespace(app, exe));
     let parent = root().map(|p| p.join(group));
     let current = if direct { live(exe, snap) } else { vec![] };
@@ -486,7 +533,7 @@ fn inspect(
     let quota = default.as_ref().is_some_and(|m| !m.stale)
         || profiles.iter().any(|v| v["meter"]["stale"] == false);
     Some(
-        json!({"bound":bound,"family":support,"binding":binding(app,exe).ok(),"profiles":profiles,"windows":windows,"default_meter":default,
+        json!({"sources":sources,"bound":bound,"family":support,"binding":binding(app,exe).ok(),"profiles":profiles,"windows":windows,"default_meter":default,
         "parallel":windows.len()>1,"multi":multi,"accounts":accounts,"quota":quota,"direct":direct}),
     )
 }
@@ -807,10 +854,45 @@ mod tests {
         let app = fake(&exe);
         let mut cfg = json!({});
         cfg["adaptive_quota_roots"][quota_key(&app, &exe)] = json!(b);
-        assert_eq!(select_meter(&app, &exe, &cfg).1.unwrap().left, 2.);
+        assert_eq!(
+            select_meter(&app, &exe, &cfg, &Sources::default())
+                .1
+                .unwrap()
+                .left,
+            2.
+        );
         assert!(!available_root(&cfg, "different-client", &b));
+        assert!(!available_root(&cfg, "different-client", root));
+        assert!(!permitted(
+            &cfg,
+            "different-client",
+            &b.join("billing"),
+            &Default::default()
+        ));
+        if let Some(base) = super::root()
+            .and_then(|d| d.parent().map(Path::to_owned))
+            .filter(|b| {
+                b.file_name()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(".agent-cockpit"))
+            })
+        {
+            let claims = std::collections::HashSet::from([reg::home()
+                .join(".moonrise")
+                .to_string_lossy()
+                .into_owned()]);
+            let alternate = base.parent().unwrap().join(".moonrise/billing");
+            assert!(!permitted(&cfg, "client", &alternate, &claims));
+            let nested = reg::home().join(".local/share/moonrise");
+            let claims = std::collections::HashSet::from([crate::discover::norm_path(
+                &nested.to_string_lossy(),
+            )]);
+            let alternate = base.parent().unwrap().join(".local/share/moonrise/billing");
+            assert!(!permitted(&cfg, "client", &alternate, &claims));
+        }
         fs::remove_file(b.join("quota.json")).unwrap();
-        assert!(select_meter(&app, &exe, &cfg).1.is_none());
+        assert!(select_meter(&app, &exe, &cfg, &Sources::default())
+            .1
+            .is_none());
         assert!(rows(root, &live).0[1]["meter"].is_null());
     }
 }

@@ -147,3 +147,19 @@ test('两个已有窗口不能证明已验证多开、换号或可以新建档�
   assert.match(body,/已有窗口 · PID 34/);
   assert.doesNotMatch(body+ctx.capabilityLabel(app),/已验证多开|新建独立档案|选择额度目录|账号窗口切换/);
 });
+
+test('本机配置、历史快照和订阅表分别提示，不授予操作能力',()=>{
+  const app={id:'auto-inventory-sample',name:'Example',installed:true,
+    adaptive:{direct:false,profiles:[],windows:[],sources:{profile:true,records:[]}}};
+  assert.match(text(ctx.launchToolPanel(app,{})),/找到客户端配置，尚未确认账号/);
+  app.adaptive.sources={records:['sync','database','snapshot','private'],plan_schema:true,deferred:true};
+  const body=text(ctx.launchToolPanel(app,{}));
+  assert.match(body,/账号快照、上次同步记录、账号档案表/);
+  assert.match(body,/尚未找到可核实的剩余额度/);
+  assert.match(body,/跳过这次读取/);
+  app.adaptive.sources={files:2,ambiguous:true};
+  assert.match(text(ctx.launchToolPanel(app,{})),/找到多份额度快照/);
+  assert.match(text(ctx.launchToolPanel(app,{})),/暂停自动关联/);
+  assert.doesNotMatch(body,/private|新建独立档案|切到此窗口/);
+  assert.doesNotMatch(ctx.capabilityLabel(app),/账号窗口切换|本机额度/);
+});

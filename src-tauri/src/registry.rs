@@ -240,10 +240,7 @@ pub fn apps() -> Vec<AppDef> {
         // 且 userData 在 {APPDATA}\Coze。登录态读得到（分区 localStorage 里的 userId），
         // 没有余额接口——照 MiMo 的规矩只出账号，见 local_quota::LOCAL_STORES 注释。
         // isolatable=false：没实测 --user-data-dir 对这个壳生不生效，按规矩先收 false。
-        // 显示名用中文品牌名「扣子」（2026-12-12 用户要求）：注册表 DisplayName 是
-        // "Coze 1.1.53"，快捷方式是「扣子」，两者指向同一个 Coze.exe。分类器现在按
-        // **产品身份**归并（见 discovery_classifier::classify），卡片显示名取这里的规范名，
-        // 于是版本号不再进卡片、中文名也不会被英文名顶掉。
+        // 保留旧名供旧版快捷方式修复。界面在安装记录与已绑定或唯一的快捷方式一致时跟随本机品牌名。
         curated("coze", "扣子", "electron",
             &["{LOCALAPPDATA}/Programs/Coze/Coze.exe",
               "{PROGRAMFILES}/Coze/Coze.exe"], "",
@@ -736,7 +733,9 @@ pub fn all_apps_raw() -> Vec<AppDef> {
 /// 真正合并三份清单的本体。走 `appcache` 的短时缓存——直接调它会绕过缓存。
 pub fn all_apps_raw_uncached() -> Vec<AppDef> {
     let extra: Vec<AppDef> = custom_apps().into_iter().chain(discovered()).collect();
-    merge_extra_apps(apps(), extra, &|a| resolve_exe(a).is_some())
+    let mut merged = merge_extra_apps(apps(), extra, &|a| resolve_exe(a).is_some());
+    crate::inventory::refresh_labels(&mut merged);
+    merged
 }
 
 /// 内置条目 + 手动/自动条目合并。`installed` 决定内置条目有没有资格按 exe 名去重：
@@ -790,8 +789,18 @@ fn merge_extra_apps(
 /// 自动发现猜目录时必须避开：抢了**别人**的默认目录，之后「沿用本机原有档案」
 /// 会把别人的真档案整个搬走 —— WorkBuddy AI 误认 `.workbuddy` 就这么出过一次事。
 pub fn claimed_profile_dirs() -> std::collections::HashSet<String> {
+    profile_claims(apps().into_iter().chain(custom_apps()))
+}
+
+#[cfg(test)]
+pub(crate) fn other_profile_claims(id: &str) -> std::collections::HashSet<String> {
+    // The live audit simulates removing only the reference product's registration.
+    profile_claims(apps().into_iter().chain(custom_apps()).filter(|a| a.id != id))
+}
+
+fn profile_claims(entries: impl Iterator<Item = AppDef>) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
-    for a in apps().into_iter().chain(custom_apps()) {
+    for a in entries {
         if let Some(spec) = a.profile.as_deref() {
             for one in spec.split('|').map(str::trim).filter(|s| !s.is_empty()) {
                 out.insert(path_key(&one_profile(one).to_string_lossy()));

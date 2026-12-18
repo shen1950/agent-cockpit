@@ -118,6 +118,13 @@ function adaptivePanel(app) {
     el('div', {}, el('div', { class: 'lab' }, name), desc),
     el('div', { class: 'launch-actions' }, ...actions));
   const note = t => el('div', { class: 'sub' }, t);
+  const sources = a.sources || {};
+  const records = [
+    ['snapshot', '账号快照'], ['sync', '上次同步记录'], ['database', '账号档案表'],
+  ].filter(([key]) => sources.records?.includes(key)).map(([, label]) => label);
+  const evidence = records.length
+    ? '找到' + records.join('、') + '。仅能确认本机保存过账号记录，当前登录请在客户端核对。'
+    : sources.profile ? '找到客户端配置，尚未确认账号。' : '';
   const profiles = (a.profiles || []).map(p => item(p.name,
     el('div', {}, note(p.running ? (p.initialized ? '独立窗口运行中' : '档案尚未验证') : '未检测到窗口'), adaptiveMeter(p.meter)),
     p.running ? btn('切到此窗口', 'sm', () => run('adaptive_switch', { ...extra, name: p.name }))
@@ -131,12 +138,18 @@ function adaptivePanel(app) {
     a.parallel && !a.multi ? note('检测到多个主进程各有可见窗口。尚未验证驾驶舱能否另开档案。') : null,
     a.accounts ? note('独立档案的本机额度记录显示不同账号。切换窗口不会替换默认登录。')
       : note('独立窗口可能共用登录，实际账号以客户端内显示为准。'),
+    evidence ? note(evidence) : null,
+    sources.ambiguous ? note('有同名或相近的安装入口，已暂停自动关联档案和额度。') : null,
+    !a.bound && sources.files > 1 ? note('找到多份额度快照，无法自动选择。') : null,
+    !a.bound && sources.files === 1 && !a.default_meter ? note('找到一份额度文件，尚无法确认归属或有效余额。') : null,
+    sources.deferred ? note('本机数据库可能正在更新，已跳过这次读取。') : null,
+    sources.plan_schema && !a.quota ? note('发现订阅表，尚未找到可核实的剩余额度。') : null,
     ...profiles, ...windows,
     a.family ? el('div', { class: 'launch-actions' }, btn('新建独立档案', 'sm', () => launch())) : null,
     a.direct ? item(a.bound ? '指定目录的本机额度' : '默认客户端的本机额度',
-      el('div', {}, adaptiveMeter(a.default_meter), note('仅读取本地额度快照，不分摊给其他档案。')),
+      el('div', {}, adaptiveMeter(a.default_meter), note('仅读取本地额度快照。多个来源冲突时，请选择只含一份快照的目录。')),
       btn('刷新读数', 'sm', () => load()),
-      btn('选择额度目录', 'sm', () => run('adaptive_bind', extra), '选择包含 quota.json、usage.json、credits.json 或 rate_limits.json 的目录'),
+      btn('选择额度目录', 'sm', () => run('adaptive_bind', extra), '选择只含一份额度快照的目录。也会检查常见子目录，不读取登录凭据。'),
       a.bound ? btn('恢复自动查找', 'sm', () => run('adaptive_unbind', extra)) : null) : null);
 }
 

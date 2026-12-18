@@ -103,6 +103,57 @@ fn compare(previous: Option<&Products>, current: &Products, repaired: &HashSet<S
     report
 }
 
+// 软件改名不改变登记 ID、适配、账号目录、快捷方式或匹配依据。
+// 专用程序的无参数快捷方式和安装记录一致时更新展示名，不改启动入口。
+fn installed_label(store: &DiscoveryStore, id: &str, exe: &Path) -> Option<String> {
+    let matches = |t: &&ProgramTrace| t.executable
+        && crate::procs::profile_windows::same_path(Path::new(&t.path), exe);
+    let launch = if let Some(bound) = store.launchers.get(id) {
+        bound
+    } else {
+        let mut links = store.traces.iter().filter(matches).filter(|t| t.source == "shortcut");
+        let only = links.next()?;
+        if links.any(|t| !t.launch.eq_ignore_ascii_case(&only.launch)) { return None; }
+        &only.launch
+    };
+    if id.starts_with("custom-") || id.starts_with("auto-") || !valid_shortcut(launch)
+        || classifier::generic_exe(&exe.to_string_lossy())
+        || store.launcher_keys.get(id).is_some_and(|k| !k.is_empty()) {
+        return None;
+    }
+    let label = Path::new(launch).file_stem()?.to_str()?.trim();
+    if label.is_empty() || label.chars().count() > 64 || label.chars().any(char::is_control)
+        || classifier::maintenance_entry(label, &exe.to_string_lossy()) {
+        return None;
+    }
+    let link = store.traces.iter().filter(matches).find(|t| t.source == "shortcut"
+        && t.launch.eq_ignore_ascii_case(launch) && t.name.trim() == label
+        && t.entry_key.is_empty() && !t.publisher.trim().is_empty())?;
+    let mut confirmed = false;
+    for t in store.traces.iter().filter(matches) {
+        if !t.entry_key.is_empty() { return None; }
+        if t.source == "registry" || t.source == "shortcut" {
+            if !t.publisher.eq_ignore_ascii_case(&link.publisher)
+                || classifier::strip_version(&t.name) != label { return None; }
+            confirmed |= t.source == "registry";
+        }
+    }
+    confirmed.then(|| label.to_owned())
+}
+
+pub(crate) fn refresh_labels(apps: &mut [AppDef]) {
+    // Only read the cached inventory after product resolution and deduplication.
+    with_cached_store(false, |store| {
+        for app in apps.iter_mut().filter(|a| !a.discovered && !a.id.starts_with("custom-")) {
+            if let Some(name) = reg::resolve_exe(app)
+                .and_then(|exe| installed_label(store, &app.id, &exe)) {
+                app.name = name;
+            }
+        }
+        true
+    });
+}
+
 // 与侧栏共用解析和去重逻辑。已隐藏的产品仍计入，但标明其状态。
 fn installed_products(store: &DiscoveryStore) -> Products {
     let hidden = reg::hidden();
@@ -113,7 +164,7 @@ fn installed_products(store: &DiscoveryStore) -> Products {
             !valid_package_entry(entry) && !valid_shortcut(entry)) { return None; }
         let product = Product { hidden: hidden.contains(&app.id), id: app.id.clone(),
             extension_verified: app.id == "github-copilot" && reg::has_copilot(&path),
-            name: app.name, path: path.to_string_lossy().into_owned() };
+            name: installed_label(store, &app.id, &path).unwrap_or(app.name), path: path.to_string_lossy().into_owned() };
         Some((app.id, product))
     }).collect()
 }
@@ -273,7 +324,16 @@ fn classify_store(store: &DiscoveryStore, rules: &RuleSet) -> Vec<Candidate> {
     }
     let legacy = reg::discovered();
     restore_launchers(store,&known,&legacy,&mut candidates);
+    refresh_candidate_labels(store, &mut candidates);
     candidates
+}
+
+fn refresh_candidate_labels(store: &DiscoveryStore, candidates: &mut [Candidate]) {
+    for c in candidates {
+        if let Some(label) = c.known_id.as_deref().and_then(|id| installed_label(store,id,Path::new(&c.path))) {
+            c.name = label;
+        }
+    }
 }
 
 fn restore_launchers(store:&DiscoveryStore, known:&[KnownProduct], legacy:&[AppDef], candidates:&mut [Candidate]) {
@@ -478,7 +538,7 @@ fn direct_from_store(s:&DiscoveryStore,app:&AppDef,exe:&Path)->bool{
 
 pub(crate) fn unique_stem(app:&AppDef,exe:&Path)->bool{
     let Some(stem)=exe.file_stem() else{return false;};
-    let same=|p:&Path|p.file_stem().is_some_and(|s|s.eq_ignore_ascii_case(stem));
+    let same=|p:&Path|p.file_stem().is_some_and(|s|crate::agent_capabilities::same_source_name(s, stem));
     if reg::all_apps_raw().iter().any(|a|a.id!=app.id &&
         a.exes.iter().any(|x|same(Path::new(x)))) {return false;}
     cached_entry_check(app,|data| !data.traces.iter().filter(|t|t.executable).any(|t|{
@@ -493,10 +553,13 @@ pub(crate) fn cached_direct_entry(app:&AppDef,exe:&Path)->bool{
     cached_entry_check(app, |s| direct_from_store(s,app,exe))
 }
 fn cached_entry_check(app:&AppDef, check:impl FnOnce(&DiscoveryStore)->bool)->bool{
+    with_cached_store(app.adaptive && !app.discovered,check)
+}
+fn with_cached_store(manual:bool,check:impl FnOnce(&DiscoveryStore)->bool)->bool{
     type Cached = (PathBuf,std::time::SystemTime,u64,DiscoveryStore);
     static CACHE:Mutex<Option<Cached>>=Mutex::new(None);
     let path=state_file();
-    let Ok(meta)=fs::metadata(&path) else{return app.adaptive && !app.discovered && !path.exists()};
+    let Ok(meta)=fs::metadata(&path) else{return manual && !path.exists()};
     let Ok(ts)=meta.modified() else{return false};
     let mut cache=CACHE.lock().unwrap_or_else(|e|e.into_inner());
     if !cache.as_ref().is_some_and(|(p,t,n,_)|*p==path && *t==ts && *n==meta.len()){
@@ -547,10 +610,11 @@ pub fn scan() -> Value {
     discard_wrong_hosts(&mut store);
     store.probe_error.clear();
     // 仅在旧绑定的多项证据一致时修复更名后的无参数专用入口。
-    let candidates = classify_store(&store, &rules);
+    let mut candidates = classify_store(&store, &rules);
     let repaired = match sync_candidates(&mut store, &candidates) {
         Ok(ids) => ids, Err(e) => return json!({"ok":false,"msg":format!("收录未完成，请重试。{e}")}),
     };
+    if !repaired.is_empty() { refresh_candidate_labels(&store, &mut candidates); }
     let products = installed_products(&store);
     let mut report = compare(store.products.as_ref(), &products, &repaired);
     separate_reclassified(&mut report, &candidates);
@@ -755,6 +819,24 @@ mod tests {
         assert_eq!(cards[0].launch,shortcut.launch);
         let eligible = |s: &DiscoveryStore| can_rebind(s,&app,Some(&exe),&cards[0]);
         assert!(eligible(&store));
+        assert!(installed_label(&store,"coze",&exe).is_none());
+        let mut repaired = DiscoveryStore { traces:store.traces.clone(), ..Default::default() };
+        assert_eq!(installed_label(&repaired,"coze",&exe).as_deref(),Some("TRAE轻量版"));
+        assert!(repaired.launchers.is_empty());
+        repaired.launchers.insert("coze".into(),shortcut.launch.clone());
+        let mut immediate = classify_store(&store, &RuleSet::default());
+        refresh_candidate_labels(&repaired,&mut immediate);
+        assert_eq!(immediate[0].name,"TRAE轻量版");
+        assert_eq!(installed_label(&repaired,"coze",&exe).as_deref(),Some("TRAE轻量版"));
+        let after = classify_store(&repaired,&RuleSet::default());
+        assert_eq!(after.len(),1);
+        assert_eq!(after[0].known_id.as_deref(),Some("coze"));
+        assert_eq!(after[0].name,"TRAE轻量版");
+        assert_eq!(after[0].id,cards[0].id);
+        repaired.traces[0].publisher = "Unrelated".into();
+        assert!(installed_label(&repaired,"coze",&exe).is_none());
+        repaired.traces.remove(0);
+        assert!(installed_label(&repaired,"coze",&exe).is_none());
         assert!(!can_rebind(&store,&app,None,&cards[0]));
         store.launcher_keys.insert("coze".into(),"original-args".into());
         assert!(!eligible(&store));
@@ -876,6 +958,13 @@ mod tests {
             } else { println!("audit unresolved {}", app.id); }
         }
         let current = installed_products(&s);
+        for app in reg::all_apps_raw() {
+            let Some(p)=current.get(&app.id) else {continue};
+            if let Some(label)=installed_label(&s,&app.id,Path::new(&p.path)) {
+                assert_eq!(p.name,label);
+                println!("verified label id={} sidebar={} inventory={}",app.id,app.name,label);
+            }
+        }
         let rejected = rejected_ids(&candidates, &reg::discovered());
         let stale: Vec<_> = current.values().filter(|p| p.is_agent() && rejected.contains(&p.id)).map(|p| &p.name).collect();
         println!("audit pending reclassification={stale:?}");

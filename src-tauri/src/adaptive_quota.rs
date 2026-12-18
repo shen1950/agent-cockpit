@@ -10,6 +10,9 @@ const FILES: &[&str] = &[
     "usage.json",
     "rate_limits.json",
     "rate-limits.json",
+    "quota-snapshot.json",
+    "credit-balance.json",
+    "quota_summary.json",
 ];
 #[derive(Debug, Serialize)]
 pub(super) struct Meter {
@@ -53,6 +56,23 @@ fn number(v: &Value, keys: &[&str]) -> Option<Option<f64>> {
     }
     Some(found)
 }
+pub(super) fn identity(v: &Value) -> Option<String> {
+    let id = v
+        .as_str()
+        .map(|s| s.trim().to_owned())
+        .or_else(|| v.as_u64().map(|n| n.to_string()))?;
+    if id.is_empty()
+        || id.len() > 256
+        || id.chars().all(|c| c == '0')
+        || matches!(
+            id.to_ascii_lowercase().as_str(),
+            "guest" | "anonymous" | "null" | "undefined" | "default" | "unknown" | "-1"
+        )
+    {
+        return None;
+    }
+    Some(id)
+}
 fn subject(v: &Value) -> Option<Option<String>> {
     let mut found = None;
     for key in [
@@ -64,13 +84,7 @@ fn subject(v: &Value) -> Option<Option<String>> {
         "/account/id",
     ] {
         if let Some(val) = v.pointer(key) {
-            let id = val
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| val.as_u64().map(|n| n.to_string()))?;
-            if id.trim().is_empty() || id.len() > 256 {
-                return None;
-            }
+            let id = identity(val)?;
             let namespace = if key.starts_with("/user") {
                 "user"
             } else {
@@ -104,6 +118,47 @@ fn unix_time(stamp: &Value) -> Option<u64> {
         })
 }
 
+// Use identical keys for candidate detection, unit inference and arithmetic.
+// Ambiguous aliases in the same object must agree.
+const LEFT: &[&str] = &[
+    "remaining",
+    "remainingQuota",
+    "remaining_quota",
+    "balance",
+    "total_available",
+    "pointsRemaining",
+    "creditsRemaining",
+    "remainingCredits",
+    "credits_remaining",
+    "remaining_credits",
+];
+const TOTAL: &[&str] = &[
+    "total",
+    "limit",
+    "totalQuota",
+    "total_quota",
+    "total_granted",
+    "pointsLimit",
+    "creditsLimit",
+    "creditsTotal",
+    "totalCredits",
+    "credits_limit",
+    "credits_total",
+    "total_credits",
+];
+const USED: &[&str] = &[
+    "used",
+    "used_quota",
+    "total_used",
+    "pointsUsed",
+    "creditsUsed",
+    "credits_used",
+    "usedCredits",
+    "used_credits",
+];
+const PERCENT_USED: &[&str] = &["used_percent", "usedPercent"];
+const PERCENT_LEFT: &[&str] = &["remaining_percent", "remainingPercent"];
+
 fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Meter> {
     let mut candidates = Vec::new();
     for key in [
@@ -115,30 +170,25 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
         "/data/quota",
         "/data/credits",
         "/data/usage",
+        "/billing/quota",
+        "/billing/credits",
+        "/data/billing/quota",
+        "/data/billing/credits",
+        "/result/quota",
+        "/result/credits",
+        "/limits/quota",
+        "/rate_limits/secondary",
+        "/rate_limit/secondary_window",
         "/rate_limits/primary",
         "/rate_limit/primary_window",
     ] {
         let Some(v) = doc.pointer(key).filter(|v| v.is_object()) else {
             continue;
         };
-        if [
-            "remaining",
-            "remainingQuota",
-            "remaining_quota",
-            "balance",
-            "used",
-            "used_quota",
-            "pointsRemaining",
-            "pointsUsed",
-            "total_used",
-            "total_available",
-            "used_percent",
-            "remaining_percent",
-            "usedPercent",
-            "remainingPercent",
-        ]
-        .iter()
-        .any(|k| v.get(*k).is_some())
+        if [LEFT, USED, PERCENT_USED, PERCENT_LEFT]
+            .into_iter()
+            .flatten()
+            .any(|k| v.get(*k).is_some())
         {
             candidates.push((key, v));
         }
@@ -202,6 +252,10 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
             "timestamp",
             "as_of",
             "observedAt",
+            "fetched_at",
+            "fetchedAt",
+            "updated_at_ms",
+            "lastUpdated",
         ]
         .iter()
         .filter_map(|k| o.get(*k))
@@ -216,31 +270,18 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
     if mtime == 0 || mtime > now + 300 {
         return None;
     }
-    let percent = number(v, &["used_percent", "usedPercent"])?;
-    let rest = number(v, &["remaining_percent", "remainingPercent"])?;
-    let mut left = number(
-        v,
-        &[
-            "remaining",
-            "remainingQuota",
-            "remaining_quota",
-            "balance",
-            "pointsRemaining",
-            "total_available",
-        ],
-    )?;
-    let mut total = number(
-        v,
-        &[
-            "total",
-            "limit",
-            "totalQuota",
-            "total_quota",
-            "total_granted",
-            "pointsLimit",
-        ],
-    )?;
-    let mut used = number(v, &["used", "used_quota", "total_used", "pointsUsed"])?;
+    let percent = number(v, PERCENT_USED)?;
+    let rest = number(v, PERCENT_LEFT)?;
+    let mut left = number(v, LEFT)?;
+    let mut total = number(v, TOTAL)?;
+    let mut used = number(v, USED)?;
+    let credit_fields = [LEFT, TOTAL, USED]
+        .into_iter()
+        .flatten()
+        .filter(|name| {
+            name.starts_with("points") || name.contains("credits") || name.ends_with("Credits")
+        })
+        .any(|k| v.get(*k).is_some());
     let unit = if percent.is_some() || rest.is_some() {
         if left.is_some() || total.is_some() || used.is_some() || declared.is_some_and(|u| u != "%")
         {
@@ -256,8 +297,8 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
             Some(unit) => unit,
             None if key.ends_with("credits")
                 || source == "credits.json"
-                || v.get("pointsRemaining").is_some()
-                || v.get("pointsLimit").is_some() =>
+                || source == "credit-balance.json"
+                || credit_fields =>
             {
                 "积分"
             }
@@ -274,21 +315,21 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
         return None;
     }
     // Unqualified usage/balance in a usage report need not be an allowance.
-    if total.is_none()
-        && source == "usage.json"
+    if source == "usage.json"
+        && !credit_fields
+        && v.get("limit").is_none()
+        && v.get("totalQuota").is_none()
+        && v.get("total_quota").is_none()
+        && v.get("total_granted").is_none()
         && !key.ends_with("/quota")
         && !key.ends_with("/credits")
     {
         return None;
     }
-    if ["pointsRemaining", "pointsLimit", "pointsUsed"]
-        .iter()
-        .any(|k| v.get(*k).is_some())
-        && unit != "积分"
-    {
+    if credit_fields && unit != "积分" {
         return None;
     }
-    if key.starts_with("/rate_limit") && unit != "%" {
+    if key.contains("secondary") || key.starts_with("/rate_limit") && unit != "%" {
         return None;
     }
     Some(Meter {
@@ -302,20 +343,30 @@ fn parse(doc: &Value, source: &'static str, mtime: u64, now: u64) -> Option<Mete
     })
 }
 
-pub(super) fn has_snapshot(root: &Path) -> bool {
-    FILES
-        .iter()
-        .any(|n| fs::symlink_metadata(root.join(n)).is_ok())
+// Fixed locations only. Multiple files in different subdirectories are
+// ambiguous just like multiple files at the root. Never recurse into caches.
+fn snapshots(root: &Path) -> impl Iterator<Item = (&'static str, std::path::PathBuf)> + '_ {
+    [
+        "",
+        "billing",
+        "quota",
+        "data",
+        "data/billing",
+        "cache",
+        "account",
+        "profile",
+    ]
+    .into_iter()
+    .map(move |rel| root.join(rel))
+    .filter(|p| safe_path(p) && p.is_dir())
+    .flat_map(|dir| FILES.iter().map(move |s| (*s, dir.join(s))))
+    .filter(|(_, p)| fs::symlink_metadata(p).is_ok())
 }
-
+pub(super) fn snapshot_count(root: &Path) -> usize {
+    snapshots(root).take(2).count()
+}
 pub(super) fn read(root: &Path) -> Option<Meter> {
-    if !safe_path(root) || !root.is_dir() {
-        return None;
-    }
-    let mut paths = FILES
-        .iter()
-        .map(|s| (*s, root.join(s)))
-        .filter(|(_, p)| fs::symlink_metadata(p).is_ok());
+    let mut paths = snapshots(root);
     let (name, path) = paths.next()?;
     if paths.next().is_some() || !safe_path(&path) {
         return None;
@@ -402,6 +453,52 @@ mod tests {
         assert!(parse_now(&json!({"pointsRemaining":8,"currency":"usd"})).is_none());
         assert!(parse_now(&json!({"skills":{},"mcps":[],"activeDays":10})).is_none());
         assert!(parse_now(&json!({"data":{"quota":{"remaining":8},"success":false}})).is_none());
+    }
+    #[test]
+    fn placeholder_is_not_an_identity() {
+        for v in [
+            json!(0),
+            json!(" 0 "),
+            json!("guest"),
+            json!("Anonymous"),
+            json!("DEFAULT"),
+            json!(""),
+        ] {
+            assert!(identity(&v).is_none());
+        }
+        assert_eq!(identity(&json!("  example  ")).as_deref(), Some("example"));
+    }
+    #[test]
+    fn nested_quota_evidence_must_be_unambiguous() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::create_dir_all(root.join("data/billing")).unwrap();
+        fs::write(
+            root.join("data/billing/quota-snapshot.json"),
+            br#"{"result":{"credits":{"totalCredits":55,"usedCredits":55}}}"#,
+        )
+        .unwrap();
+        let m = read(root).unwrap();
+        assert_eq!((m.left, m.unit), (0., "积分"));
+        fs::write(root.join("credits.json"), br#"{"remaining":42}"#).unwrap();
+        assert!(read(root).is_none());
+        let check = |doc: Value| parse(&doc, "usage.json", 200000, 200001);
+        assert!(check(json!({"used":10,"total":12})).is_none());
+        assert!(check(json!({"remaining_credits":2,"creditsRemaining":3})).is_none());
+        assert!(check(json!({"creditsRemaining":2,"unit":"usd"})).is_none());
+        assert!(
+            check(json!({"creditsRemaining":2,"fetchedAt":300}))
+                .unwrap()
+                .stale
+        );
+        assert!(check(json!({"creditsRemaining":2,"total_credits":10,"used_credits":8})).is_some());
+        assert!(parse(
+            &json!({"rate_limits":{"primary":{"used_percent":5},"secondary":{"used_percent":20}}}),
+            "rate_limits.json",
+            200000,
+            200001
+        )
+        .is_none());
     }
     #[test]
     fn only_reads_one_bounded_dedicated_file() {
