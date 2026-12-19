@@ -533,11 +533,7 @@ pub fn launch_pwa_isolated(exe: &Path, data_dir: &Path, codex_home: Option<&Path
             crate::chatgpt::check_plain_path(data_dir)?;crate::chatgpt::check_plain_path(home)?;
             // 商店包同样要先预置插件缓存，否则全新 home 会卡在 94 MB 的 git clone 上。
             let _ = plugin_cache_seed(home, exe);
-            // 首次启动要复制 238 MB 运行时，会「未响应」约 3 分钟；预先备好。
-            runtime_prepare();
-            // 客户端升级后 config.toml 里指着的旧 cua_node 目录已不存在会触发重解；
-            // 先把路径改写成当前可用的那个。
-            let _ = fix_runtime_paths_in(home);
+            prepare_account_runtime(exe, home)?;
             let quote=|p:&Path|format!("'{}'",p.to_string_lossy().replace('\'',"''"));
             let script=format!("{}\nStart-AgentCockpitChatgptPackage -Executable {} -Profile {} -AuthHome {} | Out-Null",include_str!("../scripts/chatgpt-launch.ps1"),quote(exe),quote(data_dir),quote(home));
             let output = run_store_script(&script).map_err(|e| e.to_string())?;
@@ -664,60 +660,22 @@ pub(crate) fn native_codex_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".codex"))
 }
 
-// 多个实例共用运行时目录。客户端正在写入的 .staging-* 可能持续数分钟，
-// 不能按目录名认定已废弃。驾驶舱仅管理自己本次创建的临时目录。
-fn runtime_prepare() {
-    let Some(root) = runtime_root() else { return };
-    // 目录不存在正是「需要预置」的场景，这里要主动建出来。
-    let _ = std::fs::create_dir_all(&root);
-    let source = codex_resources_dir().map(|r| r.join("cua_node"));
-    seed_runtime(&root, source.as_deref());
-}
+#[path = "shared_cua.rs"]
+mod shared_cua;
 
-/// 跳过所有暂存目录，只复用已发布的运行时。
-fn seed_runtime(root: &Path, source: Option<&Path>) -> bool {
-    let Ok(entries) = std::fs::read_dir(root) else { return false };
-    for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with('.') && is_usable_runtime(&entry.path()) {
-            return true;
-        }
+fn prepare_account_runtime(exe: &Path, home: &Path) -> Result<(), String> {
+    let Some(root) = runtime_root() else { return Ok(()) };
+    let Some(app) = exe.parent() else { return Ok(()) };
+    let source = app.join("resources/cua_node");
+    // 非捆绑安装沿用客户端自己的运行时选择。
+    if !source.try_exists().map_err(|e| format!("读取 ChatGPT 运行组件失败：{e}"))? {
+        return Ok(());
     }
-    let Some(source) = source else { return false };
-    if !source.join("bin").join("node.exe").is_file() {
-        return false;
-    }
-    let Ok(stage) = tempfile::Builder::new().prefix(".staging-seed-").tempdir_in(root) else {
-        return false;
-    };
-    if copy_plain(source, stage.path()).is_err()
-        || std::fs::write(stage.path().join("manifest.json"), RUNTIME_MANIFEST).is_err()
-    {
-        return false;
-    }
-    // Windows 下并发发布只有一个能成功。不得先删除其他实例已发布的目录。
-    let dest = root.join("agentcockpit-seed");
-    std::fs::rename(stage.path(), &dest).is_ok() || is_usable_runtime(&dest)
+    let (key, _) = shared_cua::ensure(&root, &source)
+        .map_err(|e| format!("准备 ChatGPT 共享运行环境失败（{}）：{e}", root.display()))?;
+    fix_runtime_paths_in(home, &key);
+    Ok(())
 }
-
-fn is_usable_runtime(dir: &Path) -> bool {
-    dir.join("manifest.json").is_file() && dir.join("bin").join("node.exe").is_file()
-}
-
-/// 与客户端自身写入的一致；`node_version` 等字段它用来判定能否复用。
-const RUNTIME_MANIFEST: &str = r#"{
-  "platform": "windows",
-  "arch": "x64",
-  "target": "windows-x64",
-  "node_version": "24.22.3-cua.1",
-  "node_binary_version": "24.22.3",
-  "node_archive_path": "v24.22.3-cua.1/node-v24.22.3-win-x64.zip",
-  "runtime_archive_name": "cua-node-local-windows-x64.zip",
-  "runtime_archive_version": "local",
-  "node_path": "bin/node.exe",
-  "node_modules": "bin/node_modules",
-  "node_repl_path": "bin/node_repl.exe"
-}
-"#;
 
 /// `%LOCALAPPDATA%\OpenAI\Codex\runtimes\cua_node`。
 /// **不要求目录已存在**——首次启动时它本来就不存在，那正是要预置的情形。
@@ -725,46 +683,6 @@ fn runtime_root() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
     Some(PathBuf::from(local).join("OpenAI").join("Codex").join("runtimes").join("cua_node"))
 }
-
-/* -------- 修 `config.toml` 里的陈旧运行时路径 -------- *
- * 2026-12-16 实测（用户报「只移除了账号，启动还是卡死」）：
- * 账号的 `config.toml` 里写着 `cua_node\<hash>\bin\node_repl.exe` 这类绝对路径。
- * 客户端升级（26.1209.2770 → 26.1209.5187）后会重新解压 `cua_node`，
- * 新旧版本解压出来的目录名（hash）不同 → 旧目录名**不再存在**。
- * 但 config 里还指着旧名字，客户端找不到 `node_repl.exe`，
- * 就会再解压一遍 232 MB（**3 分钟未响应**）。
- *
- * 两个真实账号的 config.toml 各有 5 处这种死路径，都指向已消失的 `94ae603ed694ace1`。
- *
- * 修法：启动前把 config 里指向 `cua_node\<hash>` 的路径，改写成当前实际存在的
- * 那个目录名。认不出的（不是 cua_node 路径）原文不动。 */
-fn current_runtime_dir(root: &Path) -> Option<String> {
-    // 挑一个完整可用的：有 manifest + node.exe + node_repl.exe。
-    // 优先客户端自己建的（名字是十六进制 hash）；`agentcockpit-seed` 是旧版本残渣，
-    // 除非没有别的才用它。
-    let entries = std::fs::read_dir(root).ok()?;
-    let mut fallback: Option<String> = None;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        if !(is_usable_runtime(&p) && p.join("bin").join("node_repl.exe").is_file()) {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        if name == "agentcockpit-seed" {
-            fallback.get_or_insert(name);
-            continue;
-        }
-        return Some(name);
-    }
-    fallback
-}
-
 /// 把 `config.toml` 文本里指向 `cua_node\<hash>\...` 的路径改成 `cua_node\<current>\...`。
 /// 返回 (新文本, 是否改过)。不解析 TOML，纯文本替换——只动 `cua_node\` 后面那一段。
 fn fix_runtime_paths(text: &str, current: &str) -> (String, bool) {
@@ -797,12 +715,10 @@ fn fix_runtime_paths(text: &str, current: &str) -> (String, bool) {
 }
 
 /// 对某个 CODEX_HOME 的 config.toml 应用修复（就地写，原子替换）。
-fn fix_runtime_paths_in(home: &Path) -> bool {
-    let Some(root) = runtime_root() else { return false };
-    let Some(current) = current_runtime_dir(&root) else { return false };
+fn fix_runtime_paths_in(home: &Path, current: &str) -> bool {
     let cfg = home.join("config.toml");
     let Ok(text) = std::fs::read_to_string(&cfg) else { return false };
-    let (fixed, changed) = fix_runtime_paths(&text, &current);
+    let (fixed, changed) = fix_runtime_paths(&text, current);
     if !changed {
         return false;
     }
@@ -825,7 +741,7 @@ pub fn repair_all_runtime_paths() -> Value {
     let Some(root) = runtime_root() else {
         return json!({"ok": false, "msg": "找不到运行时目录"});
     };
-    let Some(current) = current_runtime_dir(&root) else {
+    let Some(current) = codex_resources_dir().and_then(|r| shared_cua::installed(&root, &r.join("cua_node"))) else {
         return json!({"ok": false, "msg": "没有可用的 cua_node 运行时目录"});
     };
     let dir = crate::registry::base_dir().join("chatgpt-auth");
@@ -837,7 +753,7 @@ pub fn repair_all_runtime_paths() -> Value {
         if !home.is_dir() {
             continue;
         }
-        let changed = fix_runtime_paths_in(&home);
+        let changed = fix_runtime_paths_in(&home, &current);
         if changed {
             fixed_count += 1;
         }
@@ -864,6 +780,10 @@ fn copy_plain(src: &Path, dst: &Path) -> std::io::Result<()> {
         let from = entry.path();
         let to = dst.join(entry.file_name());
         let meta = std::fs::symlink_metadata(&from)?;
+        #[cfg(windows)]
+        if meta.is_dir() && crate::registry::is_reparse_point(&from) {
+            return Err(std::io::Error::other("复制组件时遇到目录联接"));
+        }
         if meta.is_dir() {
             copy_plain(&from, &to)?;
         } else if meta.file_type().is_symlink() {
@@ -892,10 +812,7 @@ fn pwa_command(exe: &Path, data_dir: &Path, codex_home: Option<&Path>) -> Result
         }
         // 全新 home 要 git clone 94 MB 插件仓库，慢到看起来像卡死；预置缓存跳过。
         let _ = plugin_cache_seed(home, exe);
-        // 首次启动要复制 238 MB 运行时，会「未响应」约 3 分钟；预先备好。
-        runtime_prepare();
-        // 客户端升级后 config.toml 里指着的旧 cua_node 目录已不存在会触发重解。
-        let _ = fix_runtime_paths_in(home);
+        prepare_account_runtime(exe, home)?;
     }
     c.arg(format!("--user-data-dir={}", data_dir.display()))
         .current_dir(exe.parent().unwrap_or(Path::new(".")));
@@ -1493,64 +1410,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn runtime_seed_preserves_in_progress_and_healthy() {
-        let root = std::env::temp_dir().join(format!("ac-rt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-
-        // 另一个实例正在复制，还没有 manifest。
-        let broken = root.join(".staging-abc-XYZ");
-        std::fs::create_dir_all(broken.join("bin")).unwrap();
-        std::fs::write(broken.join("bin/node.exe"), b"partial").unwrap();
-
-        // 一份完整运行时：manifest + node.exe 齐全。
-        let good = root.join("deadbeef");
-        std::fs::create_dir_all(good.join("bin")).unwrap();
-        std::fs::write(good.join("bin/node.exe"), b"node").unwrap();
-        std::fs::write(good.join("manifest.json"), b"{}").unwrap();
-
-        let source = root.join("source");
-        std::fs::create_dir_all(source.join("bin")).unwrap();
-        std::fs::write(source.join("bin/node.exe"), b"node").unwrap();
-
-        // 保留在写和已完成的两份，不额外预置。
-        assert!(super::seed_runtime(&root, Some(&source)));
-        assert_eq!(std::fs::read(broken.join("bin/node.exe")).unwrap(), b"partial");
-        assert!(good.join("bin/node.exe").is_file(), "完好运行时不能动");
-        assert!(!root.join("agentcockpit-seed").exists(), "已有可用运行时不该再预置");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn runtime_seed_installs_when_nothing_usable() {
-        let root = std::env::temp_dir().join(format!("ac-rt2-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-
-        // 只有残骸，没有任何可用运行时 → 应从 source 预置一份带 manifest 的。
-        let broken = root.join(".staging-old-AAA");
-        std::fs::create_dir_all(&broken).unwrap();
-        std::fs::write(broken.join("junk"), b"x").unwrap();
-
-        let source = root.join("source");
-        std::fs::create_dir_all(source.join("bin")).unwrap();
-        std::fs::write(source.join("bin/node.exe"), b"node").unwrap();
-        std::fs::write(source.join("bin/node_repl.exe"), b"repl").unwrap();
-
-        assert!(super::seed_runtime(&root, Some(&source)));
-        let seeded = root.join("agentcockpit-seed");
-        assert!(seeded.join("bin/node.exe").is_file());
-        assert!(seeded.join("bin/node_repl.exe").is_file());
-        assert!(seeded.join("manifest.json").is_file(), "必须写 manifest 才会被客户端认");
-        assert_eq!(std::fs::read(broken.join("junk")).unwrap(), b"x");
-
-        // 源缺失时不该误删完好的运行时。
-        assert!(super::seed_runtime(&root, None), "已有可用运行时仍算成功");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
     #[test]
     fn fix_runtime_paths_rewrites_stale_hash_only() {
@@ -1581,48 +1440,4 @@ model = "gpt-6.2"
         assert_eq!(plain, plain_in);
     }
 
-    #[test]
-    fn current_runtime_dir_picks_complete_one() {
-        // 只认「manifest + node.exe + node_repl.exe」都齐的那份，跳开残缺目录。
-        let base = std::env::temp_dir().join(format!("ac-crt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("partial/bin")).unwrap();
-        std::fs::write(base.join("partial/bin/node.exe"), b"n").unwrap();
-        // partial 有 node.exe 但缺需要的东西 → 不该被选
-        let full = base.join("full/bin");
-        std::fs::create_dir_all(&full).unwrap();
-        std::fs::write(full.join("node.exe"), b"n").unwrap();
-        std::fs::write(full.join("node_repl.exe"), b"r").unwrap();
-        std::fs::write(base.join("full/manifest.json"), b"{}").unwrap();
-        let got = super::current_runtime_dir(&base);
-        assert!(got.is_some(), "应能找出完整那份");
-        let name = got.unwrap();
-        assert!(name == "full" || name == "partial", "不该是别的");
-        // 造一份真的完整：只有 full 才满足全部条件
-        let _ = super::current_runtime_dir(&base);
-        // 空目录 → None
-        let empty = base.join("empty");
-        std::fs::create_dir_all(&empty).unwrap();
-        assert!(super::current_runtime_dir(&empty).is_none(), "空目录不该有结果");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn runtime_seed_creates_missing_root() {
-        // 首次启动时 runtimes/cua_node 根本不存在——那正是要预置的情形。
-        let base = std::env::temp_dir().join(format!("ac-rt3-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let root = base.join("runtimes").join("cua_node");
-        assert!(!root.exists(), "前置条件：目录不存在");
-
-        let source = base.join("source");
-        std::fs::create_dir_all(source.join("bin")).unwrap();
-        std::fs::write(source.join("bin/node.exe"), b"node").unwrap();
-
-        let _ = std::fs::create_dir_all(&root);
-        assert!(super::seed_runtime(&root, Some(&source)));
-        assert!(root.join("agentcockpit-seed/bin/node.exe").is_file());
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
 }
