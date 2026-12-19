@@ -664,21 +664,8 @@ pub(crate) fn native_codex_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".codex"))
 }
 
-/* -------- cua_node 运行时：预置 + 清理残骸 -------- *
- * 2026-12-12 实测（这是「Codex 未响应」的真正主因，比插件克隆更致命）：
- * 客户端首次启动要把 `resources/cua_node`（238 MB / 2164 个碎文件）复制到
- * `%LOCALAPPDATA%\OpenAI\Codex\runtimes\cua_node\<hash>\`，先写到
- * `.staging-<hash>-XXXXXX`，写完改名并落 `manifest.json`。
- * 这一步**同步阻塞主进程**，单核 CPU 打满约 3 分钟；期间窗口「未响应」，
- * 用户点「关闭程序」→ 复制中断 → 留下没有 manifest 的 `.staging-*` 残骸 →
- * 下次启动重头再来。**每次都是 3 分钟未响应，所以看起来永远修不好。**
- * 现场证据：21:52/21:53/21:54/23:31 四份 staging，前三份都被打断。
- *
- * 只要让它完整跑完一次，之后每次启动都直接复用（实测 `Responding` 0 秒、
- * 运行时目录时间戳不变）。所以这里做两件事：
- * 1. **清掉没写完的 `.staging-*` 残骸**（完整那份有 manifest.json，绝不碰）；
- * 2. **预先用 read+write 把运行时复制好**（实测 26 秒 vs 客户端 3 分钟），
- *    让首次启动也不必等。源与目标一一对应，就是纯复制，不需要解压。 */
+// 多个实例共用运行时目录。客户端正在写入的 .staging-* 可能持续数分钟，
+// 不能按目录名认定已废弃。驾驶舱仅管理自己本次创建的临时目录。
 fn runtime_prepare() {
     let Some(root) = runtime_root() else { return };
     // 目录不存在正是「需要预置」的场景，这里要主动建出来。
@@ -687,49 +674,29 @@ fn runtime_prepare() {
     seed_runtime(&root, source.as_deref());
 }
 
-/// 可测的核心：清理残骸；若没有可用运行时则从 `source` 预置一份。
-/// 有 `manifest.json` + `bin/node.exe` 的那份视为可用，**绝不碰**。
+/// 跳过所有暂存目录，只复用已发布的运行时。
 fn seed_runtime(root: &Path, source: Option<&Path>) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else { return false };
-    let mut healthy = false;
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
+        if !entry.file_name().to_string_lossy().starts_with('.') && is_usable_runtime(&entry.path()) {
+            return true;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".staging-") {
-            // 没写完的复制目录：留着只会让下次校验变慢，直接清。
-            let _ = std::fs::remove_dir_all(&path);
-        } else if is_usable_runtime(&path) {
-            healthy = true;
-        }
-    }
-    if healthy {
-        return true;
     }
     let Some(source) = source else { return false };
     if !source.join("bin").join("node.exe").is_file() {
         return false;
     }
-    let staged = root.join(format!(".staging-seed-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staged);
-    if copy_plain(source, &staged).is_err() {
-        let _ = std::fs::remove_dir_all(&staged);
+    let Ok(stage) = tempfile::Builder::new().prefix(".staging-seed-").tempdir_in(root) else {
+        return false;
+    };
+    if copy_plain(source, stage.path()).is_err()
+        || std::fs::write(stage.path().join("manifest.json"), RUNTIME_MANIFEST).is_err()
+    {
         return false;
     }
-    // manifest 必须与真实运行时一致，客户端据此判定可否复用。
-    if std::fs::write(staged.join("manifest.json"), RUNTIME_MANIFEST).is_err() {
-        let _ = std::fs::remove_dir_all(&staged);
-        return false;
-    }
+    // Windows 下并发发布只有一个能成功。不得先删除其他实例已发布的目录。
     let dest = root.join("agentcockpit-seed");
-    let _ = std::fs::remove_dir_all(&dest);
-    if std::fs::rename(&staged, &dest).is_err() {
-        let _ = std::fs::remove_dir_all(&staged);
-        return false;
-    }
-    true
+    std::fs::rename(stage.path(), &dest).is_ok() || is_usable_runtime(&dest)
 }
 
 fn is_usable_runtime(dir: &Path) -> bool {
@@ -1527,12 +1494,12 @@ mod tests {
     }
 
     #[test]
-    fn runtime_seed_cleans_staging_and_keeps_healthy() {
+    fn runtime_seed_preserves_in_progress_and_healthy() {
         let root = std::env::temp_dir().join(format!("ac-rt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        // 一份「被打断」的残骸：没有 manifest。
+        // 另一个实例正在复制，还没有 manifest。
         let broken = root.join(".staging-abc-XYZ");
         std::fs::create_dir_all(broken.join("bin")).unwrap();
         std::fs::write(broken.join("bin/node.exe"), b"partial").unwrap();
@@ -1547,9 +1514,9 @@ mod tests {
         std::fs::create_dir_all(source.join("bin")).unwrap();
         std::fs::write(source.join("bin/node.exe"), b"node").unwrap();
 
-        // 残骸被清、完好那份保留、不额外预置。
+        // 保留在写和已完成的两份，不额外预置。
         assert!(super::seed_runtime(&root, Some(&source)));
-        assert!(!broken.exists(), "残骸必须清掉");
+        assert_eq!(std::fs::read(broken.join("bin/node.exe")).unwrap(), b"partial");
         assert!(good.join("bin/node.exe").is_file(), "完好运行时不能动");
         assert!(!root.join("agentcockpit-seed").exists(), "已有可用运行时不该再预置");
 
@@ -1577,7 +1544,7 @@ mod tests {
         assert!(seeded.join("bin/node.exe").is_file());
         assert!(seeded.join("bin/node_repl.exe").is_file());
         assert!(seeded.join("manifest.json").is_file(), "必须写 manifest 才会被客户端认");
-        assert!(!broken.exists());
+        assert_eq!(std::fs::read(broken.join("junk")).unwrap(), b"x");
 
         // 源缺失时不该误删完好的运行时。
         assert!(super::seed_runtime(&root, None), "已有可用运行时仍算成功");

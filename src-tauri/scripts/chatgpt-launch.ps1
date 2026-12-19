@@ -13,7 +13,7 @@ function Start-AgentCockpitChatgptPackage {
   if($packages.Count -ne 1){throw 'The selected Codex Store executable is not registered'}
   $package=$packages[0]
   [xml]$manifest=[IO.File]::ReadAllText((Join-Path $package.InstallLocation 'AppxManifest.xml'))
-  $entries=@($manifest.Package.Applications.Application | Where-Object {$_.Executable.Replace('/','\') -ieq 'app\ChatGPT.exe'})
+  $entries=@($manifest.Package.Applications.Application | Where-Object {$_.Id -ceq 'App' -and ([string]$_.Executable).Replace('/','\') -ieq 'app\ChatGPT.exe'})
   if($entries.Count -ne 1){throw 'The Codex Store application entry could not be confirmed'}
   $receipt=Join-Path ([IO.Path]::GetTempPath()) ('agentcockpit-launch-'+[guid]::NewGuid().ToString('N')+'.json')
   function Literal([string]$value){return "'"+$value.Replace("'","''")+"'"}
