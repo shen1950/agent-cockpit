@@ -23,7 +23,9 @@ const ctx = vm.createContext({
   usageTrendPanel: () => null, stampTime: () => '2026-11-18', dtxt: s => String(s),
 });
 for (const name of ['nfmt', 'utxt', 'numv', 'unitPlan', 'scopeTag', 'quotaHasData', 'quotaRows',
-  'quotaGroups', 'quotaPct', 'usedPct', 'pctTxt', 'quotaAgg', 'quotaCaveat', 'expKey', 'subscriptionLabel',
+  'quotaGroupProgress', 'quotaBox', 'staleNote', 'syncNote', 'webNote',
+  'quotaGroups', 'quotaPct', 'usedPct', 'pctTxt', 'quotaAgg', 'quotaCaveat', 'expKey',
+  ...(/^function subscriptionLabel\(/m.test(source) ? ['subscriptionLabel'] : []),
   'expCls', 'expText', 'quotaPendingText', 'expiryLabel', 'expiryLine', 'srcTxt', 'detailStamp', 'quotaPanel', 'renderQuotaDetail']) {
   const fn = source.match(new RegExp('^function ' + name + '\\([^]*?^}', 'm'));
   assert.ok(fn, `missing function ${name}`);
@@ -186,4 +188,30 @@ console.log('PASS: 逐笔用量未知时留空槽（不消失、也不宣称已�
   assert.equal(findClass(list, 'cbar').filter(b => b.children[0].attrs.style === 'width:100%').length, 2);
   assert.doesNotMatch(list.textContent, /已用 —/);
   console.log('PASS: 玻尔共用逐包进度条和简洁用量格式。');
+}
+
+{
+  const plan = { name: '套餐基础积分', unit: '光子', total: 4000, left: 3826, used: 174, official_pool: true };
+  const rewards = { name: '平台奖励积分', unit: '光子', total: 82600, left: 0, used: null,
+    used_known: false, official_pool: true, live_count: 23, expired_count: 3, note: '过期 81,066 光子' };
+  const card = { app: 'bohrium', quota: { groups: [plan, rewards] } };
+  for (const render of [ctx.quotaBox, ctx.quotaPanel]) {
+    const empty = render(card);
+    const bars = findClass(empty, 'cbar');
+    assert.equal(bars.length, 2);
+    assert.equal(bars[1].children[0].attrs.style, 'width:100%');
+    assert.match(empty.textContent, /已扣减 82,600 \/ 82,600 光子（含过期）/);
+    assert.doesNotMatch(empty.textContent, /已用 82,600|23 笔在效期/);
+    assert.equal(findClass(empty, 'bar').length, 0);
+    assert.equal(ctx.quotaGroups(card)[1].used, null);
+    rewards.left = 65805;
+    const active = render(card);
+    assert.match(active.textContent, /已扣减 16,795 \/ 82,600 光子/);
+    assert.equal(findClass(active, 'cbar')[1].children[0].attrs.style, `width:${16795 / 82600 * 100}%`);
+    rewards.left = null;
+    assert.equal(findClass(render(card), 'cbar').length, 1);
+    rewards.left = 0;
+  }
+  assert.equal(ctx.quotaGroupProgress({ ...rewards, unit: '积分' }).bar, null);
+  console.log('PASS: 玻尔分类条在卡片和设置页保持一致，扣减不计作消费。');
 }

@@ -10231,7 +10231,15 @@ def _bohrium_reconcile(groups, rows, upcoming, now, *, zero_window_at=None):
         reliable = _bohrium_replay(packs, debits, balance, now, not gap and not unassigned)
         if not reliable:
             _bohrium_spent_daily(items, debits, expiries, plan["used"] if plan else 0)
+    # 整档清零或新临期包已占全部余额时，其他包没有可用余额。过期流水可能
+    # 没有原包编号，不能因此改写原到期日、消费量，或将作废倒摊成消费。
+    anchored = sum(p["left"] for p in items if id(p) in matched and p["left"] is not None)
+    exhausted = not ambiguous and extra["remaining"] == anchored
     for p in items:
+        if (exhausted and not p.get("expired") and id(p) not in matched
+                and _bohrium_time(p["granted_on"]) <= now):
+            p["left"] = 0
+            p["bohrium_unavailable"] = True
         if p["left"] is None:
             p.setdefault("detail", "余额待核")
     used = total - extra["remaining"] - voided if reliable else None
@@ -10909,7 +10917,8 @@ def _bohrium_daily_snapshot(rec, it, stamp):
                   detail="用户确认" if source == "user" else "过期前记录" if not final else "已核对")
         if not final:
             it.update(from_ledger=True, last_seen=saved.get("at"))
-    elif source in ("upcoming", "zero_window") and (it.get("used") is None or it.get("used_est")):
+    elif (not it.get("bohrium_unavailable") and source in ("upcoming", "zero_window")
+          and (it.get("used") is None or it.get("used_est"))):
         # 临期查询失败时不让残缺流水把已核实的用量回滚到零。
         if it.get("used") is None or used > it["used"]:
             it.update(used=used, left=it["total"]-used, detail="上次临期余额")

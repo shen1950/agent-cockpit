@@ -375,6 +375,27 @@ class BohriumQuotaTest(unittest.TestCase):
         _, by = self.replay(rows, 949, [dict(official, remaining=100)])
         self.assertEqual([by[k]["used"] for k in ("1", "3", "6")], [220, 200, 0])
 
+    def test_official_zero_and_later_daily_grant_do_not_revive_invalidated_rewards(self):
+        rows = [
+            _pack(70000, "奖励", "2026-12-15 09:00:00", "2027-03-15", 1),
+            _pack(200, "消费", "2026-12-16 11:00:00", "", 2, 2),
+            _pack(44805, "过期光子", "2026-12-20 00:15:14", "2026-12-19", 3, 3),
+            _pack(16000, "过期光子", "2026-12-20 00:15:16", "2026-12-19", 4, 3),
+            _pack(5000, "过期光子", "2026-12-20 00:15:23", "2026-12-19", 5, 3),
+        ]
+        g, by = self.replay(rows, 0, at="2026-12-20 23:43:00")
+        self.assertEqual((g["remaining"], g["used"], by["1"]["left"], by["1"]["used"]), (0, None, 0, 200))
+        self.assertFalse(by["1"].get("expired"))
+        self.assertNotIn("voided", by["1"])
+        self.assertIn("65,805", g["detail"])
+        rows.append(_pack(300, "Carsi", "2026-12-21 00:01:00", "2026-12-22", 6))
+        daily = dict(createdTime="2026-12-21 00:01:00", expireTime="2026-12-22 00:00:00", remaining=280)
+        g, by = self.replay(rows, 280, [daily], at="2026-12-21 10:00:00")
+        self.assertEqual((by["1"]["left"], by["6"]["left"], by["6"]["used"]), (0, 280, 20))
+        g, by = self.replay(rows, 320, [daily], at="2026-12-21 10:00:00")
+        self.assertFalse(by["1"].get("bohrium_unavailable"))
+        self.assertEqual(g["remaining"], 320)
+
     def test_gap_replay_excludes_expired_and_unfunded_debits(self):
         rows = [
             _pack(500, "无有效包", "2026-12-15 09:00:00", "", 1, 2),

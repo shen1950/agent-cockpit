@@ -3162,6 +3162,20 @@ function usedPct(total, used) {
   return Math.max(0, Math.min(100, (used / total) * 100));
 }
 
+// 玻尔有累计发放和官方余额，即使过期流水无法归包，仍可显示整档扣减进度。
+// 只用于分类展示，保留原始 used 供总览和逐笔消费统计使用。
+function quotaGroupProgress(g) {
+  const reduced = g.official_pool && g.unit === '光子' && g.total > 0
+    && g.left != null && g.left >= 0 && g.left <= g.total
+    && (g.used == null || g.used + g.left !== g.total);
+  const value = reduced ? g.total - g.left : g.used;
+  const pct = usedPct(g.total, value);
+  const text = `${reduced ? '已扣减' : '已用'} ${nfmt(value)} / ${nfmt(g.total)} ${utxt(g.unit)}${reduced ? '（含过期）' : ''}`;
+  const bar = pct == null ? null : el('div', { class: 'cbar', title: `${text}（剩 ${nfmt(g.left)}）` },
+    el('b', { style: `width:${pct}%` }));
+  return { text, bar };
+}
+
 /* 百分比保留两位，只有完全没动或完全耗尽才显示 100% / 0%。
    妙手 2170.5 / 2200 为 98.66%，不能取整成 99%。 */
 function pctTxt(gp) {
@@ -3438,7 +3452,7 @@ function quotaBox(i) {
     // 官方没给总额时不许拿它算比例：比例落成 0 会画成"剩 128,456（0%）"+ 一条 0% 的条子，
     // 看着像这笔一分没动，实际只是这一档压根没有分母
     const gp = quotaPct(g.total, g.left);
-    const uPct = usedPct(g.total, g.used);
+    const progress = quotaGroupProgress(g);
     const gu = utxt(g.unit);
     const pctG = String(g.unit) === '%';
     const resetExp = pctG ? groupResetExp(g) : '';
@@ -3448,13 +3462,14 @@ function quotaBox(i) {
     // 这时改说厂商给的「累计发放」（granted_total），并在标题里说清是哪个口径。
     const granted = g.granted_total != null ? numv(g.granted_total) : null;
     const sub = [
-      gp != null && g.used != null && !pctG
-        ? el('span', { class: 'cval' }, `已用 ${nfmt(g.used)} / ${nfmt(g.total)} ${gu}`) : null,
+      gp != null && progress.bar && !pctG
+        ? el('span', { class: 'cval' }, progress.text) : null,
       // 厂商不给已用但给了累计发放：把「发过多少」摆出来，别让人以为余额就是总量
       gp != null && g.used == null && !pctG && granted != null && granted > 0
         ? el('span', { class: 'cval faint', title: '厂商只给当前余额与累计发放，没给「已用」' },
           `累计发放 ${nfmt(granted)} ${gu}`) : null,
-      g.live_count > 1 ? el('span', { class: 'cval' }, `${g.live_count} 笔在效期`) : null,
+      g.live_count > 1 && !(g.unit === '光子' && g.left === 0)
+        ? el('span', { class: 'cval' }, `${g.live_count} 笔在效期`) : null,
       // 只看**效期内**的笔：已过期的那些厂商本来就不给剩余（剩余已作废），
       // 拿它们触发这句话，会把「效期内每一笔都有数」的情况也说成没数（2026-12-07）。
       (g.items || []).length && g.items.some((it) => !it.expired && it.left == null)
@@ -3487,8 +3502,7 @@ function quotaBox(i) {
               ? g.expires : expText(g.days_left, gu, g.expires) || dtxt(g.expires))
             : null),
       sub.length ? el('div', { class: 'row sub' }, sub) : null,
-      uPct != null ? el('div', { class: 'cbar', title: `已用 ${nfmt(g.used)} / 共 ${nfmt(g.total)} ${gu}（剩 ${nfmt(g.left)}）` },
-        el('b', { style: `width:${uPct}%` })) : null));
+      progress.bar));
   }
   if (showList.length) box.appendChild(list);
   if (q.local_used) {
@@ -4046,7 +4060,7 @@ function quotaPanel(i) {
   // ② 每一档一行，能点进逐笔明细
   for (const g of groups) {
     const gp = quotaPct(g.total, g.left);
-    const uPct = usedPct(g.total, g.used);
+    const progress = quotaGroupProgress(g);
     const gu = utxt(g.unit);
     // 百分比额度（Antigravity）：没有"笔"这个概念，但要显示每一档具体的重置时间
     const pctG = String(g.unit) === '%';
@@ -4093,11 +4107,10 @@ function quotaPanel(i) {
           ? `已全部过期${g.expired_count ? ` · ${g.expired_count} 笔` : ''}`
           : gp != null
             ? (pctG ? `剩余 ${pctTxt(gp)}`
-              : g.used == null ? `剩 ${nfmt(g.left)} / ${nfmt(g.total)} ${gu}`
-              : `已用 ${nfmt(g.used)} / ${nfmt(g.total)} ${gu}　剩余 ${pctTxt(gp)}`)
+              : !progress.bar ? `剩 ${nfmt(g.left)} / ${nfmt(g.total)} ${gu}`
+              : `${progress.text}　剩余 ${pctTxt(gp)}`)
             : g.left != null ? `剩 ${nfmt(g.left)} ${gu}（没给总额）` : '没给出数值')),
-      uPct != null ? el('div', { class: 'cbar', title: `已用 ${nfmt(g.used)} / 共 ${nfmt(g.total)} ${gu}（剩 ${nfmt(g.left)}）` },
-        el('b', { style: `width:${uPct}%` })) : null,
+      progress.bar,
       g.scope ? el('div', { class: 'qgscope' }, `这一档只用于：${g.scope}`) : null,
       // 档位说明只留给**真需要交代**的（厂商口径变了、有冲销这类）。
       // 逐笔明细的来源（摊分/按到期先后）在「查看明细」里说，不在卡片上铺三行。
