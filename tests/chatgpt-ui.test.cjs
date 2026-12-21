@@ -289,6 +289,36 @@ test('a first quota failure is not described as cached data', () => {
   assert.equal(descendants(panel).some(n => n.class === 'cpt-quota-message warning'), false);
 });
 
+test('ChatGPT card refresh controls share one request and only disable their own account', async () => {
+  const app = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
+  assert.match(app, /reap, i\.app === 'codex-desktop' \? chatgptQuotaRefreshButton\(i\) : pull, usageDetail/);
+  const s = setup();
+  const { context, instance } = s;
+  context.S.data.instances = [instance];
+  context.S.cur = instance.app;
+  context.cardsSig = 'unchanged';
+  const top = button(context.chatgptQuotaPanel(instance), '刷新额度');
+  const bottom = context.chatgptQuotaRefreshButton(instance);
+  const controls = [top, bottom];
+  const card = { querySelectorAll: selector => controls.filter(b => b.style.split(' ').includes(selector.slice(1))) };
+  for (const b of controls) b.closest = selector => selector === '.card' ? card : null;
+  let stopped = 0;
+  const event = { stopPropagation() { stopped++; } };
+  const request = bottom.action(event);
+  assert.equal(stopped, 1);
+  for (const b of controls) {
+    assert.equal(b.disabled, true);
+    assert.equal(text(b), '读取中…');
+  }
+  assert.equal(context.chatgptQuotaRefreshButton(instance).disabled, true);
+  assert.equal(context.chatgptQuotaRefreshButton({ ...instance, name: 'other' }).disabled, false);
+  await Promise.all([request, top.action(event)]);
+  assert.deepEqual(actionPayloads(s, 'chatgpt_quota_refresh').map(p => p.name), ['sample']);
+  assert.equal(context.cardsSig, '');
+  assert.equal(context.chatgptQuotaRefreshButton(instance).disabled, false);
+  assert.ok(button(context.chatgptQuotaPanel(instance), '刷新额度'));
+});
+
 test('a failed quota refresh keeps known readings and updates the latest state instance', async () => {
   let resolve;
   const s = setup('client', false, { respond: () => new Promise(r => { resolve = r; }) });

@@ -4823,7 +4823,7 @@ function card(i, app) {
           : (i.resident ? `后台驻留 ×${i.procs}` : '未运行'))),
     qbox,
     el('div', { class: 'acts' },
-      el('div', { class: 'acts-main' }, primary, jumpBtn, multiBtn, swapBtn, reap, i.app === 'codex-desktop' ? null : pull, usageDetail, detail, hideBtn, invBtn)));
+      el('div', { class: 'acts-main' }, primary, jumpBtn, multiBtn, swapBtn, reap, i.app === 'codex-desktop' ? chatgptQuotaRefreshButton(i) : pull, usageDetail, detail, hideBtn, invBtn)));
   // 卡片表头/空白处 = 账号设置首页；只有额度那块跳到额度页。
   // 刚拖完卡片的那一下不算点击——否则拖到一半松手就弹开账号设置
   node.addEventListener('click', (e) => {

@@ -311,12 +311,28 @@ async function chatgptRefreshQuota(app, name) {
       return { ok: false, msg: String(error) };
     } finally {
       chatgptQuotaRequests.delete(key);
+      // 连续刷新可能得到完全相同的快照，仍需重绘以恢复两处按钮。
+      if (S.cur === app) cardsSig = '';
       if (S.data && typeof render === 'function') render();
       if (S.detail?.app === app && S.detail.name === name && ['info', 'quota'].includes(S.detail.sec) && typeof renderDetail === 'function') renderDetail();
     }
   })();
   chatgptQuotaRequests.set(key, task);
   return task;
+}
+function chatgptQuotaRefreshButton(instance) {
+  const busy = chatgptQuotaRequests.has(`${instance.app}:${instance.name}`);
+  const refresh = btn(busy ? '读取中…' : '刷新额度', 'sm cpt-quota-refresh', (event) => {
+    event.stopPropagation();
+    const card = refresh.closest('.card');
+    for (const button of card ? card.querySelectorAll('.cpt-quota-refresh') : [refresh]) {
+      button.disabled = true;
+      button.textContent = '读取中…';
+    }
+    return chatgptRefreshQuota(instance.app, instance.name);
+  });
+  refresh.disabled = busy;
+  return refresh;
 }
 function chatgptQuotaPanel(instance, options = {}) {
   const quota = chatgptQuotaValue(instance), auth = instance.chatgpt_auth || {};
@@ -326,13 +342,8 @@ function chatgptQuotaPanel(instance, options = {}) {
   const state = busy ? 'loading' : quota.state || 'unread';
   const mode = quota.mode || auth.mode;
   const panel = el('div', { class: `cpt-quota ${options.compact ? 'is-compact' : ''} ${state}`, role: 'group', aria: { label: '账号额度' } });
-  const refresh = btn(busy ? '读取中…' : '刷新额度', 'sm', async (event) => {
-    event?.stopPropagation?.(); refresh.disabled = true; refresh.textContent = '读取中…';
-    await chatgptRefreshQuota(instance.app, instance.name);
-  });
-  refresh.disabled = busy;
   panel.appendChild(el('div', { class: 'cpt-quota-head' },
-    el('strong', {}, mode === 'apikey' ? 'API 余额' : '账号额度'), refresh));
+    el('strong', {}, mode === 'apikey' ? 'API 余额' : '账号额度'), chatgptQuotaRefreshButton(instance)));
   if (auth.mode === 'chatgpt' && auth.has_auth) {
     const until = Date.parse(auth.subscription_active_until || '');
     const known = Number.isFinite(until);
