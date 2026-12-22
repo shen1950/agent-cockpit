@@ -28,23 +28,28 @@ let noticeUntil = 0;
 let lastUpdate = '';
 let hideTimer = null;
 let showTimer = null;
-let zoomFixed = false;
+let appliedZoom = 0;
 
-// WebView2 在这个窗口上会带着系统 DPI 的额外缩放（devicePixelRatio 比显示器 scale 大），
-// 页面元素会整体放大、被窗口裁切。这里按 layout 返回的显示器 scale 把页面缩放校正回
-// 「1 CSS px = 1 逻辑 px」，保证卡片尺寸、字体、圆角和旧版桌面卡片一致。
+// WebView2 在这个窗口上会带着额外的 DPI 缩放（devicePixelRatio 比显示器 scale 大），
+// 页面整体被放大、右侧按钮被窗口裁掉。这里按 layout 返回的显示器 scale 把 body 等比缩回
+// 「1 CSS px = 1 逻辑 px」，并把 body 尺寸按比例放大，保证卡片正好铺满窗口、字号与旧版一致。
+// 用 transform 而不是 CSS zoom：zoom 在根元素上会连带改视口尺寸，算出来的宽度不可控。
 function applyZoom(scale) {
-  if (zoomFixed || !scale) return;
-  const dpr = window.devicePixelRatio || 1;
-  const z = scale / dpr;
-  if (Math.abs(z - 1) > 0.01) {
-    const root = document.documentElement;
-    root.style.zoom = String(z);
-    // zoom 会连带缩小 100% 尺寸，这里按比例放大回去，保证卡片仍铺满整个窗口。
-    root.style.width = (100 / z).toFixed(4) + '%';
-    root.style.height = (100 / z).toFixed(4) + '%';
+  if (!scale) return;
+  const z = scale / (window.devicePixelRatio || 1);
+  if (Math.abs(z - appliedZoom) < 0.01) return;
+  appliedZoom = z;
+  const b = document.body;
+  if (Math.abs(z - 1) < 0.01) {
+    b.style.transform = '';
+    b.style.width = '';
+    b.style.height = '';
+    return;
   }
-  zoomFixed = true;
+  b.style.transformOrigin = '0 0';
+  b.style.transform = 'scale(' + z + ')';
+  b.style.width = (100 / z).toFixed(4) + '%';
+  b.style.height = (100 / z).toFixed(4) + '%';
 }
 
 function el(tag, cls, text) {
@@ -204,9 +209,13 @@ function openMenu(x, y, task) {
   menu.append(menuItem('标记完成', () => markTask(task, 'done')));
   menu.append(menuItem('忽略这条', () => markTask(task, 'ignore')));
   menu.hidden = false;
+  // body 被等比缩放后，菜单坐标要换算回 body 的 CSS 空间，尺寸按缩放还原。
+  const z = appliedZoom || 1;
   const rect = menu.getBoundingClientRect();
-  menu.style.left = Math.min(x, innerWidth - rect.width - 6) + 'px';
-  menu.style.top = Math.min(y, innerHeight - rect.height - 6) + 'px';
+  const w = rect.width / z;
+  const h = rect.height / z;
+  menu.style.left = Math.max(0, Math.min(x / z, document.body.clientWidth - w - 6)) + 'px';
+  menu.style.top = Math.max(0, Math.min(y / z, document.body.clientHeight - h - 6)) + 'px';
 }
 
 function render() {
