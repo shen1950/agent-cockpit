@@ -52,11 +52,11 @@ pub fn show(app: &AppHandle) -> Result<(), String> {
 }
 
 fn layout(window: &WebviewWindow, p: &Value) -> Result<Value, String> {
-    window.set_zoom(1.0).map_err(|e| e.to_string())?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let px = |v: f64| (v * scale).round() as i32;
-    let lw = p["w"].as_f64().unwrap_or(DEFAULT_W).clamp(120.0, 1400.0);
-    let lh = p["h"].as_f64().unwrap_or(DEFAULT_H).clamp(30.0, 1400.0);
+    // 贴边小标签只有 26 逻辑宽，下限不能按整卡尺寸卡。
+    let lw = p["w"].as_f64().unwrap_or(DEFAULT_W).clamp(20.0, 1400.0);
+    let lh = p["h"].as_f64().unwrap_or(DEFAULT_H).clamp(20.0, 1400.0);
     let w = px(lw);
     let h = px(lh);
     let cur_pos = window.outer_position().map_err(|e| e.to_string())?;
@@ -114,7 +114,9 @@ fn layout(window: &WebviewWindow, p: &Value) -> Result<Value, String> {
     window
         .set_position(PhysicalPosition::new(x, y))
         .map_err(|e| e.to_string())?;
+    // 先显示再设缩放：窗口隐藏时 WebView2 可能忽略 zoom，导致页面按系统 DPI 放大一倍被裁掉。
     window.show().map_err(|e| e.to_string())?;
+    window.set_zoom(1.0).map_err(|e| e.to_string())?;
     Ok(json!({"x": x, "y": y, "w": w, "h": h, "edge": edge, "scale": scale}))
 }
 
