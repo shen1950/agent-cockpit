@@ -3,6 +3,11 @@ const invoke = (op, p = {}) => window.__TAURI__.core.invoke('task_card', {op, p}
 const $ = id => document.getElementById(id);
 const KEY = 'cockpit-task-card-v1';
 const W = 396;
+const HEADER_H = 44;
+const FOOTER_H = 30;
+const ROW_H = 58;
+const MAX_ROWS = 6;
+const EMPTY_H = 96;
 const TAB_V = {w: 26, h: 96};
 const TAB_H = {w: 104, h: 26};
 const HIDE_DELAY = 140;
@@ -30,12 +35,12 @@ function el(tag, cls, text) {
   if (text != null) node.textContent = text;
   return node;
 }
-function iconButton(glyph, title, click) {
-  const b = el('button', '', glyph);
+function roundButton(glyph, cls, title, click) {
+  const b = el('button', 'round ' + cls, glyph);
   b.type = 'button';
   b.title = title;
   b.setAttribute('aria-label', title);
-  b.addEventListener('click', click);
+  b.addEventListener('click', e => { e.stopPropagation(); click(); });
   return b;
 }
 function relTime(ts) {
@@ -66,10 +71,9 @@ function syncPin() {
 
 async function layoutPanel(detect = false) {
   if (document.body.dataset.mode !== 'panel') return null;
-  const header = $('drag-bar');
-  const footer = $('panel').querySelector('footer');
-  const content = [...$('rows').children].reduce((sum, child) => sum + child.offsetHeight, 0);
-  const h = Math.max(110, header.offsetHeight + content + footer.offsetHeight + 2);
+  const count = visibleTasks().length;
+  const bodyH = count ? Math.min(count * ROW_H, MAX_ROWS * ROW_H) : EMPTY_H;
+  const h = HEADER_H + bodyH + FOOTER_H + 2;
   const p = {mode: 'panel', w: W, h, edge: detect ? '' : state.dock, detect};
   if (!detect && state.x != null && state.y != null) { p.x = state.x; p.y = state.y; }
   const r = await invoke('layout', p);
@@ -93,13 +97,14 @@ function renderTab() {
     label.textContent = vertical ? '0' : '暂无任务';
     return;
   }
-  dot.style.background = waiting ? 'var(--waiting)' : 'var(--ok)';
+  dot.style.background = waiting ? 'var(--accent)' : 'var(--ok)';
   label.textContent = vertical ? String(list.length) : (waiting ? '等你回复 ' + waiting : '进行中 ' + list.length);
 }
 
 async function hideToTab() {
   if (hidden || !state.dock || state.pinned || dragging) return;
   hidden = true;
+  closeMenu();
   const vertical = state.dock === 'left' || state.dock === 'right';
   document.body.dataset.orient = vertical ? 'vertical' : 'horizontal';
   document.body.dataset.mode = 'tab';
@@ -128,8 +133,20 @@ function renderFoot() {
   note.textContent = lastUpdate ? '更新 ' + lastUpdate : '正在读取…';
 }
 
+function updateScrollInfo() {
+  const info = $('scroll-info');
+  const list = visibleTasks();
+  if (list.length <= MAX_ROWS) { info.hidden = true; return; }
+  const rows = $('rows');
+  const first = Math.floor(rows.scrollTop / ROW_H);
+  const visible = Math.min(MAX_ROWS, list.length - first);
+  info.hidden = false;
+  info.textContent = (first + 1) + '-' + (first + visible) + ' / ' + list.length;
+}
+
 function markTask(task, kind) {
   if (!task) return;
+  closeMenu();
   if (kind === 'done') state.done[task.id] = Date.now();
   else state.ignored[task.id] = Date.now();
   save();
@@ -139,6 +156,7 @@ function markTask(task, kind) {
 
 async function jumpTask(task) {
   if (!task || !task.sid) return;
+  closeMenu();
   try {
     const r = await invoke('open', {sid: task.sid});
     noticeText((r && r.text) || ('已跳到 ' + (task.agent || 'Agent')));
@@ -147,9 +165,34 @@ async function jumpTask(task) {
   }
 }
 
+const menu = el('div', 'menu');
+menu.hidden = true;
+document.body.append(menu);
+function closeMenu() { menu.hidden = true; }
+function menuItem(label, click) {
+  const b = el('button', '', label);
+  b.type = 'button';
+  b.addEventListener('click', e => { e.stopPropagation(); closeMenu(); click(); });
+  return b;
+}
+function openMenu(x, y, task) {
+  menu.replaceChildren();
+  if (task.sid) menu.append(menuItem('跳到 ' + (task.agent || 'Agent'), () => jumpTask(task)));
+  menu.append(menuItem('复制任务文本', () => {
+    try { navigator.clipboard.writeText(task.text || ''); noticeText('已复制任务文本'); }
+    catch (_) { noticeText('复制失败'); }
+  }));
+  menu.append(menuItem('标记完成', () => markTask(task, 'done')));
+  menu.append(menuItem('忽略这条', () => markTask(task, 'ignore')));
+  menu.hidden = false;
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = Math.min(x, innerWidth - rect.width - 6) + 'px';
+  menu.style.top = Math.min(y, innerHeight - rect.height - 6) + 'px';
+}
+
 function render() {
   const list = visibleTasks();
-  $('head-count').textContent = list.length ? ' ' + list.length + ' 条' : '';
+  $('head-count').textContent = list.length ? list.length + ' 条' : '';
   const rows = $('rows');
   rows.replaceChildren();
   if (!list.length) {
@@ -162,26 +205,31 @@ function render() {
     const row = el('article', 'row' + (t.status === 'waiting' ? ' waiting' : ''));
     row.append(el('span', 'dot'));
     const body = el('div', 'body');
-    const title = el('strong', '', t.text || '');
+    const title = el('strong', 'title', t.text || '');
+    title.title = t.sid ? '点击跳到 ' + (t.agent || 'Agent') : (t.text || '');
     if (t.sid) {
-      title.title = '点击跳到 ' + (t.agent || 'Agent');
+      title.dataset.jump = '1';
       title.addEventListener('click', () => jumpTask(t));
     }
-    const meta = [t.status === 'waiting' ? '等你回复' : '进行中', t.agent || 'Agent', t.project || '', relTime(t.active_ts || t.ts)]
-      .filter(Boolean).join(' · ');
-    body.append(title, el('p', 'meta', meta));
+    const meta = el('p', 'meta');
+    meta.append(el('span', 'st', t.status === 'waiting' ? '等你回复' : '进行中'));
+    const rest = [' · ' + (t.agent || 'Agent'), t.project ? ' · ' + t.project : '', ' · ' + relTime(t.active_ts || t.ts)].join('');
+    meta.append(document.createTextNode(rest));
+    body.append(title, meta);
     row.append(body);
     const acts = el('div', 'acts');
-    if (t.sid) acts.append(iconButton('↗', '跳到 ' + (t.agent || 'Agent'), () => jumpTask(t)));
-    acts.append(iconButton('✓', '标记完成', () => markTask(t, 'done')));
-    acts.append(iconButton('✕', '忽略', () => markTask(t, 'ignore')));
+    if (t.sid) acts.append(roundButton('↗', 'jump', '跳到 ' + (t.agent || 'Agent'), () => jumpTask(t)));
+    acts.append(roundButton('✓', 'done', '标记完成', () => markTask(t, 'done')));
     row.append(acts);
+    row.addEventListener('contextmenu', e => { e.preventDefault(); openMenu(e.clientX, e.clientY, t); });
     rows.append(row);
   });
+  rows.scrollTop = Math.min(rows.scrollTop, Math.max(0, list.length - MAX_ROWS) * ROW_H);
+  updateScrollInfo();
   const handled = tasks.filter(t => state.done[t.id] || state.ignored[t.id]).length;
   const restore = $('restore');
   restore.hidden = !handled;
-  restore.textContent = handled ? '恢复已处理的 ' + handled + ' 条' : '';
+  restore.textContent = handled ? '恢复 ' + handled + ' 条' : '';
   renderFoot();
 }
 
@@ -211,6 +259,7 @@ dragBar.addEventListener('dragstart', e => e.preventDefault());
 dragBar.addEventListener('pointerdown', e => {
   if (e.button !== 0 || e.target.closest('button')) return;
   clearTimeout(hideTimer);
+  closeMenu();
   dragging = true;
   invoke('drag').then(async () => {
     dragging = false;
@@ -221,7 +270,7 @@ dragBar.addEventListener('pointerdown', e => {
 
 $('panel').addEventListener('mouseenter', () => clearTimeout(hideTimer));
 $('panel').addEventListener('mouseleave', () => {
-  if (!state.dock || state.pinned || dragging || hidden) return;
+  if (!state.dock || state.pinned || dragging || hidden || !menu.hidden) return;
   clearTimeout(hideTimer);
   hideTimer = setTimeout(() => hideToTab(), HIDE_DELAY);
 });
@@ -253,6 +302,10 @@ $('restore').addEventListener('click', () => {
   render();
   if (!hidden) layoutPanel(false).catch(() => {});
 });
+$('rows').addEventListener('scroll', updateScrollInfo);
+document.addEventListener('click', closeMenu);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenu(); });
+window.addEventListener('blur', closeMenu);
 
 matchMedia('(prefers-color-scheme:dark)').addEventListener?.('change', theme);
 

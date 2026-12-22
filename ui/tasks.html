@@ -10,6 +10,7 @@
   <div id="tab" class="tab" role="button" tabindex="0" aria-label="展开任务卡片">
     <span class="dot" id="tab-dot"></span>
     <span id="tab-label" class="tab-label"></span>
+    <span id="tab-sub" class="tab-sub">条</span>
   </div>
   <section id="panel" class="panel" aria-label="正在进行的任务">
     <header id="drag-bar">
@@ -22,6 +23,7 @@
       <button id="close" class="icon" type="button" title="关闭任务卡片" aria-label="关闭任务卡片">×</button>
     </header>
     <main id="rows" aria-live="polite"></main>
+    <div id="scroll-info" class="scroll-info" hidden></div>
     <footer>
       <span id="foot-note"></span>
       <button id="restore" class="link" type="button" hidden></button>
