@@ -35,3 +35,15 @@ test('toolbar and detail script syntax',()=>{
  assert.equal((page.match(/id="search-panel"/g)||[]).length,1);
  assert.ok(page.includes('窗口查找')&&page.includes('在命令行恢复')&&page.includes('只看我的提问'));
 });
+
+test('one click requests the desktop without a launch confirmation', async()=>{
+ const calls=[];
+ const sandbox=vm.createContext({jpost:async(path,body)=>{calls.push([path,body]);return {ok:true,text:'ok'}},
+  toast:()=>{},setTimeout:fn=>fn()});
+ vm.runInContext(block('async function jump(b)','function fmt(ts)'),sandbox);
+ await sandbox.jump({dataset:{sid:'dsh|session-1',lv:'focus'}});
+ assert.equal(calls.length,1);
+ assert.equal(calls[0][0],'/api/open');
+ assert.equal(calls[0][1].level,'focus');
+ assert.doesNotMatch(page,/can_start|没有找到已打开的客户端窗口/);
+});

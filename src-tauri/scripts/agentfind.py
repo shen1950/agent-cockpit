@@ -416,7 +416,7 @@ def read_lines(path: Path):
 TRAE_SOURCE = "trae-cn"
 TRAE_LABEL = "TraeWork CN"
 
-DISPLAY_NAMES = {".workbuddy-ai": "WorkBuddy AI", ".codebuddy": "CodeBuddy",
+DISPLAY_NAMES = {"dsh": "DeepSeek Harness", ".workbuddy-ai": "WorkBuddy AI", ".codebuddy": "CodeBuddy",
                  ".qwenworkcn": "千问办公", "opencode": "OpenCode"}
 
 
@@ -571,7 +571,7 @@ def discover_sources():
     add(TRAE_SOURCE, TRAE_LABEL, "trae_memory", [HOME / ".trae-cn/memory/projects"])
     add("vscode-copilot", "VS Code Copilot", "copilot_db",
         [HOME / "AppData/Roaming/Code/User/globalStorage/github.copilot-chat"])
-    add("dsh", "DeepSeek DSH", "dsh_jsonl_zst", [HOME / ".dsh/sessions"])
+    add("dsh", "DeepSeek Harness", "dsh_jsonl_zst", [HOME / ".dsh/sessions"])
 
     # AStudio（Acode / 科大讯飞星辰）：rollout JSONL 在 acode-home-overlay/sessions/
     astudio_home = os.environ.get("AGENTFIND_ASTUDIO_HOME")
@@ -1398,8 +1398,8 @@ def _zstd_decompress(raw: bytes):
         return b""
 
 
-def parse_dsh_file(path: Path, sid="dsh", label="DeepSeek DSH"):
-    """DeepSeek DSH：~/.dsh/sessions/<工作区>/session-<uuid>/session.vN.jsonl.zstd。"""
+def parse_dsh_file(path: Path, sid="dsh", label="DeepSeek Harness"):
+    """DeepSeek Harness：~/.dsh/sessions/<工作区>/session-<uuid>/session.vN.jsonl.zstd。"""
     raw = _zstd_decompress(path.read_bytes())
     if not raw:
         return []
@@ -1424,6 +1424,8 @@ def parse_dsh_file(path: Path, sid="dsh", label="DeepSeek DSH"):
             continue
         ts = to_epoch(r.get("time")) or p.started
         d = r["data"]
+        if kind == "session/title" and isinstance(d.get("title"), str) and d["title"].strip():
+            p.title = d["title"].strip()[:200]
         # system/assistant 把内容嵌在 data.message 里，user/message 直接放 data 上
         msg = d.get("message") if isinstance(d.get("message"), dict) else d
         role = msg.get("role")
@@ -2123,6 +2125,8 @@ def trae_ide_url(key):
 
 
 def with_trae_fields(item):
+    if item['source']=='dsh':
+        item['title']=dsh_title(item['sid'].partition('|')[2]) or item['title']
     if item['source']==TRAE_SOURCE:
         key = trae_id(item['src_file'])
         if key and trae_titles().get(key,'') is not None:
@@ -2454,14 +2458,10 @@ OPENERS = {
     ".workbuddy-ai": "workbuddy-ai://chat/{sid}",
     ".qoder-cn": "qoder-cn://chat/open?sessionId={sid}",
     ".qoder": "qoder://chat/open?sessionId={sid}",
-    "raccoon": "raccoon-work://local-agent?id={sid}",
 }
 APP_LINKS = {
-    "zcode": "zcode://", "dsh": "dsh://open",
-    "opencode": "opencode://open-project?directory={dir}",
     ".qwenworkcn": "qwenwork-cn://notification-click",
     ".catpaw": "catpaw-app://", TRAE_SOURCE: "trae-cn://",
-    "antigravity": "antigravity://",
 }
 DEFAULT_OPENER = {"level": "file", "kind": "file"}
 OPEN_TEXT = {"chat": "已向客户端发送会话链接", "terminal": "已在终端请求恢复会话",
@@ -2539,7 +2539,7 @@ def chat_targets(root, source):
     else:
         name = "com.qodercn.app.stable" if source == ".qoder-cn" else "com.qoder.app.stable"
         paths = [root / name / "main.sqlite"]
-        sql = "select session_id from chat_sessions"
+        sql = "select session_id from chat_sessions where deleted_at is null"
     targets = {}
     for path in paths:
         if not path.is_file() or not path.is_absolute():
@@ -2547,7 +2547,10 @@ def chat_targets(root, source):
         try:
             db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.15)
             try:
-                for sid, *ids in db.execute(sql):
+                query=sql
+                if source!='.qwenworkcn' and 'deleted_at' not in {x[1] for x in db.execute('pragma table_info(chat_sessions)')}:
+                    query='select session_id from chat_sessions'
+                for sid, *ids in db.execute(query):
                     if not sid or not all(ids):
                         continue
                     target = tuple(str(v) for v in ids)
@@ -2582,8 +2585,131 @@ CLIENTS = {
     'zcode': ('ZCode.exe',), 'opencode': ('OpenCode.exe',),
     '.qoder-cn': ('Qoder CN.exe', 'QoderCN.exe'), '.qoder': ('Qoder.exe',),
     '.qwenworkcn': ('QwenWorkCN.exe', 'QwenWork CN.exe'), 'raccoon': ('商汤小浣熊.exe',),
+    'doubao': ('Doubao.exe',), 'astudio': ('AStudio.exe',),
     '.catpaw': ('妙手.exe',), 'dsh': ('DeepSeek Harness.exe',), 'antigravity': ('Antigravity.exe',)
 }
+
+
+# Shell.Application 自身可能在调用进程内运行。必须取得桌面 Explorer 的
+# Document.Application，否则从打包客户端启动的 AgentFind 会把包身份传给下游。
+_DESKTOP_OPEN = r"""
+$ErrorActionPreference='Stop'
+$target=[Console]::In.ReadToEnd() | ConvertFrom-Json
+$handle=0
+$desktop=(New-Object -ComObject Shell.Application).Windows().FindWindowSW(0,$null,8,[ref]$handle,1)
+if(!$handle -or $desktop.FullName -ine (Join-Path $env:SystemRoot 'explorer.exe')){exit 2}
+$desktop.Document.Application.ShellExecute([string]$target.path,'','','open',1)
+"""
+_APP_IDS = {'astudio':'cn.xfyun.acode', 'doubao':'Doubao.ChatApp'}
+_HISTORY_SCHEMES = {'dsh':'dsh', 'antigravity':'antigravity', 'raccoon':'raccoon-work',
+                    TRAE_SOURCE:'trae-cn','zcode':'zcode','opencode':'opencode'}
+_WINDOW_LOCKS = {s:threading.Lock() for s in CLIENTS}
+_LAST_START = {}
+
+
+def launch_desktop(source, url=None):
+    """只接受固定应用标识、经核对的安装路径或本地生成的会话链接。"""
+    if url:
+        schemes={s:link.split(':')[0] for s,link in {**APP_LINKS,**OPENERS}.items()}
+        schemes.update({'codex':'codex','.qoder':'qoder','.qoder-cn':'qoder-cn'})
+        if (source not in schemes or not url.startswith(schemes[source]+'://')
+                or not re.fullmatch(r'[A-Za-z0-9_:/?&=%.-]{1,1024}',url)):
+            raise ValueError('无法确认应用链接')
+        target=url
+    elif source in _APP_IDS:
+        target='shell:AppsFolder\\'+_APP_IDS[source]
+    else:
+        app=protocol_exe(_HISTORY_SCHEMES[source])
+        if not app or app.name.lower() not in {n.lower() for n in CLIENTS[source]} or not app.is_file():
+            raise ValueError('找不到对应的已安装客户端')
+        target=str(app)
+    ps=Path(os.environ.get('SystemRoot',''))/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    if not ps.is_absolute() or not ps.is_file():
+        raise ValueError('无法调用 Windows 桌面')
+    try:
+        result=subprocess.run([str(ps),'-NoLogo','-NoProfile','-NonInteractive','-Command',_DESKTOP_OPEN],
+                              input=json.dumps({'path':target}).encode('ascii'),
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                              timeout=8,creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        raise ValueError('桌面启动响应超时，请检查客户端窗口') from None
+    if result.returncode:
+        raise ValueError('Windows 桌面未能打开应用，请检查安装状态')
+
+
+def client_running(source):
+    """托盘、启动中或标题尚未就绪的窗口可能不在 EnumWindows 的候选中。"""
+    if os.name!='nt':
+        return False
+    class ProcessEntry(ctypes.Structure):
+        _fields_=[('size',wt.DWORD),('usage',wt.DWORD),('pid',wt.DWORD),
+                  ('heap',ctypes.c_size_t),('module',wt.DWORD),('threads',wt.DWORD),
+                  ('parent',wt.DWORD),('priority',wt.LONG),('flags',wt.DWORD),
+                  ('exe',wt.WCHAR*260)]
+    names={name.lower() for name in CLIENTS[source]}
+    k=ctypes.WinDLL('kernel32',use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype=wt.HANDLE
+    h=k.CreateToolhelp32Snapshot(2,0)
+    if h==wt.HANDLE(-1).value:
+        raise ValueError('无法确认应用运行状态')
+    entry=ProcessEntry()
+    entry.size=ctypes.sizeof(entry)
+    try:
+        more=k.Process32FirstW(wt.HANDLE(h),ctypes.byref(entry))
+        while more:
+            if entry.exe.lower() in names:
+                return True
+            more=k.Process32NextW(wt.HANDLE(h),ctypes.byref(entry))
+        if ctypes.get_last_error()!=18:  # ERROR_NO_MORE_FILES
+            raise ValueError('无法确认应用运行状态')
+        return False
+    finally:
+        k.CloseHandle(wt.HANDLE(h))
+
+
+def open_desktop(con,source,sid,op,url):
+    # 同一应用串行查找/启动。冷启动阶段不能让第二次点击再次创建进程。
+    lock=_WINDOW_LOCKS[source]
+    if not lock.acquire(blocking=False):
+        return {'error':'正在定位会话，请稍候'}
+    try:
+        ide=op['kind']=='trae-ide'
+        client=None if ide else desktop_client(source)
+        if client is None and not ide and client_running(source):
+            for _ in range(8):
+                time.sleep(.25)
+                client=desktop_client(source)
+                if client:
+                    break
+            if not client:
+                return {'error':'应用进程已在运行，但没有可识别的窗口。请从托盘恢复后再试'}
+        if client is None:
+            if time.monotonic()-_LAST_START.get(source,-60)<20:
+                return {'error':'应用正在启动，请稍候'}
+            _LAST_START[source]=time.monotonic()
+            launch_desktop(source,url)
+            if ide:
+                return {'ok':True,'level':'trae-ide','text':'已发送 IDE 历史链接，是否可用由 Trae 校验','copy':''}
+            if op['kind']!='focus':
+                return {'ok':True,'level':op['level'],'text':OPEN_TEXT[op['level']],
+                        'copy':sid.partition('|')[2] if op['level']=='app' else ''}
+            for _ in range(32):
+                time.sleep(.25)
+                client=desktop_client(source)
+                if client:
+                    time.sleep(.65)
+                    break
+            if not client:
+                return {'error':'已请求启动应用，尚未找到可定位的窗口'}
+        if op['kind']=='focus':
+            return focus_history(con,source,sid,client)
+        if op['level']=='chat':
+            client(url)
+            return {'ok':True,'level':'chat','text':'已将会话链接交给原窗口','copy':''}
+        client()
+        return {'ok':True,'level':'app','text':'已切回原窗口','copy':sid.partition('|')[2]}
+    finally:
+        lock.release()
 
 
 def desktop_client(source):
@@ -2634,7 +2760,7 @@ def desktop_client(source):
         return None
     hwnd, pid, path = next(iter(found.values()))
     receiver = None
-    if source in ('codex', '.workbuddy', '.workbuddy-ai', '.qoder-cn', '.qoder', '.qwenworkcn', 'raccoon'):
+    if source in ('codex', '.workbuddy', '.workbuddy-ai', '.qoder-cn', '.qoder', '.qwenworkcn'):
         h = None
         for i in range(512):
             h = u.FindWindowExW(wt.HWND(-3), wt.HWND(h), 'Chrome_MessageWindow', None)
@@ -2652,7 +2778,7 @@ def desktop_client(source):
                 raise ValueError('未找到原窗口的链接入口')
             scheme = {'codex':'codex://threads/', '.workbuddy':'workbuddy://chat/',
                       '.workbuddy-ai':'workbuddy-ai://chat/', '.qoder-cn':'qoder-cn://chat/open?sessionId=',
-                      '.qoder':'qoder://chat/open?sessionId=', 'raccoon':'raccoon-work://local-agent?id=',
+                      '.qoder':'qoder://chat/open?sessionId=',
                       '.qwenworkcn':'qwenwork-cn://notification-click?chatId='}[source]
             if not url.startswith(scheme) or len(url)>1024 or not re.fullmatch(r'[A-Za-z0-9_:/?&=%.-]+',url):
                 raise ValueError('会话链接不符合客户端格式')
@@ -2676,92 +2802,216 @@ def desktop_client(source):
 
 
 
-# 只接受原窗口左侧可见的唯一同名会话项，不用全局按键、图像坐标或输入框。
-# 固定脚本不拼接任何会话内容，参数通过标准输入 JSON 传入。
+# 仅操作已核对进程的窗口。链接按完整会话 ID 匹配，标题仅允许唯一命中。
+# 通过标准输入传参，不向客户端发送全局按键，不拼接脚本或点击坐标。
 _SELECT_HISTORY = r"""
 $ErrorActionPreference='Stop'
 [Console]::InputEncoding=[System.Text.UTF8Encoding]::new()
 $req=[Console]::In.ReadToEnd() | ConvertFrom-Json
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $ae=[System.Windows.Automation.AutomationElement]
-$tw=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+$ct=[System.Windows.Automation.ControlType]
+$scope=[System.Windows.Automation.TreeScope]::Descendants
 $root=$ae::FromHandle([intptr][long]$req.hwnd)
 if($root.Current.ProcessId -ne $req.pid){exit 2}
-$cond=[System.Windows.Automation.PropertyCondition]::new($ae::NameProperty,[string]$req.title)
-$scope=[System.Windows.Automation.TreeScope]::Descendants
-$rect=$root.Current.BoundingRectangle
-if($rect.Width -lt 480){exit 3}
-function Find-HistoryItem {
-    $matchesFound=@{}
+function Read-Link($e) {
+    $v=$null
+    if($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$v)){return $v.Current.Value}
+}
+function Test-TraeLink([string]$link) {
+    $uri=$null
+    if(![uri]::TryCreate($link,[UriKind]::Absolute,[ref]$uri) -or $uri.UserInfo -or $uri.Fragment){return $false}
+    $local=$uri.Scheme -in 'http','https' -and $uri.Host -in '127.0.0.1','localhost'
+    $app=$uri.Scheme -eq 'vscode-file' -and $uri.Host -eq 'vscode-app'
+    return (($local -or $app) -and $uri.AbsolutePath -ceq ('/session/'+$req.key))
+}
+function Is-Target($e) {
+    $p=$e.Current
+    if($p.IsOffscreen -or !$p.IsEnabled){return $false}
+    $r=$p.BoundingRectangle
+    if($rect.Width -lt 480 -or $r.IsEmpty -or $r.Height -gt 160 -or $r.Left -lt $rect.Left -or $r.Left -gt ($rect.Left+$rect.Width*.38) -or $r.Top -lt $rect.Top+32 -or $r.Bottom -gt $rect.Bottom){return $false}
+    if($req.source -eq 'antigravity'){
+        return ($p.ControlType -eq $ct::Hyperlink -and (Read-Link $e) -cmatch $urlPattern)
+    }
+    if($req.source -eq 'dsh'){
+        return ($p.ControlType -eq $ct::TreeItem -and $p.ClassName -match '_sessionRow\b' -and $p.Name -cmatch $namePattern)
+    }
+    if($req.source -eq 'zcode'){
+        # 任务行和行内的归档、置顶按钮互相独立。只调用整行，且必须有完整标题。
+        if($p.ControlType -notin $ct::ListItem,$ct::Button -or $p.ClassName -cnotmatch '(?:^|\s)group/task-(?:row|item)(?:\s|$)'){return $false}
+        if($p.Name -ceq $req.title){return $true}
+        $label=[System.Windows.Automation.PropertyCondition]::new($ae::NameProperty,[string]$req.title)
+        foreach($child in $e.FindAll($scope,$label)){
+            if($child.Current.ControlType -eq $ct::Text){return $true}
+        }
+        return $false
+    }
+    if($req.source -eq 'trae-cn' -and $p.ControlType -eq $ct::Hyperlink){
+        return (Test-TraeLink (Read-Link $e))
+    }
+    if(!$req.title -or $p.Name -cne $req.title){return $false}
+    if($req.source -eq 'raccoon'){
+        return ($p.ControlType -eq $ct::Button -and $p.ClassName -match '\bsidebar-task-content\b')
+    }
+    return ($p.ControlType -eq $ct::TreeItem -or $p.ControlType -eq $ct::ListItem)
+}
+$urlPattern='^http://127\.0\.0\.1:\d+/c/'+[regex]::Escape([string]$req.key)+'(?:\?[^#]*)?$'
+$namePattern='^'+[regex]::Escape([string]$req.title)+'(?:\s+(?:刚刚|\d+(?:秒|分钟|小时|天|个月|周|年)(?:前)?))?$'
+$cond=if($req.source -eq 'antigravity'){
+    [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,$ct::Hyperlink)
+}elseif($req.source -eq 'zcode'){
+    [System.Windows.Automation.OrCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,$ct::ListItem),
+        [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,$ct::Button))
+}elseif($req.source -eq 'trae-cn'){
+    [System.Windows.Automation.OrCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,$ct::Hyperlink),
+        [System.Windows.Automation.PropertyCondition]::new($ae::NameProperty,[string]$req.title))
+}elseif($req.source -eq 'dsh'){
+    [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,$ct::TreeItem)
+}else{
+    [System.Windows.Automation.PropertyCondition]::new($ae::NameProperty,[string]$req.title)
+}
+for($try=0;$try -lt 6;$try++){
+    if($root.Current.ProcessId -ne $req.pid){exit 2}
+    $rect=$root.Current.BoundingRectangle
+    $found=@()
     foreach($e in $root.FindAll($scope,$cond)){
-        $v=$e.Current
-        if($v.IsOffscreen -or !$v.IsEnabled){continue}
-        $r=$v.BoundingRectangle
-        if($r.IsEmpty -or $r.Left -lt $rect.Left -or $r.Left -gt ($rect.Left+$rect.Width*.38) -or $r.Top -lt $rect.Top+32 -or $r.Bottom -gt $rect.Bottom){continue}
-        $x=$e
-        for($i=0;$i -lt 4 -and $x;$i++){
-            $c=$x.Current
-            if($c.ControlType -eq [System.Windows.Automation.ControlType]::ListItem -or $c.ControlType -eq [System.Windows.Automation.ControlType]::TreeItem){
-                if($c.BoundingRectangle.Height -gt 125 -or $c.IsOffscreen -or !$c.IsEnabled){break}
-                $item=$null
-                if($x.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$item)){
-                    $matchesFound[($x.GetRuntimeId() -join ',')]=$item
-                }
-                break
+        if(Is-Target $e){$found+=$e}
+    }
+    if($found.Count -gt 1 -and $req.source -eq 'trae-cn'){
+        $found=@($found | Where-Object {$_.Current.ControlType -eq $ct::Hyperlink})
+    }
+    if($found.Count -gt 1){exit 4}
+    if($found.Count -eq 1){break}
+    Start-Sleep -Milliseconds 210
+}
+if($found.Count -ne 1 -or $root.Current.ProcessId -ne $req.pid -or !(Is-Target $found[0])){exit 4}
+$item=$null
+if($req.source -in 'antigravity','raccoon','zcode' -or $found[0].Current.ControlType -eq $ct::Hyperlink){
+    if(!$found[0].TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$item)){exit 5}
+    $item.Invoke()
+    $docs=[System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,$ct::Document)
+    for($i=0;$i -lt 12;$i++){
+        Start-Sleep -Milliseconds 120
+        if($req.source -eq 'zcode'){
+            foreach($row in $root.FindAll($scope,$cond)){
+                if($row.Current.ClassName -cmatch '(?:^|\s)bg-selected(?:\s|$)' -and (Is-Target $row)){exit 0}
             }
-            $x=$tw.GetParent($x)
+            continue
+        }
+        foreach($doc in $root.FindAll($scope,$docs)){
+            if($doc.Current.IsOffscreen){continue}
+            $link=Read-Link $doc
+            if($req.source -eq 'trae-cn' -and (Test-TraeLink $link)){exit 0}
+            if($req.source -eq 'antigravity' -and $link -cmatch $urlPattern){exit 0}
+            if($req.source -eq 'raccoon' -and $link -cmatch ('[?&]id='+[regex]::Escape($req.key)+'(&|$)')){exit 0}
         }
     }
-    return $matchesFound
+    exit 6
 }
-$items=Find-HistoryItem
-if($items.Count -ne 1){exit 4}
-$item=@($items.Values)[0]
-if($item -is [System.Windows.Automation.SelectionItemPattern]){
+if($found[0].TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$item)){
     $item.Select()
-    Start-Sleep -Milliseconds 240
+    if($req.source -eq 'dsh'){
+        for($i=0;$i -lt 18;$i++){
+            Start-Sleep -Milliseconds 140
+            if($root.Current.Name -ceq ($req.title+' — DeepSeek Harness')){exit 0}
+        }
+        exit 6
+    }
+    Start-Sleep -Milliseconds 420
     if($item.Current.IsSelected){exit 0}
 }
 exit 5
 """
 
 
-def select_history(client, title):
-    if not title or len(title.strip())<5 or len(title)>200 or any(ord(x)<32 for x in title):
+def select_history(client, title, source, key):
+    if source==TRAE_SOURCE and not re.fullmatch('[0-9a-f]{24}',key):
+        return False
+    if source not in ('antigravity',TRAE_SOURCE) and (not title or len(title.strip())<3 or len(title)>200 or any(ord(x)<32 for x in title)):
         return False
     try:
         ps = Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
         if not ps.is_file():
             return False
-        args = json.dumps({'hwnd':client.hwnd, 'pid':client.pid, 'title':title})
+        args = json.dumps({'hwnd':client.hwnd, 'pid':client.pid, 'title':title, 'source':source, 'key':key})
         rc = subprocess.run([str(ps),'-NoLogo','-NoProfile','-NonInteractive','-Command',_SELECT_HISTORY],
                             input=args.encode('ascii'),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                            timeout=5,creationflags=subprocess.CREATE_NO_WINDOW).returncode
+                            timeout=7,creationflags=subprocess.CREATE_NO_WINDOW).returncode
         return rc==0
     except (OSError, KeyError, subprocess.TimeoutExpired):
         return False
 
 
+def dsh_title(key):
+    # 已有索引里的标题往往是第一句话，客户端侧栏采用后生成的标题。
+    if not re.fullmatch(r'(?:session-)?[a-fA-F0-9-]{36}',key):
+        return ''
+    path=HOME/'.dsh/storages/session_projcache/sessions'/(key+'.json')
+    try:
+        value=json.loads(path.read_text(encoding='utf8'))['record']['rows']['title']['val']
+        return value.strip() if isinstance(value,str) else ''
+    except (OSError,ValueError,KeyError,TypeError):
+        return ''
+
+
+def zcode_history(path,key):
+    """子任务没有独立侧栏条目，只定位同一客户端库中的上级对话。"""
+    if not path or not Path(path).is_absolute() or not Path(path).is_file():
+        return None
+    db=sqlite3.connect(Path(path).as_uri()+'?mode=ro',uri=True,timeout=.3)
+    try:
+        for _ in range(8):
+            record=db.execute('select title,task_type,parent_id from session where id=? '
+                              'and time_deleted is null and time_archived is null',(key,)).fetchone()
+            if not record:
+                return None
+            title,kind,parent=record
+            if kind not in ('subagent_child','selection_side_chat'):
+                count=db.execute("select count(*) from session where title=? and time_deleted is null "
+                                 "and time_archived is null and coalesce(task_type,'') not in "
+                                 "('subagent_child','selection_side_chat')",(title,)).fetchone()[0]
+                return key,title or '',bool(title and count==1)
+            if not parent:
+                return None
+            key=parent
+    finally:
+        db.close()
+
+
 def focus_history(con, source, sid, client):
-    with NO_LOCK:
-        row=con.execute('select title,src_file from session where sid=?',(sid,)).fetchone()
-        title=row['title'] or ''
-        key=sid.partition('|')[2]
-        if source==TRAE_SOURCE:
-            key=trae_id(row['src_file'])
-            titles=trae_titles()
-            title=titles.get(key) or ''
-            unique=bool(title) and list(titles.values()).count(title)==1
-            if titles.get(key,'') is None:
-                key=''
-        else:
-            unique=bool(title) and con.execute(
-                'select count(*) from session where source=? and title=?',(source,title)).fetchone()[0]==1
+    row=con.execute('select title,src_file from session where sid=?',(sid,)).fetchone()
+    title=row['title'] or ''
+    raw=key=sid.partition('|')[2]
+    if source==TRAE_SOURCE:
+        key=trae_id(row['src_file'])
+        titles=trae_titles()
+        title=titles.get(key) or ''
+        if titles.get(key,'') is None:
+            key=''
+        if title and list(titles.values()).count(title)!=1:
+            title=''
+        unique=bool(key)
+    elif source=='dsh':
+        title=dsh_title(key)
+        unique=bool(title) and sum(dsh_title(r[0].partition('|')[2])==title for r in
+                                   con.execute('select sid from session where source=?',(source,)))==1
+    elif source=='zcode':
+        key,title,unique=zcode_history(row['src_file'],key) or (key,title,False)
+    elif source=='antigravity':
+        unique=bool(re.fullmatch('[0-9a-f-]{36}',key))
+    else:
+        unique=bool(title) and con.execute(
+            'select count(*) from session where source=? and title=?',(source,title)).fetchone()[0]==1
     client()
-    if unique and select_history(client, title):
-        return {'ok':True,'level':'focus','text':'已在原窗口选择同名会话，请核对内容','copy':''}
-    return {'ok': True, 'level':'focus', 'text':'已切回原窗口，未能自动选中。请在历史记录中查找',
-            'hint':title or key or row['title'], 'resume_id':key, 'copy':''}
+    parent=source=='zcode' and key!=raw
+    if unique and select_history(client,title,source,key):
+        msg='已定位到上级会话' if parent else '已在客户端选中会话'
+        return {'ok':True,'level':'focus','text':msg,'copy':''}
+    msg='已打开客户端，未确认切换。可查找'+('上级会话' if parent else '会话')
+    return {'ok':True,'level':'focus','text':msg,'hint':title or key or row['title'],
+            'resume_id':key,'copy':''}
 
 
 def opener_for(source, sid="", refresh=False, terminal=False):
@@ -2771,7 +3021,7 @@ def opener_for(source, sid="", refresh=False, terminal=False):
     if source in (".workbuddy-ai", "codex", ".claude") and not re.fullmatch(
             r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", raw):
         return DEFAULT_OPENER
-    if source in (TRAE_SOURCE,'zcode','opencode') and not terminal:
+    if (source in _HISTORY_SCHEMES or source in _APP_IDS) and not terminal:
         return {'level':'focus','kind':'focus'}
     route = OPENERS.get(source)
     if source in (".qoder", ".qoder-cn", ".qwenworkcn"):
@@ -2786,8 +3036,8 @@ def opener_for(source, sid="", refresh=False, terminal=False):
         route = route_data("cli", refresh).get(source)
         if source == "zcode" and not re.fullmatch(r"sess_[0-9a-fA-F-]{36}", raw):
             route = None
-        if source=='codex' and not terminal and not isinstance(route,str):
-            return {'level':'focus','kind':'focus'}
+        if source=='codex' and not terminal:
+            route='codex://threads/{sid}'
         if isinstance(route, tuple):
             return {"level": "terminal", "kind": "console", "argv": route}
     if route:
@@ -2812,24 +3062,23 @@ def reveal_file(path):
     return False
 
 
-def open_session(con, sid, expected=None, allow_start=False):
-    """跳回原对话。只接受索引里已存在的 sid，参数一律按列表交给 CreateProcess，不拼 shell。"""
+def open_session(con, sid, expected=None, explicit_ide=False):
+    """只接受索引内的会话，客户端、协议、命令行均由服务端选择。"""
     with NO_LOCK:
         row = con.execute("select source, project, src_file from session where sid=?",
                           (sid,)).fetchone()
     if row is None:
         return {"error": "这场会话不在索引里，刷新一次再试"}
     source=row['source']
-    if source==TRAE_SOURCE and expected=='trae-ide' and allow_start:
+    if source==TRAE_SOURCE and expected=='trae-ide' and explicit_ide:
         url=trae_ide_url(trae_id(row['src_file']))
         app=protocol_exe('trae-cn')
         if not url or not app or app.name.lower()!='trae cn.exe' or not app.is_file():
             return {'error':'无法确认 Trae IDE 的账号或协议，未发送链接'}
         try:
-            os.startfile(url)
-        except OSError:
-            return {'error':'Trae IDE 未能接收链接'}
-        return {'ok':True,'level':'trae-ide','text':'已发送 IDE 历史链接，是否可用由 Trae 校验','copy':''}
+            return open_desktop(con,source,sid,{'kind':'trae-ide'},url)
+        except (OSError,ValueError) as error:
+            return {'error':str(error)}
     op = opener_for(source, sid, refresh=True, terminal=expected=='terminal')
     if expected is not None and expected != op["level"]:
         return {"error": "客户端会话状态已变化，请重新连接后再试"}
@@ -2837,21 +3086,10 @@ def open_session(con, sid, expected=None, allow_start=False):
     err = ""
     try:
         if op["kind"] in ("url","focus"):
-            client=desktop_client(source)
-            if op["kind"]=="focus":
-                if client is None:
-                    return {"error":"未找到原窗口。请先打开客户端，再点「窗口查找」"}
-                return focus_history(con,source,sid,client)
-            url=op["tpl"].format(sid=quote(raw,safe=""),dir=quote(row["project"] or "",safe=""))
-            if client:
-                if op["level"]=="chat":
-                    client(url)
-                    return {"ok":True,"level":"chat","text":"已将会话链接交给原窗口","copy":""}
-                client()
-                return {"ok":True,"level":"app","text":"已切回原窗口","copy":raw}
-            if not allow_start or source=='codex':
-                return {"error":"未找到正在运行的客户端窗口","can_start":source!='codex'}
-            os.startfile(url)
+            url=None
+            if op["kind"]=="url":
+                url=op["tpl"].format(sid=quote(raw,safe=""),dir=quote(row["project"] or "",safe=""))
+            return open_desktop(con,source,sid,op,url)
         elif op["kind"] == "console":
             if not re.fullmatch(r"[\w.:\-]{1,128}", raw):
                 return {"error": "会话 ID 格式异常，不启动外部命令"}
@@ -3019,7 +3257,7 @@ def desktop_feed(con):
                 except OSError:
                     pass
             if previous and previous[1] in ("choice","complete") and previous[0] > now-86400:
-                notifications.append({"sid":sid,"label":row["label"],"kind":previous[1],"at":previous[0],
+                notifications.append({"sid":sid,"label":display_label(row),"kind":previous[1],"at":previous[0],
                                       "summary":previous[2],"title":row["title"],
                                       # 新增路由只响应用户点击，桌面助手不自动切到新增的客户端。
                                       "can_focus":row["source"] in {".workbuddy", ".qoder", ".qoder-cn",
@@ -3186,7 +3424,7 @@ def live_tasks(con, force=False):
         rows.append({
             "id": "t:" + hashlib.sha1(f"{sid}|{_lt_norm(text)[:120]}".encode("utf-8")).hexdigest()[:12],
             "sid": sid, "group": group, "text": text,
-            "agent": s["label"] or s["source"] or "Agent",
+            "agent": display_label(s) or s["source"] or "Agent",
             "project": s["project_name"] or "",
             "session_title": _lt_clean((s["title"] or "")[:600]),
             "status": status, "ts": ts or float(s["started"] or 0),
@@ -3772,7 +4010,7 @@ function toast(t){const x=$('toast');x.textContent=t;x.classList.add('on');
 async function j(u){const r=await fetch(u);if(!r.ok)throw new Error(r.status);return r.json()}
 // 按会话能力显示入口。命令行恢复只作为桌面客户端的可选操作。
 const LVL={chat:['跳回对话','发送当前会话链接到对应的桌面客户端'],
- focus:['窗口查找','切回已打开的窗口，尝试选择历史列表中唯一同名的会话。不会新开窗口。'],
+ focus:['窗口查找','优先复用原窗口，未运行时自动启动。按会话编号或唯一标题查找侧栏记录。'],
  terminal:['命令行恢复','在新的终端窗口中恢复会话'],
  app:['打开应用','打开应用并复制会话 ID，供手动查找'],
  file:['定位文件','在资源管理器中选中原始记录']};
@@ -3784,24 +4022,11 @@ async function jump(b){
  const t=b.dataset.sid, lv=b.dataset.lv||'file';
  b.disabled=true;
  try{
-  let r=await jpost('/api/open',{sid:t,level:lv,start:lv==='trae-ide'});
-  if(r.can_start){
-   if(!confirm('没有找到已打开的客户端窗口。要启动应用吗？这可能会打开新窗口。'))return;
-   r=await jpost('/api/open',{sid:t,level:lv,start:true});
-  }
+  const r=await jpost('/api/open',{sid:t,level:lv,start:lv==='trae-ide'});
   if(r.error){toast('跳不过去：'+r.error);return}
   if(r.hint){
-   const dialog=node('dialog','locate-hint');
-   dialog.style.cssText='color:inherit;background:var(--surface);max-width:min(390px,80vw);border:1px solid #aa997755;border-radius:10px;padding:16px;overflow-wrap:anywhere';
-   dialog.append(node('strong','',r.text),node('p','',r.hint));
-   const copy=node('button','ghost',r.hint===r.resume_id?'复制会话 ID':'复制标题');
-   copy.onclick=()=>{cp(r.hint);dialog.close()};
-   dialog.append(copy);
-   if(r.resume_id&&r.hint!==r.resume_id){
-    const id=node('button','ghost','复制会话 ID');id.onclick=()=>{cp(r.resume_id);dialog.close()};dialog.append(id);
-   }
-   const close=node('button','ghost','关闭');close.onclick=()=>dialog.close();dialog.append(close);
-   dialog.onclose=()=>dialog.remove();document.body.append(dialog);dialog.showModal();return;
+   toast(r.text+'「'+r.hint.slice(0,52)+(r.hint.length>52?'…':'')+'」');
+   return;
   }
   if(r.copy){try{await navigator.clipboard.writeText(r.copy)}catch(_){prompt('手动复制会话 ID：',r.copy);return}}
   toast(r.text+(r.copy?'，会话 ID 已复制':''))
@@ -4352,14 +4577,15 @@ async function openS(id,targetSeq=null){
  if(s.trae_ide_available){
   const link=node('button','ghost','尝试用 Trae IDE 打开');
   link.dataset.sid=s.sid;link.dataset.lv='trae-ide';
-  link.onclick=()=>{if(confirm('Trae 会用原账号和会话 ID 查找历史记录。这可能打开另一个 IDE 窗口，继续吗？'))jump(link)};
+  link.title='将交给 Trae IDE 打开，可能另开 IDE 窗口';
+  link.onclick=()=>jump(link);
   $('detail-info').append(link);
  }
  if(s.terminal_available){
   const cli=node('button','ghost','在命令行恢复');
   cli.title='将另外打开终端窗口，用命令行恢复这场对话';
   cli.dataset.sid=s.sid;cli.dataset.lv='terminal';
-  cli.onclick=()=>{if(confirm('这会另外打开一个命令行窗口，继续吗？'))jump(cli)};
+  cli.onclick=()=>jump(cli);
   $('detail-info').append(cli);
  }
  $('info-toggle').onclick=()=>{

@@ -8,6 +8,7 @@ from unittest.mock import patch, Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src-tauri/scripts'))
 import agentfind as af
 
+real_launch=af.launch_desktop
 UUID = '12345678-1234-1234-1234-123456789abc'
 
 
@@ -16,6 +17,15 @@ class Board(unittest.TestCase):
         clients = patch.object(af, 'desktop_client', return_value=None)
         self.client = clients.start()
         self.addCleanup(clients.stop)
+        launches=patch.object(af,'launch_desktop',side_effect=AssertionError('unexpected desktop launch'))
+        launches.start()
+        self.addCleanup(launches.stop)
+        running=patch.object(af,'client_running',return_value=False)
+        self.running=running.start()
+        self.addCleanup(running.stop)
+        cooldown=patch.dict(af._LAST_START,clear=True)
+        cooldown.start()
+        self.addCleanup(cooldown.stop)
         self.db = sqlite3.connect(':memory:')
         self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
@@ -27,13 +37,27 @@ class Board(unittest.TestCase):
         return sid
 
     def test_no_duplicate_codex_window(self):
-        with patch.object(af.os,'startfile',create=True) as launch, patch.object(
+        with patch.object(af,'launch_desktop') as launch, patch.object(
                 af,'route_data',return_value={'codex':'codex://threads/{sid}'}):
             sid=self.add('codex')
+            self.assertTrue(af.open_session(self.db,sid,'chat')['ok'])
+            launch.assert_called_once_with('codex','codex://threads/'+UUID)
             self.assertIn('error',af.open_session(self.db,sid,'chat'))
+            launch.reset_mock()
             self.client.return_value=Mock(side_effect=ValueError('not delivered'))
             self.assertIn('error',af.open_session(self.db,sid,'chat'))
             launch.assert_not_called()
+
+    def test_running_without_hwnd_and_timeout_do_not_duplicate(self):
+        sid=self.add('codex')
+        self.running.return_value=True
+        with patch.object(af.time,'sleep'):
+            self.assertIn('error',af.open_session(self.db,sid,'chat'))
+        self.running.return_value=False
+        with patch.object(af,'launch_desktop',side_effect=ValueError('timeout')) as launch:
+            for _ in range(2):
+                self.assertIn('error',af.open_session(self.db,sid,'chat'))
+            launch.assert_called_once()
 
     def test_trae_summary_ids_and_dates(self):
         key='abcd'*6
@@ -47,19 +71,62 @@ class Board(unittest.TestCase):
         with patch.object(af,'trae_titles',return_value={key:'Meeting history'}), patch.object(af,'select_history',return_value=False) as select:
             result=af.open_session(self.db,sid,'focus')
             self.assertEqual(result['resume_id'],key)
-            select.assert_called_once_with(client,'Meeting history')
+            select.assert_called_once_with(client,'Meeting history','trae-cn',key)
 
     def test_zcode_desktop_by_default_never_opens_terminal(self):
-        sid=self.add('zcode','sess_'+UUID)
-        self.client.return_value=Mock()
-        with patch.object(af,'select_history',return_value=True) as select, patch.object(af.subprocess,'Popen') as launch:
-            self.assertEqual(af.opener_for('zcode',sid)['level'],'focus')
-            self.assertEqual(af.open_session(self.db,sid,'focus')['level'],'focus')
-            select.assert_called_once()
-            self.add('zcode','sess_other')
-            self.assertIn('hint',af.open_session(self.db,sid,'focus'))
-            select.assert_called_once()
-            launch.assert_not_called()
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'db.sqlite'
+            db=sqlite3.connect(path)
+            db.executescript("""
+                create table session(id,title,task_type,parent_id,time_deleted,time_archived);
+                insert into session values('sess_main','TieZ-Guling 项目','interactive',null,null,null);
+                insert into session values('sess_sub','sub','subagent_child','sess_main',null,null);
+                insert into session values('sess_side','side','selection_side_chat','sess_sub',null,null);
+                insert into session values('sess_fork','fork task','fork','sess_main',null,null);
+            """)
+            sid=self.add('zcode','sess_side',str(path))
+            client=self.client.return_value=Mock()
+            with patch.object(af,'select_history',return_value=True) as select, patch.object(af.subprocess,'Popen') as launch:
+                self.assertEqual(af.opener_for('zcode',sid)['level'],'focus')
+                self.assertIn('上级会话',af.open_session(self.db,sid,'focus')['text'])
+                select.assert_called_once_with(client,'TieZ-Guling 项目','zcode','sess_main')
+                self.assertEqual(af.zcode_history(str(path),'sess_fork')[0],'sess_fork')
+                db.execute("insert into session values('sess_other','TieZ-Guling 项目','interactive',null,null,null)")
+                db.commit()
+                self.assertIn('hint',af.open_session(self.db,sid,'focus'))
+                select.assert_called_once()
+                launch.assert_not_called()
+            db.close()
+
+    def test_focus_cold_start_and_no_file_fallback(self):
+        for source in ['raccoon','antigravity','dsh','doubao','astudio','trae-cn','zcode','opencode']:
+            with self.subTest(source=source), patch.object(af,'launch_desktop') as launch, \
+                    patch.object(af,'select_history',return_value=False),patch.object(af.time,'sleep'):
+                client=Mock()
+                self.client.side_effect=[None,client]
+                sid=self.add(source)
+                self.assertEqual(af.opener_for(source,sid)['level'],'focus')
+                result=af.open_session(self.db,sid,'focus')
+                self.assertIn('hint',result)
+                launch.assert_called_once_with(source,None)
+                client.assert_called_once_with()
+
+    def test_dsh_legacy_label_and_new_title(self):
+        self.assertEqual(af.display_label(dict(source='dsh',label='DeepSeek DSH')),'DeepSeek Harness')
+        with tempfile.TemporaryDirectory() as folder, patch.object(af,'HOME',Path(folder)):
+            cache=Path(folder)/'.dsh/storages/session_projcache/sessions'
+            cache.mkdir(parents=True)
+            (cache/(UUID+'.json')).write_text('{"record":{"rows":{"title":{"val":"新标题"}}}}',encoding='utf8')
+            sid=self.add('dsh')
+            client=self.client.return_value=Mock()
+            with patch.object(af,'select_history',return_value=True) as select:
+                self.assertTrue(af.open_session(self.db,sid,'focus')['ok'])
+                select.assert_called_once_with(client,'新标题','dsh',UUID)
+
+    def test_invalid_protocol_is_never_launched(self):
+        for url in ['file:///C:/x','codex://threads/x" --flag','cmd://bad']:
+            with self.assertRaises(ValueError):
+                real_launch('codex',url)
 
     def test_trae_scopes_and_optional_ide(self):
         key='f'*24
@@ -70,7 +137,7 @@ class Board(unittest.TestCase):
             self.assertNotIn('resume_id',af.with_trae_fields(dict(source='trae-cn',src_file=path)))
         with patch.object(af,'trae_titles',return_value={key:'Sample title'}), \
                 patch.object(af,'_TRAE_TITLES',(0,{},{key:'123'})), \
-                patch.object(af.os,'startfile',create=True) as launch:
+                patch.object(af,'launch_desktop') as launch:
             sid=self.add('trae-cn','trae:item',path)
             self.assertIn('error',af.open_session(self.db,sid,'trae-ide'))
             launch.assert_not_called()
@@ -81,8 +148,8 @@ class Board(unittest.TestCase):
         for source, link in [('.workbuddy', 'workbuddy://chat/'), ('.workbuddy-ai', 'workbuddy-ai://chat/'),
                              ('.qoder-cn', 'qoder-cn://chat/open?sessionId='),
                              ('.qoder', 'qoder://chat/open?sessionId='),
-                             ('codex', 'codex://threads/'), ('raccoon', 'raccoon-work://local-agent?id=')]:
-            with self.subTest(source=source), patch.object(af.os, 'startfile', create=True) as start, \
+                             ('codex', 'codex://threads/')]:
+            with self.subTest(source=source), patch.object(af,'launch_desktop') as start, \
                     patch.object(af, 'route_data', return_value={UUID: (), 'codex': 'codex://threads/{sid}'}):
                 client=self.client.return_value=Mock()
                 result = af.open_session(self.db, self.add(source), 'chat')
@@ -103,16 +170,14 @@ class Board(unittest.TestCase):
             db.close()
             targets = af.chat_targets(Path(d), '.qwenworkcn')
             with patch.object(af, 'route_data', return_value=targets), \
-                    patch.object(af.os, 'startfile', create=True) as start:
+                    patch.object(af,'launch_desktop') as start:
                 for raw in ('busy','missing'):
                     sid = self.add('.qwenworkcn', raw)
                     self.assertIn('error', af.open_session(self.db, sid, 'chat'))
                     self.assertEqual(af.opener_for('.qwenworkcn', sid)['level'], 'app')
                 sid=self.add('.qwenworkcn','s')
-                self.assertTrue(af.open_session(self.db,sid,'chat')['can_start'])
-                start.assert_not_called()
-                af.open_session(self.db,sid,'chat',allow_start=True)
-                start.assert_called_once_with('qwenwork-cn://notification-click?chatId=a%26b&subChatId=c')
+                self.assertTrue(af.open_session(self.db,sid,'chat')['ok'])
+                start.assert_called_once_with('.qwenworkcn','qwenwork-cn://notification-click?chatId=a%26b&subChatId=c')
 
     def test_terminal_argv_and_stale_session(self):
         with tempfile.TemporaryDirectory() as d:
