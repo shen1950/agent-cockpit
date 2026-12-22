@@ -22,13 +22,12 @@ function releaseLeader() {
   try {if(JSON.parse(localStorage.getItem(leaseKey)||'null')?.id===instanceId)localStorage.removeItem(leaseKey)} catch (_) {}
 }
 window.addEventListener('beforeunload',releaseLeader);
-const defaults = {appearance:'orb', theme:'system', voice:false, focus:false, pin:false, edge_hint:false, enabled:true, todos:[], seen:{}, taskDone:{}, taskIgnored:{}};
+const defaults = {appearance:'orb', theme:'system', voice:false, focus:false, pin:false, edge_hint:false, enabled:true, todos:[], seen:{}};
 let stored;
 try { stored = JSON.parse(localStorage.getItem(key) || '{}'); } catch (_) { stored = {}; }
-const settings = {...defaults, ...stored, todos:Array.isArray(stored.todos) ? stored.todos : [], seen:stored.seen || {}, taskDone:stored.taskDone || {}, taskIgnored:stored.taskIgnored || {}};
+const settings = {...defaults, ...stored, todos:Array.isArray(stored.todos) ? stored.todos : [], seen:stored.seen || {}};
 let view='ball', selected='alerts', anchor=null, edge='', feed={events:[],recent:[]}, alerts=[], previous=null;
-let liveTasks={tasks:[],waiting:0,running:0};
-let started=false, pollBusy=false, quotaBusy=false, taskBusy=false, currentNotice='', collapseTimer=null, lastTrigger=0;
+let started=false, pollBusy=false, quotaBusy=false, currentNotice='', collapseTimer=null, lastTrigger=0;
 const enabledEvents = new Set(['choice','complete']);
 const save = () => localStorage.setItem(key,JSON.stringify(settings));
 window.addEventListener('storage',event=>{
@@ -54,13 +53,11 @@ function theme() {
   $('compact').classList.toggle('pet',kind==='pet');
 }
 function statusCount() {
-  return feed.events.filter(e=>e.kind==='choice' || (e.kind==='complete' && e.at>now()-300)).length + alerts.filter(a=>a.days<=1).length + settings.todos.filter(t=>!t.done&&t.at<=Date.now()).length + visibleLiveTasks().filter(t=>t.status==='waiting').length;
+  return feed.events.filter(e=>e.kind==='choice' || (e.kind==='complete' && e.at>now()-300)).length + alerts.filter(a=>a.days<=1).length + settings.todos.filter(t=>!t.done&&t.at<=Date.now()).length;
 }
 function badge() {
   const n=statusCount();$('badge').hidden=!n;$('badge').textContent=n>99?'99+':String(n);
   $('tab-count').textContent=n?String(n):'';$('count').textContent=n?'· '+n:'';
-  const taskCount=visibleLiveTasks().length;
-  $('task-count').textContent=taskCount?String(taskCount):'';
 }
 async function layout(mode, initial=false) {
   const p={mode,initial};
@@ -125,57 +122,6 @@ function renderTodos(main){
     row.append(action(t.done?'重新启用':'完成',()=>{t.done=!t.done;save();render();badge()}),action('删除',()=>{settings.todos=settings.todos.filter(x=>x.id!==t.id);save();render();badge()}));main.append(row);
   });
 }
-function relTime(ts){
-  const d=Math.max(0,Math.floor(now()-(Number(ts)||0)));
-  if(d<60)return '刚刚';
-  if(d<3600)return Math.floor(d/60)+' 分钟前';
-  if(d<86400)return Math.floor(d/3600)+' 小时前';
-  return Math.floor(d/86400)+' 天前';
-}
-function visibleLiveTasks(){
-  return (liveTasks.tasks||[]).filter(t=>!settings.taskDone[t.id]&&!settings.taskIgnored[t.id]);
-}
-function jumpTask(t){
-  if(!t||!t.sid)return;
-  invoke('open',{sid:t.sid}).then(r=>{if(r&&r.text)notice(r.text)}).catch(e=>notice('跳转失败：'+String(e)));
-}
-function markTask(t,kind){
-  if(!t)return;
-  if(kind==='done')settings.taskDone[t.id]=Date.now();
-  else settings.taskIgnored[t.id]=Date.now();
-  save();render();badge();
-}
-function renderTasks(main){
-  const all=liveTasks.tasks||[];
-  const tasks=visibleLiveTasks();
-  if(!tasks.length){
-    addEmpty(main,all.length?'进行中的任务都处理完了。':'现在没有正在进行的任务。');
-  }
-  tasks.forEach(t=>{
-    const card=element('article','item task-item'+(t.status==='waiting'?' waiting':''));
-    const title=element('strong');
-    title.append(element('span','pill',t.status==='waiting'?'等你回复':'进行中'),document.createTextNode(t.text||''));
-    if(t.sid){title.dataset.jump='1';title.title='点击跳到 '+(t.agent||'Agent');title.addEventListener('click',()=>jumpTask(t))}
-    card.append(title);
-    card.append(element('p','small',[t.agent||'Agent',t.project||'',relTime(t.active_ts||t.ts)].filter(Boolean).join(' · ')));
-    const actions=element('div','task-actions');
-    if(t.sid)actions.append(action('跳到 '+(t.agent||'Agent'),()=>jumpTask(t)));
-    actions.append(action('完成',()=>markTask(t,'done')),action('忽略',()=>markTask(t,'ignore')));
-    card.append(actions);
-    main.append(card);
-  });
-  const handled=all.filter(t=>settings.taskDone[t.id]||settings.taskIgnored[t.id]).length;
-  if(handled)main.append(action('恢复已处理的 '+handled+' 条',()=>{settings.taskDone={};settings.taskIgnored={};save();render();badge()},'action'));
-}
-async function refreshTasks(){
-  if(taskBusy)return;taskBusy=true;
-  try{
-    const data=await invoke('live_tasks');
-    liveTasks={tasks:Array.isArray(data&&data.tasks)?data.tasks:[],waiting:Number(data&&data.waiting)||0,running:Number(data&&data.running)||0};
-    if(selected==='tasks')render();else badge();
-  }catch(_){/* 任务服务暂不可用：保留上一次列表 */}
-  finally{taskBusy=false}
-}
 function render(){
   $('pin').classList.toggle('on',!!settings.pin);
   document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===selected));
@@ -185,8 +131,6 @@ function render(){
     main.append(section('等待选择'));if(!choices.length)addEmpty(main,'暂时没有等待选择的会话。');choices.slice(0,20).forEach(e=>main.append(showEvent(e)));
     main.append(section('积分临期'));const soon=alerts.filter(a=>a.days<=1);if(!soon.length)addEmpty(main,'今天和明天没有已知的临期积分。');soon.slice(0,30).forEach(a=>main.append(showQuota(a)));
     main.append(section('最近完成'));if(!completed.length)addEmpty(main,'暂无最近完成的会话。');completed.slice(0,8).forEach(e=>main.append(showEvent(e)));
-  } else if(selected==='tasks'){
-    renderTasks(main);
   } else if(selected==='sessions'){
     main.append(action('打开全部会话',()=>nav({view:'sessions'}),'action'),section('最近会话'));
     if(!feed.recent.length)addEmpty(main,'暂无可显示的会话。');
@@ -288,6 +232,6 @@ window.addEventListener('resize',()=>{if(view==='panel')render()});
   } catch (_) {}
 
 
-  refresh();refreshQuota();refreshTasks();tickTodos();
-  setInterval(refresh,10000);setInterval(refreshQuota,60000);setInterval(refreshTasks,4000);setInterval(tickTodos,1000);
+  refresh();refreshQuota();tickTodos();
+  setInterval(refresh,10000);setInterval(refreshQuota,60000);setInterval(tickTodos,1000);
 })().catch(e=>notice(String(e)));

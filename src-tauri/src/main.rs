@@ -20,6 +20,7 @@ mod client_connect;
 mod claude_gateway;
 mod agentfind;
 mod companion;
+mod task_card;
 mod discover;
 mod doubao;
 mod expiry;
@@ -237,6 +238,9 @@ fn main() {
                 }
             }
             brand::restore(app.handle());
+            if let Err(error) = task_card::show(app.handle()) {
+                lifecycle::note(&format!("任务卡片：{error}"));
+            }
             let handle = app.handle().clone();
             std::thread::spawn(installation_watch::run);
             std::thread::spawn(move || quota_watch_loop(handle));
@@ -306,6 +310,7 @@ fn main() {
             client_connect::client_gateway,
             agentfind::agentfind_port,
             companion::desktop_companion,
+            task_card::task_card,
             commands::get_meta,
             commands::get_key_plain,
             commands::add_app,
@@ -352,6 +357,7 @@ fn show_main(app: &tauri::AppHandle) {
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "打开驾驶舱", true, None::<&str>)?;
     let desktop = MenuItem::with_id(app, "desktop_companion", "桌面助手", true, None::<&str>)?;
+    let task_card_item = MenuItem::with_id(app, "task_card", "任务卡片", true, None::<&str>)?;
     let clients = Submenu::with_id(app, "chatgpt_windows", "打开 ChatGPT 窗口", true)?;
     refresh_chatgpt_tray(app, &clients)?;
     let rescan = MenuItem::with_id(app, "rescan", "扫描 Agent", true, None::<&str>)?;
@@ -367,7 +373,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&open, &desktop, &clients, &rescan, &refresh, &proxy, &data_dir, &sep, &auto, &sep2, &restart, &quit],
+        &[&open, &desktop, &task_card_item, &clients, &rescan, &refresh, &proxy, &data_dir, &sep, &auto, &sep2, &restart, &quit],
     )?;
 
     if let Ok(enabled) = app.autolaunch().is_enabled() {
@@ -423,6 +429,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         match event.id().as_ref() {
             "open" => show_main(app),
             "desktop_companion" => { let h=app.clone();tauri::async_runtime::spawn(async move {if let Err(e)=companion::show(&h,true){lifecycle::note(&e);}}); },
+            "task_card" => { let h=app.clone();tauri::async_runtime::spawn(async move {if let Err(e)=task_card::show(&h){lifecycle::note(&e);}}); },
             "rescan" => {
                 std::thread::spawn(commands::do_rescan);
             }

@@ -18,7 +18,3 @@ html[data-theme=dark]{color-scheme:dark;--bg:#161922;--surface:#22242b;--text:#e
 .face i:first-child{left:24%}.face i:nth-child(2){right:24%}
 .face b{top:45%;left:40%;font-size:min(13px,17vw)}
 .ear{top:15%;width:32%;height:39%}.ear.left{left:14%}.ear.right{right:14%}
-.task-item strong{display:flex;gap:6px;align-items:flex-start}.task-item strong .pill{flex:0 0 auto;margin-top:2px}
-.task-item.waiting strong .pill{font-weight:650}
-.task-item strong[data-jump]{cursor:pointer}
-.task-actions{display:flex;gap:6px;flex-wrap:wrap}.task-actions button{margin:5px 0 0}

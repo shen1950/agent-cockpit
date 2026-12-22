@@ -258,7 +258,7 @@ pub async fn desktop_companion(
                 .map_err(|e| e.to_string())?;
             Ok(Value::Null)
         }
-        "feed" | "open" | "live_tasks" => {
+        "feed" | "open" => {
             let port = crate::agentfind::agentfind_port().await?;
             tauri::async_runtime::spawn_blocking(move || {
                 let base = format!("http://127.0.0.1:{port}");
@@ -271,8 +271,6 @@ pub async fn desktop_companion(
                     .build();
                 let res = if op == "feed" {
                     http.get(&format!("{base}/api/desktop-feed")).call()
-                } else if op == "live_tasks" {
-                    http.get(&format!("{base}/api/live-tasks")).call()
                 } else {
                     let sid = p["sid"]
                         .as_str()
