@@ -30,6 +30,8 @@ pub fn defaults() -> Value {
                         "side_menu": ["collab", "keys", "proxy", "checkin"],
                         "gear_menu": ["settings", "appearance", "logs", "help"] },
         "quota": { "warn_days": 30, "danger_days": 7, "auto_fetch_min": 30 },
+        // 任务卡片（独立置顶窗口）：默认关，不在启动时自己弹出来；托盘菜单里勾选即开启并立即显示。
+        "task_card": { "enabled": false },
         "proxy": { "port": 8788, "upstream": "https://api.openai.com", "log_keep": 100 },
         // 每日签到：领取是写操作，总开关默认关，开了还要逐家勾（auto 里没写到的就是关）。
         // 提醒是只读的，默认开着——到点把"今天还有几家没领"报一次，一天只报一次，不催第二遍。

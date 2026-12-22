@@ -51,6 +51,13 @@ pub fn show(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+pub fn close(app: &AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window(LABEL) {
+        existing.destroy().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn layout(window: &WebviewWindow, p: &Value) -> Result<Value, String> {
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let px = |v: f64| (v * scale).round() as i32;
@@ -135,9 +142,7 @@ pub async fn task_card(
         return Ok(Value::Null);
     }
     if op == "close" {
-        if let Some(existing) = app.get_webview_window(LABEL) {
-            existing.destroy().map_err(|e| e.to_string())?;
-        }
+        close(&app)?;
         return Ok(Value::Null);
     }
     if window.label() != LABEL {

@@ -238,8 +238,11 @@ fn main() {
                 }
             }
             brand::restore(app.handle());
-            if let Err(error) = task_card::show(app.handle()) {
-                lifecycle::note(&format!("任务卡片：{error}"));
+            // 任务卡片默认不自动弹出：只有设置里开了（托盘菜单勾选）才在启动时显示。
+            if task_card_enabled() {
+                if let Err(error) = task_card::show(app.handle()) {
+                    lifecycle::note(&format!("任务卡片：{error}"));
+                }
             }
             let handle = app.handle().clone();
             std::thread::spawn(installation_watch::run);
@@ -354,10 +357,15 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+fn task_card_enabled() -> bool {
+    settings::get()["task_card"]["enabled"].as_bool().unwrap_or(false)
+}
+
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "打开驾驶舱", true, None::<&str>)?;
     let desktop = MenuItem::with_id(app, "desktop_companion", "桌面助手", true, None::<&str>)?;
-    let task_card_item = MenuItem::with_id(app, "task_card", "任务卡片", true, None::<&str>)?;
+    // 任务卡片的开关：勾选 = 开启（立即显示，且以后启动时自动显示）；取消 = 关闭并记住。
+    let task_card_item = CheckMenuItem::with_id(app, "task_card", "任务卡片", true, task_card_enabled(), None::<&str>)?;
     let clients = Submenu::with_id(app, "chatgpt_windows", "打开 ChatGPT 窗口", true)?;
     refresh_chatgpt_tray(app, &clients)?;
     let rescan = MenuItem::with_id(app, "rescan", "扫描 Agent", true, None::<&str>)?;
@@ -413,6 +421,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
     let auto_item = auto.clone();
     let proxy_item = proxy.clone();
+    let task_card_toggle = task_card_item.clone();
     builder = builder.on_menu_event(move |app: &tauri::AppHandle, event| {
         if let Some(name) = chatgpt_tray_account(event.id().as_ref()) {
             let handle = app.clone();
@@ -429,7 +438,17 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         match event.id().as_ref() {
             "open" => show_main(app),
             "desktop_companion" => { let h=app.clone();tauri::async_runtime::spawn(async move {if let Err(e)=companion::show(&h,true){lifecycle::note(&e);}}); },
-            "task_card" => { let h=app.clone();tauri::async_runtime::spawn(async move {if let Err(e)=task_card::show(&h){lifecycle::note(&e);}}); },
+            "task_card" => {
+                let h = app.clone();
+                let item = task_card_toggle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let enabled = !task_card_enabled();
+                    settings::update(&serde_json::json!({"task_card": {"enabled": enabled}}));
+                    let _ = item.set_checked(enabled);
+                    let result = if enabled { task_card::show(&h) } else { task_card::close(&h) };
+                    if let Err(e) = result { lifecycle::note(&format!("任务卡片：{e}")); }
+                });
+            },
             "rescan" => {
                 std::thread::spawn(commands::do_rescan);
             }
