@@ -33,7 +33,7 @@ test('Windows aliases share one group and retain relevance order',()=>{
 test('toolbar and detail script syntax',()=>{
  for(const [,src] of page.matchAll(/<script>([\s\S]*?)<\/script>/g))new vm.Script(src);
  assert.equal((page.match(/id="search-panel"/g)||[]).length,1);
- assert.ok(page.includes('窗口查找')&&page.includes('在命令行恢复')&&page.includes('只看我的提问'));
+ assert.ok(page.includes("focus:['打开应用'")&&page.includes('在命令行恢复')&&page.includes('只看我的提问'));
 });
 
 test('one click requests the desktop without a launch confirmation', async()=>{
@@ -45,5 +45,15 @@ test('one click requests the desktop without a launch confirmation', async()=>{
  assert.equal(calls.length,1);
  assert.equal(calls[0][0],'/api/open');
  assert.equal(calls[0][1].level,'focus');
- assert.doesNotMatch(page,/can_start|没有找到已打开的客户端窗口/);
+ assert.doesNotMatch(page,/窗口查找|can_start|没有找到已打开的客户端窗口/);
+});
+
+test('copying the client search title does not activate the window',async()=>{
+ const values=[];
+ const sandbox=vm.createContext({cp:value=>values.push(value),jpost:async(path,body)=>{
+  assert.equal(body.level,'hint');return {hint:'上级标题'};
+ }});
+ vm.runInContext(block('async function copySearchTitle','function jumpButton'),sandbox);
+ await sandbox.copySearchTitle({sid:'zcode|child',open_level:'focus'});
+ assert.deepEqual(values,['上级标题']);
 });

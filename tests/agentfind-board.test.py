@@ -66,12 +66,13 @@ class Board(unittest.TestCase):
         self.assertFalse(af.trae_id('topics.md'))
         rows=[dict(source='trae-cn',resume_id=key,n_msg=1,hits=1,sid=str(i),started=i,ended=i) for i in (4,1,5)]
         self.assertEqual(af.merge_trae(rows),[dict(source='trae-cn',resume_id=key,n_msg=3,hits=3,sid='4',started=1,ended=5)])
-        client=self.client.return_value=Mock()
+        client=self.client.return_value=Mock(return_value="已切回原窗口")
         sid=self.add('trae-cn','trae:message-id',path)
-        with patch.object(af,'trae_titles',return_value={key:'Meeting history'}), patch.object(af,'select_history',return_value=False) as select:
+        with patch.object(af,'trae_titles',return_value={key:'Meeting history'}):
             result=af.open_session(self.db,sid,'focus')
             self.assertEqual(result['resume_id'],key)
-            select.assert_called_once_with(client,'Meeting history','trae-cn',key)
+            self.assertEqual(result['hint'],'Meeting history')
+            client.assert_called_once_with()
 
     def test_zcode_desktop_by_default_never_opens_terminal(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -85,23 +86,24 @@ class Board(unittest.TestCase):
                 insert into session values('sess_fork','fork task','fork','sess_main',null,null);
             """)
             sid=self.add('zcode','sess_side',str(path))
-            client=self.client.return_value=Mock()
-            with patch.object(af,'select_history',return_value=True) as select, patch.object(af.subprocess,'Popen') as launch:
+            client=self.client.return_value=Mock(return_value="已切回原窗口")
+            with patch.object(af.subprocess,'Popen') as launch:
+                self.assertEqual(af.open_session(self.db,sid,'hint'),{'hint':'TieZ-Guling 项目'})
+                self.client.assert_not_called()
                 self.assertEqual(af.opener_for('zcode',sid)['level'],'focus')
                 self.assertIn('上级会话',af.open_session(self.db,sid,'focus')['text'])
-                select.assert_called_once_with(client,'TieZ-Guling 项目','zcode','sess_main')
+                self.assertEqual(af.open_session(self.db,sid,'focus')['hint'],'TieZ-Guling 项目')
                 self.assertEqual(af.zcode_history(str(path),'sess_fork')[0],'sess_fork')
                 db.execute("insert into session values('sess_other','TieZ-Guling 项目','interactive',null,null,null)")
                 db.commit()
                 self.assertIn('hint',af.open_session(self.db,sid,'focus'))
-                select.assert_called_once()
                 launch.assert_not_called()
             db.close()
 
     def test_focus_cold_start_and_no_file_fallback(self):
         for source in ['raccoon','antigravity','dsh','doubao','astudio','trae-cn','zcode','opencode']:
             with self.subTest(source=source), patch.object(af,'launch_desktop') as launch, \
-                    patch.object(af,'select_history',return_value=False),patch.object(af.time,'sleep'):
+                    patch.object(af.time,'sleep') as wait:
                 client=Mock()
                 self.client.side_effect=[None,client]
                 sid=self.add(source)
@@ -109,7 +111,9 @@ class Board(unittest.TestCase):
                 result=af.open_session(self.db,sid,'focus')
                 self.assertIn('hint',result)
                 launch.assert_called_once_with(source,None)
-                client.assert_called_once_with()
+                client.assert_not_called()
+                wait.assert_not_called()
+                self.assertIn('已请求启动',result['text'])
 
     def test_dsh_legacy_label_and_new_title(self):
         self.assertEqual(af.display_label(dict(source='dsh',label='DeepSeek DSH')),'DeepSeek Harness')
@@ -118,10 +122,77 @@ class Board(unittest.TestCase):
             cache.mkdir(parents=True)
             (cache/(UUID+'.json')).write_text('{"record":{"rows":{"title":{"val":"新标题"}}}}',encoding='utf8')
             sid=self.add('dsh')
-            client=self.client.return_value=Mock()
-            with patch.object(af,'select_history',return_value=True) as select:
-                self.assertTrue(af.open_session(self.db,sid,'focus')['ok'])
-                select.assert_called_once_with(client,'新标题','dsh',UUID)
+            client=self.client.return_value=Mock(return_value="已切回原窗口")
+            client.return_value='已切回原窗口'
+            with patch.object(af.subprocess,'run',side_effect=AssertionError('unexpected UI automation')):
+                result=af.open_session(self.db,sid,'focus')
+                self.assertEqual(result['hint'],'新标题')
+                self.assertNotIn('已定位',result['text'])
+                client.assert_called_once_with()
+
+    def test_unsafe_window_is_never_forced_to_front(self):
+        for reason in ('hidden','disabled','hung','timeout','stale'):
+            with self.subTest(reason=reason):
+                u=Mock()
+                u.IsWindowVisible.return_value=reason!='hidden'
+                u.IsWindowEnabled.return_value=reason!='disabled'
+                u.IsHungAppWindow.return_value=reason=='hung'
+                u.SendMessageTimeoutW.return_value=reason!='timeout'
+                with self.assertRaises(ValueError):
+                    af.foreground_client(u,42,lambda:reason!='stale')
+                if reason=='timeout':
+                    u.SendMessageTimeoutW.assert_called_once_with(42,0,0,0,0x23,220,None)
+                u.ShowWindowAsync.assert_not_called()
+                u.SetForegroundWindow.assert_not_called()
+                u.PostMessageW.assert_not_called()
+
+    def test_restore_only_minimized_window_and_recheck(self):
+        for state in ('visible','minimized','stuck','gone','denied'):
+            with self.subTest(state=state),patch.object(af.time,'sleep') as wait:
+                u=Mock()
+                u.IsHungAppWindow.return_value=False
+                u.IsIconic.side_effect=[state not in ('visible','denied')]+[state=='stuck']*8
+                u.SetForegroundWindow.return_value=state!='denied'
+                owner=Mock(side_effect=[True,state!='gone',True])
+                if state in ('visible','minimized'):
+                    self.assertIn('已切回',af.foreground_client(u,42,owner))
+                else:
+                    with self.assertRaises(ValueError):
+                        af.foreground_client(u,42,owner)
+                if state in ('visible','denied'):
+                    u.PostMessageW.assert_not_called()
+                else:
+                    u.PostMessageW.assert_called_once_with(42,0x0112,0xF120,0)
+                if state in ('stuck','gone'):
+                    u.SetForegroundWindow.assert_not_called()
+                self.assertLessEqual(wait.call_count,8)
+                u.ShowWindowAsync.assert_not_called()
+
+    def test_unresponsive_window_does_not_launch_again(self):
+        sid=self.add('trae-cn')
+        self.client.return_value=Mock(side_effect=ValueError('暂无响应'))
+        self.assertIn('暂无响应',af.open_session(self.db,sid,'focus')['error'])
+        self.running.assert_not_called()
+
+    def test_window_selection_rejects_other_profiles(self):
+        u=Mock()
+        u.IsWindowVisible.side_effect=lambda h:h.value==1
+        found={1:(1,100,'app'),2:(2,101,'app')}
+        with self.assertRaises(ValueError):
+            af.client_window(u,found)
+        found[2]=(2,100,'app')
+        self.assertEqual(af.client_window(u,found),found[1])
+        u.IsWindowVisible.side_effect=None
+        with self.assertRaises(ValueError):
+            af.client_window(u,found)
+
+    def test_tray_cooldown_is_per_process(self):
+        with patch.dict(af._LAST_WAKE,clear=True),patch.object(af.time,'monotonic',side_effect=[0,1,5,6]):
+            af.reserve_tray_wake('dsh',10)
+            with self.assertRaises(ValueError):
+                af.reserve_tray_wake('dsh',10)
+            af.reserve_tray_wake('dsh',10)
+            af.reserve_tray_wake('dsh',11)
 
     def test_invalid_protocol_is_never_launched(self):
         for url in ['file:///C:/x','codex://threads/x" --flag','cmd://bad']:
@@ -151,7 +222,7 @@ class Board(unittest.TestCase):
                              ('codex', 'codex://threads/')]:
             with self.subTest(source=source), patch.object(af,'launch_desktop') as start, \
                     patch.object(af, 'route_data', return_value={UUID: (), 'codex': 'codex://threads/{sid}'}):
-                client=self.client.return_value=Mock()
+                client=self.client.return_value=Mock(return_value="已切回原窗口")
                 result = af.open_session(self.db, self.add(source), 'chat')
                 self.assertEqual(result['level'], 'chat')
                 client.assert_called_once_with(link + UUID)
