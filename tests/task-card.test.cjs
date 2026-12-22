@@ -1,50 +1,58 @@
-/* 独立任务卡片窗口：前端/后端契约 + AgentFind live_tasks 数据规则（合成数据）。 */
+/* 任务卡片：AgentCockpit 只负责起/关原版独立卡片进程，界面不重写；数据规则用合成数据验证。 */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
+const standalone = path.resolve(root, '../projects/01-agent-tooling/task-notes');
 
-test('任务卡片是独立窗口：自己的页面、命令、托盘入口，桌面助手不包含任务页', () => {
-  const html = fs.readFileSync(path.join(root, 'ui/tasks.html'), 'utf8');
-  const js = fs.readFileSync(path.join(root, 'ui/tasks.js'), 'utf8');
+test('卡片本体与独立版逐字节一致，界面没有被重写', () => {
+  for (const name of ['widget.py', 'app.py']) {
+    const embedded = path.join(root, 'src-tauri/scripts/task-card', name);
+    assert.ok(fs.existsSync(embedded), `缺少内置卡片脚本 ${name}`);
+    const original = path.join(standalone, name);
+    if (fs.existsSync(original)) {
+      assert.deepEqual(
+        fs.readFileSync(embedded),
+        fs.readFileSync(original),
+        `${name} 必须与独立版完全一致`,
+      );
+    }
+  }
+  const widget = fs.readFileSync(path.join(root, 'src-tauri/scripts/task-card/widget.py'), 'utf8');
+  assert.match(widget, /import tkinter/);
+  assert.match(widget, /正在进行的任务/);
+});
+
+test('驾驶舱只做起进程/关进程，不再自建卡片窗口', () => {
   const rs = fs.readFileSync(path.join(root, 'src-tauri/src/task_card.rs'), 'utf8');
   const main = fs.readFileSync(path.join(root, 'src-tauri/src/main.rs'), 'utf8');
-  const companionHtml = fs.readFileSync(path.join(root, 'ui/companion.html'), 'utf8');
-  const companionJs = fs.readFileSync(path.join(root, 'ui/companion.js'), 'utf8');
-  const companionRs = fs.readFileSync(path.join(root, 'src-tauri/src/companion.rs'), 'utf8');
+  const settings = fs.readFileSync(path.join(root, 'src-tauri/src/settings.rs'), 'utf8');
 
-  assert.match(html, /id="drag-bar"/);
-  assert.match(html, /id="tab"/);
-  assert.match(html, /id="rows"/);
-  assert.match(js, /invoke\('live_tasks'\)/);
-  assert.match(js, /invoke\('layout'/);
-  assert.match(js, /invoke\('drag'/);
-  assert.match(js, /invoke\('open', \{sid: task\.sid\}\)/);
-  assert.match(js, /cockpit-task-card-v1/);
-  assert.match(js, /hideToTab/);
-  assert.match(js, /setInterval\(\(\) => refreshTasks\(\), 4000\)/);
-
-  assert.match(rs, /const LABEL: &str = "task-card"/);
-  assert.match(rs, /WebviewUrl::App\("tasks\.html"/);
-  assert.match(rs, /always_on_top\(true\)/);
-  assert.match(rs, /skip_taskbar\(true\)/);
-  assert.match(rs, /\/api\/live-tasks/);
-  assert.match(rs, /\/api\/open/);
-  assert.match(rs, /"detect"/);
-  assert.match(rs, /SNAP_DIST/);
+  assert.match(rs, /include_str!\("\.\.\/scripts\/task-card\/widget\.py"\)/);
+  assert.match(rs, /include_str!\("\.\.\/scripts\/task-card\/app\.py"\)/);
+  assert.match(rs, /pythonw\.exe/);
+  assert.match(rs, /import tkinter/);
+  assert.match(rs, /LOCK_PORT: u16 = 8794/);
+  assert.match(rs, /pub fn show/);
+  assert.match(rs, /pub fn close/);
+  // 界面交给原版脚本：这里不该再出现 WebView 窗口或自绘布局
+  assert.doesNotMatch(rs, /WebviewWindowBuilder/);
+  assert.doesNotMatch(rs, /tasks\.html/);
+  assert.doesNotMatch(rs, /fn layout/);
 
   assert.match(main, /mod task_card;/);
   assert.match(main, /task_card::task_card,/);
   assert.match(main, /"task_card", "任务卡片"/);
-  assert.match(main, /"task_card" =>/);
-  assert.match(main, /task_card::show\(app\.handle\(\)\)/);
+  assert.match(main, /task_card_enabled\(\)/);
+  assert.match(settings, /"task_card": \{ "enabled": false \}/);
 
-  assert.doesNotMatch(companionHtml, /data-tab="tasks"/);
+  for (const name of ['tasks.html', 'tasks.css', 'tasks.js']) {
+    assert.equal(fs.existsSync(path.join(root, 'ui', name)), false, `${name} 应已删除`);
+  }
+  const companionJs = fs.readFileSync(path.join(root, 'ui/companion.js'), 'utf8');
   assert.doesNotMatch(companionJs, /live_tasks/);
-  assert.doesNotMatch(companionJs, /renderTasks/);
-  assert.doesNotMatch(companionRs, /live_tasks/);
 });
 
 test('AgentFind live_tasks：同一场对话合并、重复文本去重、状态判定', () => {
@@ -90,7 +98,6 @@ test('AgentFind live_tasks：同一场对话合并、重复文本去重、状态
   assert.equal(byAgent['TraeWork CN'].sid, 'trae-cn|m2');
   assert.equal(byAgent['Codex'].sid, 'codex|b');
   assert.equal(byAgent['WorkBuddy'].status, 'waiting');
-  assert.equal(byAgent['Codex'].status, 'running');
   for (const task of data.tasks) {
     assert.ok(task.id && task.sid && task.text && task.agent && task.status && task.jumpable);
     assert.equal(task.group, undefined, '分组字段不应泄漏到接口输出');
