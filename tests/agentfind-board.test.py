@@ -3,7 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src-tauri/scripts'))
 import agentfind as af
@@ -13,15 +13,69 @@ UUID = '12345678-1234-1234-1234-123456789abc'
 
 class Board(unittest.TestCase):
     def setUp(self):
+        clients = patch.object(af, 'desktop_client', return_value=None)
+        self.client = clients.start()
+        self.addCleanup(clients.stop)
         self.db = sqlite3.connect(':memory:')
         self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
-        self.db.execute('create table session(sid primary key, source, project, src_file)')
+        self.db.execute('create table session(sid primary key, source, project, src_file, title)')
 
     def add(self, source, raw=UUID, path=''):
         sid = source + '|' + raw
-        self.db.execute('insert into session values(?,?,?,?)', (sid, source, '', path))
+        self.db.execute('insert into session values(?,?,?,?,?)', (sid, source, '', path, 'Test history'))
         return sid
+
+    def test_no_duplicate_codex_window(self):
+        with patch.object(af.os,'startfile',create=True) as launch, patch.object(
+                af,'route_data',return_value={'codex':'codex://threads/{sid}'}):
+            sid=self.add('codex')
+            self.assertIn('error',af.open_session(self.db,sid,'chat'))
+            self.client.return_value=Mock(side_effect=ValueError('not delivered'))
+            self.assertIn('error',af.open_session(self.db,sid,'chat'))
+            launch.assert_not_called()
+
+    def test_trae_summary_ids_and_dates(self):
+        key='abcd'*6
+        path='session_memory_'+key+'.jsonl'
+        self.assertEqual(af.trae_id('D:/memory/'+path),key)
+        self.assertFalse(af.trae_id('topics.md'))
+        rows=[dict(source='trae-cn',resume_id=key,n_msg=1,hits=1,sid=str(i),started=i,ended=i) for i in (4,1,5)]
+        self.assertEqual(af.merge_trae(rows),[dict(source='trae-cn',resume_id=key,n_msg=3,hits=3,sid='4',started=1,ended=5)])
+        client=self.client.return_value=Mock()
+        sid=self.add('trae-cn','trae:message-id',path)
+        with patch.object(af,'trae_titles',return_value={key:'Meeting history'}), patch.object(af,'select_history',return_value=False) as select:
+            result=af.open_session(self.db,sid,'focus')
+            self.assertEqual(result['resume_id'],key)
+            select.assert_called_once_with(client,'Meeting history')
+
+    def test_zcode_desktop_by_default_never_opens_terminal(self):
+        sid=self.add('zcode','sess_'+UUID)
+        self.client.return_value=Mock()
+        with patch.object(af,'select_history',return_value=True) as select, patch.object(af.subprocess,'Popen') as launch:
+            self.assertEqual(af.opener_for('zcode',sid)['level'],'focus')
+            self.assertEqual(af.open_session(self.db,sid,'focus')['level'],'focus')
+            select.assert_called_once()
+            self.add('zcode','sess_other')
+            self.assertIn('hint',af.open_session(self.db,sid,'focus'))
+            select.assert_called_once()
+            launch.assert_not_called()
+
+    def test_trae_scopes_and_optional_ide(self):
+        key='f'*24
+        rows=[dict(source='trae-cn',project=proj,resume_id=key,n_msg=1,hits=1) for proj in ['A','B']]
+        self.assertEqual(len(af.merge_trae(rows)),2)
+        path='session_memory_'+key+'.jsonl'
+        with patch.object(af,'trae_titles',return_value={key:None}):
+            self.assertNotIn('resume_id',af.with_trae_fields(dict(source='trae-cn',src_file=path)))
+        with patch.object(af,'trae_titles',return_value={key:'Sample title'}), \
+                patch.object(af,'_TRAE_TITLES',(0,{},{key:'123'})), \
+                patch.object(af.os,'startfile',create=True) as launch:
+            sid=self.add('trae-cn','trae:item',path)
+            self.assertIn('error',af.open_session(self.db,sid,'trae-ide'))
+            launch.assert_not_called()
+            self.assertTrue(af.trae_ide_url(key).endswith('session_id='+key))
+            self.assertIsNone(af.trae_ide_url(key+'&extra=1'))
 
     def test_distinct_desktop_protocols(self):
         for source, link in [('.workbuddy', 'workbuddy://chat/'), ('.workbuddy-ai', 'workbuddy-ai://chat/'),
@@ -30,9 +84,11 @@ class Board(unittest.TestCase):
                              ('codex', 'codex://threads/'), ('raccoon', 'raccoon-work://local-agent?id=')]:
             with self.subTest(source=source), patch.object(af.os, 'startfile', create=True) as start, \
                     patch.object(af, 'route_data', return_value={UUID: (), 'codex': 'codex://threads/{sid}'}):
+                client=self.client.return_value=Mock()
                 result = af.open_session(self.db, self.add(source), 'chat')
                 self.assertEqual(result['level'], 'chat')
-                start.assert_called_once_with(link + UUID)
+                client.assert_called_once_with(link + UUID)
+                start.assert_not_called()
         self.assertEqual(af.opener_for('.workbuddy-ai', '.workbuddy-ai|trae-pin-abc')['level'], 'file')
 
     def test_ambiguous_and_missing(self):
@@ -52,7 +108,10 @@ class Board(unittest.TestCase):
                     sid = self.add('.qwenworkcn', raw)
                     self.assertIn('error', af.open_session(self.db, sid, 'chat'))
                     self.assertEqual(af.opener_for('.qwenworkcn', sid)['level'], 'app')
-                af.open_session(self.db, self.add('.qwenworkcn','s'), 'chat')
+                sid=self.add('.qwenworkcn','s')
+                self.assertTrue(af.open_session(self.db,sid,'chat')['can_start'])
+                start.assert_not_called()
+                af.open_session(self.db,sid,'chat',allow_start=True)
                 start.assert_called_once_with('qwenwork-cn://notification-click?chatId=a%26b&subChatId=c')
 
     def test_terminal_argv_and_stale_session(self):

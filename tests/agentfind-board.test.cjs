@@ -13,6 +13,7 @@ vm.runInContext(block('const esc=s=>','let sel=')+block('function groupSessions'
 test('mixed prompt and image tags keep the question',()=>{
  assert.equal(ctx.plainText('@image#1:Clipboard_Screenshot.png 编辑侧导菜单 @image#2:截图-1.jpg 设置'),'编辑侧导菜单 设置');
  const copy=text=>ctx.readingCopy({role:'user',text});
+ assert.equal(ctx.readingCopy({role:'summary',text:'摘要正文'}),'摘要正文');
  assert.equal(copy('<image_local_path>D:\\a.jpg</image_local_path>'),'');
  assert.equal(copy('<INSTRUCTIONS>rules</INSTRUCTIONS>\n如何修改？'),'如何修改？');
  assert.equal(copy('# Files mentioned by the user:\n## file.png\n# My request:\n检查菜单'),'检查菜单');
@@ -32,5 +33,5 @@ test('Windows aliases share one group and retain relevance order',()=>{
 test('toolbar and detail script syntax',()=>{
  for(const [,src] of page.matchAll(/<script>([\s\S]*?)<\/script>/g))new vm.Script(src);
  assert.equal((page.match(/id="search-panel"/g)||[]).length,1);
- assert.ok(page.includes('终端续聊')&&page.includes('只看我的提问'));
+ assert.ok(page.includes('窗口查找')&&page.includes('在命令行恢复')&&page.includes('只看我的提问'));
 });
