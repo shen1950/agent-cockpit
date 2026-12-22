@@ -1,0 +1,36 @@
+'use strict';
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const vm=require('node:vm');
+const path=require('node:path');
+const page=fs.readFileSync(path.join(__dirname,'../src-tauri/scripts/agentfind.py'),'utf8').split('PAGE = r"""')[1].split('\n"""')[0];
+const block=(start,end)=>page.slice(page.indexOf(start),page.indexOf(end,page.indexOf(start)));
+const ctx=vm.createContext({GROUP:'project'});
+vm.runInContext(block('const esc=s=>','let sel=')+block('function groupSessions','function badge(')
+ +block('const ROLE_CN=', 'let detailRequest')+';globalThis.tkey=x=>x.ended;',ctx);
+
+test('mixed prompt and image tags keep the question',()=>{
+ assert.equal(ctx.plainText('@image#1:Clipboard_Screenshot.png 编辑侧导菜单 @image#2:截图-1.jpg 设置'),'编辑侧导菜单 设置');
+ const copy=text=>ctx.readingCopy({role:'user',text});
+ assert.equal(copy('<image_local_path>D:\\a.jpg</image_local_path>'),'');
+ assert.equal(copy('<INSTRUCTIONS>rules</INSTRUCTIONS>\n如何修改？'),'如何修改？');
+ assert.equal(copy('# Files mentioned by the user:\n## file.png\n# My request:\n检查菜单'),'检查菜单');
+ assert.equal(ctx.readingCopy({role:'tool',text:'read file'}),'');
+ assert.equal(ctx.readingCopy({role:'assistant',text:'**答复**'}),'**答复**');
+});
+test('only generated markup is active',()=>{
+ const html=ctx.richText('**设置** <img src=x> ```js\n<script>```');
+ assert.match(html,/<strong>设置<\/strong>/);
+ assert.ok(!html.includes('<img')&&!html.includes('<script>'));
+});
+test('Windows aliases share one group and retain relevance order',()=>{
+ const groups=ctx.groupSessions([{project:'D:\\Demo',ended:2},{project:'d:/demo/',ended:6}]);
+ assert.equal(groups.length,1);
+ assert.equal(groups[0].items[0].ended,2);
+});
+test('toolbar and detail script syntax',()=>{
+ for(const [,src] of page.matchAll(/<script>([\s\S]*?)<\/script>/g))new vm.Script(src);
+ assert.equal((page.match(/id="search-panel"/g)||[]).length,1);
+ assert.ok(page.includes('终端续聊')&&page.includes('只看我的提问'));
+});

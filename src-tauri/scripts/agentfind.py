@@ -414,6 +414,10 @@ def read_lines(path: Path):
 TRAE_SOURCE = "trae-cn"
 TRAE_LABEL = "TraeWork CN"
 
+DISPLAY_NAMES = {".workbuddy-ai": "WorkBuddy AI", ".codebuddy": "CodeBuddy",
+                 ".qwenworkcn": "千问办公", "opencode": "OpenCode"}
+
+
 NAMED_CLAUDE = [
     (".qoder-cn", "Qoder CN"),
     (".qoder", "Qoder 国际版"),
@@ -442,7 +446,7 @@ KNOWN_NO_CHAT = {"clientsettings", "agentbrowser", "agentcockpit", "ichat"}
 # ① discover_sources() 拿它给有数据的 Agent 挂数据根目录；② overview() 拿它把
 # 没装/没聊过的产品也列出来（显示 0 场）——用户一眼能分辨「装了但没记录」和「没装」。
 # 这份清单是**手工快照**，不会自动跟 registry.rs 同步；改 registry.rs 时要一起改这里
-# （tests/agentfind-registry-sync.py 会比对差集，漏掉就报错）。
+# （tests/agentfind-doubao.test.py 会比对差集，漏掉就报错）。
 AGENT_REGISTRY = [
     ("qoder", "Qoder"), ("qoder-cn", "Qoder CN"), ("qoder-cn-ide", "Qoder CN IDE"),
     ("workbuddy", "WorkBuddy"), ("workbuddy-intl", "WorkBuddy AI"),
@@ -457,6 +461,7 @@ AGENT_REGISTRY = [
     ("zed", "Zed"), ("grok", "Grok Bot"), ("codebuddy", "CodeBuddy"),
     ("codebuddy-cn", "CodeBuddy CN"), ("trae", "Trae"), ("trae-solo", "TRAE SOLO"),
     ("trae-solo-cn", "TRAE SOLO CN"), ("raccoon", "商汤小浣熊"),
+    ("officeplus-agent", "OfficePLUS AI 助手"), ("bohrium", "玻尔·科学空间"),
 ]
 
 # registry id → AgentFind 的 source id。已有本地数据的沿用现成 source（含 DB 里的计数），
@@ -475,6 +480,7 @@ REGISTRY_MAP = {
     "zed": "zed", "grok": "grok", "codebuddy": ".codebuddy",
     "codebuddy-cn": "codebuddy-cn", "trae": "trae", "trae-solo": "trae-solo",
     "trae-solo-cn": "trae-solo-cn", "raccoon": "raccoon",
+    "officeplus-agent": "officeplus-agent", "bohrium": "bohrium",
 }
 
 WAL_AWARE_FILES = {"local-chat.sqlite3"}
@@ -537,7 +543,7 @@ def discover_sources():
             roots = [r for r in roots if Path(r).exists()]
         if roots and sid not in known:
             known.add(sid)
-            out.append((sid, label, kind, roots))
+            out.append((sid, DISPLAY_NAMES.get(sid, label), kind, roots))
 
     for dname, label in NAMED_CLAUDE:
         root = HOME / dname
@@ -1210,11 +1216,12 @@ def parse_gemini_antigravity(path: Path, sid="antigravity", label="Antigravity")
 
 
 def parse_opencode_db(path: Path, sid="opencode", label="opencode"):
-    """opencode / ZCode：session / message / part 三张表，正文在 part.data。"""
-    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+    """读取包含已提交 WAL 的一致快照。失败交给 refresh 重试，不能当作空库清除旧索引。"""
+    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
     con.row_factory = sqlite3.Row
     out = []
     try:
+        con.execute("begin")
         sess = list(con.execute("select id,title,directory,time_created,time_updated "
                                 "from session order by time_created"))
         parts, msgs = {}, {}
@@ -1222,10 +1229,8 @@ def parse_opencode_db(path: Path, sid="opencode", label="opencode"):
             parts.setdefault(r["message_id"], []).append(r["data"])
         for r in con.execute("select id,session_id,time_created,data from message order by time_created,id"):
             msgs.setdefault(r["session_id"], []).append(r)
-    except sqlite3.Error:
+    finally:
         con.close()
-        return out
-    con.close()
 
     for sr in sess:
         sid_ = str(sr["id"])
@@ -1764,10 +1769,12 @@ def file_sig(path: Path):
     if path.name in WAL_AWARE_FILES:
         # 解析规则升级时自动重读此来源，并替换旧的全文内容。
         sig = f"raccoon-v2:{st.st_mtime_ns}:{st.st_size}"
+    # 仅数据库检查 WAL，避免每轮对所有 JSONL 再额外 stat 一次。
+    if path.name in WAL_AWARE_FILES or path.suffix in (".sqlite", ".db"):
         wal = path.with_name(path.name + "-wal")
         try:
             ws = wal.stat()
-            sig += f":{ws.st_mtime_ns}:{ws.st_size}"
+            sig += f":wal:{ws.st_mtime_ns}:{ws.st_size}"
         except FileNotFoundError:
             pass
     return sig
@@ -2034,10 +2041,14 @@ def term_hits(con, term, sources, day_from, day_to):
     return counts, meta
 
 
+def display_label(meta):
+    return DISPLAY_NAMES.get(meta["source"], meta["label"])
+
+
 def session_json(meta, hits=0, score=0, snips=None, is_auto=None):
     """session 行 → 前端卡片要的字段；检索和浏览两条路共用这一份。"""
     return {
-        "sid": meta["sid"], "label": meta["label"], "source": meta["source"],
+        "sid": meta["sid"], "label": display_label(meta), "source": meta["source"],
         "title": meta["title"], "project": meta["project"],
         "project_name": meta["project_name"], "started": meta["started"],
         "ended": meta["ended"], "day": meta["day"], "n_msg": meta["n_msg"],
@@ -2045,7 +2056,7 @@ def session_json(meta, hits=0, score=0, snips=None, is_auto=None):
         "branch": meta["branch"], "src_file": meta["src_file"],
         "artifacts": [a for a in (meta["artifacts"] or "").split("\n") if a],
         "hits": hits, "score": score, "snippets": snips or [],
-        "open_level": opener_for(meta["source"])["level"],
+        "open_level": opener_for(meta["source"], meta["sid"])["level"],
         "auto": int(bool(meta["auto"] if is_auto is None else is_auto)),
     }
 
@@ -2194,8 +2205,8 @@ def fetch_snippets(con, terms, sids):
     if not sids:
         return out
     marks = ",".join("?" * len(sids))
-    rn = "row_number() over (partition by msg_fts.sid order by msg_fts.ts desc) rn from msg_fts "
-    cols = "select msg_fts.sid sid, msg_fts.role role, msg_fts.ts ts, msg_fts.day day, "
+    rn = "row_number() over (partition by msg_fts.sid order by role not in ('user','assistant'), msg_fts.ts desc) rn from msg_fts "
+    cols = "select msg_fts.sid sid, msg_fts.role role, msg_fts.ts ts, msg_fts.day day, msg_fts.seq seq, "
     for term in terms:
         picked = []
         if len(term) >= TRIGRAM_MIN:
@@ -2204,7 +2215,7 @@ def fetch_snippets(con, terms, sids):
             sel = (cols + "msg_fts.rowid rid, " + rn
                    + f"where msg_fts match ? and msg_fts.sid in ({marks})")
             try:
-                picked = [(r["sid"], r["role"], r["ts"], r["day"], r["rid"])
+                picked = [(r["sid"], r["role"], r["ts"], r["day"], r["rid"], r["seq"])
                           for r in con.execute(f"select * from ({sel}) where rn <= 6",
                                                (fts_match(term), *sids))]
             except sqlite3.OperationalError:
@@ -2212,30 +2223,31 @@ def fetch_snippets(con, terms, sids):
             rids = [p[4] for p in picked]
             snips = {}
             if rids:
-                sql = ("select msg_fts.rowid rid, snippet(msg_fts,0,'<b>','</b>',' … ',20) txt "
+                sql = ("select msg_fts.rowid rid, snippet(msg_fts,0,char(1),char(2),' … ',20) txt "
                        f"from msg_fts where msg_fts match ? and msg_fts.rowid in "
                        f"({','.join('?' * len(rids))})")
                 try:
                     snips = {r["rid"]: r["txt"] for r in con.execute(sql, (fts_match(term), *rids))}
                 except sqlite3.OperationalError:
                     snips = {}
-            for sid, role, ts, day, rid in picked:
+            for sid, role, ts, day, rid, seq in picked:
                 if rid in snips:
-                    out[sid].append({"role": role, "ts": ts, "day": day, "html": snips[rid]})
+                    html = esc(snips[rid]).replace("\x01", "<b>").replace("\x02", "</b>")
+                    out[sid].append({"role": role, "ts": ts, "day": day, "seq": seq, "html": html})
         else:
             low = term.lower()
             sel = (cols + "substr(msg_fts.body, max(1, instr(lower(msg_fts.body), ?) - 70), 280) txt, "
                    + rn + f"where instr(lower(msg_fts.body),?)>0 and msg_fts.sid in ({marks})")
             try:
-                for r in con.execute(f"select sid,role,ts,day,txt from ({sel}) where rn <= 6",
+                for r in con.execute(f"select sid,role,ts,day,seq,txt from ({sel}) where rn <= 6",
                                      (low, low, *sids)):
                     out[r["sid"]].append({"role": r["role"], "ts": r["ts"], "day": r["day"],
-                                          "html": make_snippet(r["txt"], [term])})
+                                          "seq": r["seq"], "html": make_snippet(r["txt"], [term])})
             except sqlite3.OperationalError:
                 pass
     for sid, lst in out.items():
         seen, dedup = set(), []
-        for s in sorted(lst, key=lambda x: -(x["ts"] or 0)):
+        for s in sorted(lst, key=lambda x: (x["role"] not in ("user", "assistant"), -(x["ts"] or 0))):
             key = re.sub(r"<[^>]+>", "", s["html"])[:70]
             if key not in seen:
                 seen.add(key)
@@ -2281,7 +2293,8 @@ def session_detail(con, sid):
             "select seq,role,ts,day,body as text from msg_fts where sid=? order by seq",
             (sid,)).fetchall()
     out = dict(meta)
-    out["open_level"] = opener_for(meta["source"])["level"]
+    out["label"] = display_label(meta)
+    out["open_level"] = opener_for(meta["source"], meta["sid"])["level"]
     return {"session": out, "messages": [dict(m) for m in msgs]}
 
 
@@ -2289,33 +2302,167 @@ def session_detail(con, sid):
 # 跳回原对话
 # --------------------------------------------------------------------------
 
-# level：chat = 直接进那场对话；app = 只能把应用唤到前台（顺带复制会话 ID 供应用内搜索）；
-#         file = 这个产品没有对外跳转入口，退而在资源管理器里定位原始记录。
-# 只有实测或包内代码确认过的才标 chat，其余宁可低报，别让按钮骗人。
-# 2026-09-12 实测：workbuddy://chat/<id> 真能打开那场对话（截图确认）；codex resume <id> 能定位到
-# 对应 rollout 文件；qoder-cn://chat/<id> 只会把应用唤到前台、不切会话，所以停在 app 档。
-# 同族的 qwenwork-cn / qoder 同理未验证，谁实测通了再把 level 改成 chat。
+# 只使用客户端处理器识别的路由。旧的 qoder://chat/<id> 只会唤醒窗口。
 OPENERS = {
-    ".workbuddy": {"level": "chat", "kind": "url", "tpl": "workbuddy://chat/{sid}"},
-    ".qoder-cn": {"level": "app", "kind": "url", "tpl": "qoder-cn://chat/{sid}"},
-    ".qwenworkcn": {"level": "app", "kind": "url", "tpl": "qwenwork-cn://chat/{sid}"},
-    ".qoder": {"level": "app", "kind": "url", "tpl": "qoder://chat/{sid}"},
-    "codex": {"level": "chat", "kind": "console", "argv": ("codex", "resume", "{sid}")},
-    "zcode": {"level": "app", "kind": "url", "tpl": "zcode://"},
-    "opencode": {"level": "app", "kind": "url", "tpl": "opencode://open-project?directory={dir}"},
-    TRAE_SOURCE: {"level": "file", "kind": "file"},
+    ".workbuddy": "workbuddy://chat/{sid}",
+    ".workbuddy-ai": "workbuddy-ai://chat/{sid}",
+    ".qoder-cn": "qoder-cn://chat/open?sessionId={sid}",
+    ".qoder": "qoder://chat/open?sessionId={sid}",
+    "raccoon": "raccoon-work://local-agent?id={sid}",
+}
+APP_LINKS = {
+    "zcode": "zcode://", "dsh": "dsh://open",
+    "opencode": "opencode://open-project?directory={dir}",
+    ".qwenworkcn": "qwenwork-cn://notification-click",
+    ".catpaw": "catpaw-app://", TRAE_SOURCE: "trae-cn://",
+    "antigravity": "antigravity://",
 }
 DEFAULT_OPENER = {"level": "file", "kind": "file"}
-OPEN_TEXT = {"chat": "已打开那场对话", "app": "已唤起应用", "file": "已定位原始记录"}
+OPEN_TEXT = {"chat": "已向客户端发送会话链接", "terminal": "已在终端请求恢复会话",
+             "app": "已请求打开应用", "file": "已请求定位原始记录"}
 
 
-def opener_for(source):
-    return OPENERS.get(source, DEFAULT_OPENER)
+def protocol_exe(scheme):
+    """仅从安装程序注册的协议确定其自带工具的位置，不执行注册表命令。"""
+    if os.name != "nt":
+        return None
+    import winreg
+    try:
+        cmd = winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, scheme + r"\shell\open\command")
+        match = re.match(r'^"([^"]+\.exe)"', cmd, re.I)
+        if match and Path(match[1]).is_absolute():
+            return Path(match[1])
+    except OSError:
+        pass
+    return None
+
+
+def executable(name):
+    # 仅从绝对 PATH 目录查找工具，绝不在会话工作目录查找或执行 cmd 脚本。
+    paths = os.environ.get("PATH", "").split(os.pathsep)
+    for folder in paths:
+        candidate = Path(folder.strip('"')) / name
+        if candidate.is_absolute() and candidate.is_file():
+            return candidate
+    return None
+
+
+def local_routes():
+    routes = {}
+    if os.name == "nt":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "codex") as key:
+                winreg.QueryValueEx(key, "URL Protocol")
+                routes["codex"] = "codex://threads/{sid}"
+        except OSError:
+            pass
+    node = executable("node.exe")
+    if "codex" not in routes:
+        cli = executable("codex.exe")
+        shim = executable("codex.cmd")
+        script = shim and shim.parent / "node_modules/@openai/codex/bin/codex.js"
+        if cli:
+            routes["codex"] = (str(cli), "resume", "{sid}")
+        elif node and script and script.is_file():
+            routes["codex"] = (str(node), str(script), "resume", "{sid}")
+    claude = executable("claude.exe")
+    if claude:
+        routes[".claude"] = (str(claude), "--resume", "{sid}")
+    for source, scheme, exe, rel, flag in (
+        ("opencode", "opencode", "opencode.exe", "opencode-cli.exe", "--session"),
+        ("zcode", "zcode", "zcode.exe", "glm/zcode.cjs", "--resume"),
+    ):
+        app = protocol_exe(scheme)
+        if not app or app.name.lower() != exe:
+            continue
+        tool = app.parent / "resources" / rel
+        if tool.is_file() and (source == "opencode" or node):
+            prefix = (str(node),) if source == "zcode" else ()
+            routes[source] = (*prefix, str(tool), flag, "{sid}")
+    return routes
+
+
+def chat_targets(root, source):
+    """桌面库有自己的会话标识。找不到唯一映射时保留应用入口。"""
+    if not root.is_absolute():
+        return {}
+    if source == ".qwenworkcn":
+        paths = (root / "QwenWorkCN/data").glob("agents*.db")
+        sql = "select session_id, chat_id, id from sub_chats where session_id is not null"
+    else:
+        name = "com.qodercn.app.stable" if source == ".qoder-cn" else "com.qoder.app.stable"
+        paths = [root / name / "main.sqlite"]
+        sql = "select session_id from chat_sessions"
+    targets = {}
+    for path in paths:
+        if not path.is_file() or not path.is_absolute():
+            continue
+        try:
+            db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.15)
+            try:
+                for sid, *ids in db.execute(sql):
+                    if not sid or not all(ids):
+                        continue
+                    target = tuple(str(v) for v in ids)
+                    if targets.setdefault(sid, target) != target:
+                        targets[sid] = None
+            finally:
+                db.close()
+        except sqlite3.Error:
+            continue
+    return targets
+
+
+# 按来源短暂复用查询，避免绘制一屏卡片时每个会话打开一次数据库。
+_ROUTE_CACHE = {}
+
+
+def route_data(source, refresh=False):
+    now = time.monotonic()
+    at, data = _ROUTE_CACHE.get(source, (-60, None))
+    if refresh or now - at > 30:
+        data = (local_routes() if source == "cli"
+                else chat_targets(Path(os.environ.get("APPDATA", "")), source))
+        _ROUTE_CACHE[source] = (now, data)
+    return data
+
+
+def opener_for(source, sid="", refresh=False):
+    raw = sid.partition("|")[2]
+    if sid.partition("|")[0] != source or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_:-]{0,127}", raw):
+        return DEFAULT_OPENER
+    if source in (".workbuddy-ai", "codex", ".claude") and not re.fullmatch(
+            r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", raw):
+        return DEFAULT_OPENER
+    route = OPENERS.get(source)
+    if source in (".qoder", ".qoder-cn", ".qwenworkcn"):
+        target = route_data(source, refresh).get(raw)
+        if target is None:
+            return {"level": "app", "kind": "url",
+                    "tpl": APP_LINKS.get(source, source[1:] + "://")}
+        if source == ".qwenworkcn":
+            route = ("qwenwork-cn://notification-click?chatId=" + quote(target[0], safe="")
+                     + "&subChatId=" + quote(target[1], safe=""))
+    if source in ("codex", ".claude", "zcode", "opencode"):
+        route = route_data("cli", refresh).get(source)
+        if source == "zcode" and not re.fullmatch(r"sess_[0-9a-fA-F-]{36}", raw):
+            route = None
+        if isinstance(route, tuple):
+            return {"level": "terminal", "kind": "console", "argv": route}
+    if route:
+        return {"level": "chat", "kind": "url", "tpl": route}
+    if source in APP_LINKS:
+        return {"level": "app", "kind": "url", "tpl": APP_LINKS[source]}
+    return DEFAULT_OPENER
+
 
 
 def reveal_file(path):
     """在资源管理器里选中这个文件；文件已删则退回打开它所在目录。"""
-    f = Path(path or "")
+    if not path or not Path(path).is_absolute():
+        return False
+    f = Path(path)
     if f.exists():
         subprocess.Popen(["explorer", "/select," + str(f)])
         return True
@@ -2325,14 +2472,16 @@ def reveal_file(path):
     return False
 
 
-def open_session(con, sid):
+def open_session(con, sid, expected=None):
     """跳回原对话。只接受索引里已存在的 sid，参数一律按列表交给 CreateProcess，不拼 shell。"""
     with NO_LOCK:
         row = con.execute("select source, project, src_file from session where sid=?",
                           (sid,)).fetchone()
     if row is None:
         return {"error": "这场会话不在索引里，刷新一次再试"}
-    op = opener_for(row["source"])
+    op = opener_for(row["source"], sid, refresh=True)
+    if expected is not None and expected != op["level"]:
+        return {"error": "客户端会话状态已变化，请重新连接后再试"}
     raw = sid.split("|", 1)[1] if "|" in sid else sid
     err = ""
     try:
@@ -2340,15 +2489,20 @@ def open_session(con, sid):
             os.startfile(op["tpl"].format(sid=quote(raw, safe=""),
                                           dir=quote(row["project"] or "", safe="")))
         elif op["kind"] == "console":
-            if not re.fullmatch(r"[\w.:\-]{1,80}", raw):
+            if not re.fullmatch(r"[\w.:\-]{1,128}", raw):
                 return {"error": "会话 ID 格式异常，不启动外部命令"}
             argv = [a.replace("{sid}", raw) for a in op["argv"]]
             proj = (row["project"] or "").strip()
             cwd = Path(proj) if proj else None
-            # .cmd 包装不能直接 CreateProcess，只能借 cmd 走一遍 PATH + PATHEXT；
-            # 用 /k 而不是 /c，这样 resume 失败时窗口还留着能看到报错。
-            subprocess.Popen(["cmd", "/d", "/k"] + argv,
-                             cwd=str(cwd) if cwd and cwd.is_dir() else None,
+            # 终端只恢复本地已有的会话，避免 OpenCode 为已删除的 ID 新建记录。
+            if row["source"] in ("opencode", "zcode"):
+                db = sqlite3.connect(Path(row["src_file"]).as_uri() + "?mode=ro", uri=True, timeout=.3)
+                try:
+                    if not db.execute("select 1 from session where id=?", (raw,)).fetchone():
+                        return {"error": "客户端会话已移除，仍可在看板阅读原文"}
+                finally:
+                    db.close()
+            subprocess.Popen(argv, cwd=str(cwd) if cwd and cwd.is_absolute() and cwd.is_dir() else None,
                              creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         else:
             if not reveal_file(row["src_file"]):
@@ -2356,7 +2510,7 @@ def open_session(con, sid):
             return {"ok": True, "level": "file", "text": OPEN_TEXT["file"], "copy": ""}
         return {"ok": True, "level": op["level"], "text": OPEN_TEXT[op["level"]],
                 "copy": raw if op["level"] == "app" else ""}
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, sqlite3.Error) as e:
         err = f"{type(e).__name__}: {e}"
     if reveal_file(row["src_file"]):
         return {"ok": True, "level": "file", "text": f"跳不过去（{err}），已改为定位原始记录",
@@ -2500,7 +2654,10 @@ def desktop_feed(con):
             if previous and previous[1] in ("choice","complete") and previous[0] > now-86400:
                 notifications.append({"sid":sid,"label":row["label"],"kind":previous[1],"at":previous[0],
                                       "summary":previous[2],"title":row["title"],
-                                      "can_focus":opener_for(row["source"])["kind"]=="url"})
+                                      # 新增路由只响应用户点击，桌面助手不自动切到新增的客户端。
+                                      "can_focus":row["source"] in {".workbuddy", ".qoder", ".qoder-cn",
+                                          ".qwenworkcn", "zcode", "opencode"} and
+                                          opener_for(row["source"], sid)["kind"]=="url"})
         for sid in _LIVE_TAIL.keys()-active.keys():
             del _LIVE_TAIL[sid]
     notifications.sort(key=lambda e:e["at"],reverse=True)
@@ -2650,8 +2807,9 @@ def serve(port, open_browser, initial_query):
                 return self._json({"error": "forbidden"}, 403)
             try:
                 n = min(int(self.headers.get("Content-Length") or 0), 4096)
-                sid = str(json.loads(self.rfile.read(n).decode("utf-8") or "{}").get("sid", ""))[:200]
-                self._json(open_session(read_con(), sid))
+                payload = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+                sid = str(payload.get("sid", ""))[:200]
+                self._json(open_session(read_con(), sid, payload.get("level")))
             except Exception as e:
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
@@ -2742,64 +2900,11 @@ button.go:disabled{opacity:.45;cursor:wait}
 input[type=date]{border:1px solid var(--line);border-radius:5px;padding:2px 5px;font-size:12px}
 select{border:1px solid var(--line);border-radius:5px;padding:4px 6px;font-size:12px;background:#fff}
 .status{color:var(--mute);font-size:12px;margin-left:auto}
-.card{background:#fff;border:1px solid var(--line);border-radius:8px;margin:10px 0;padding:13px 15px}
-.top{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline}
-.tag{background:var(--ink);color:#fff;font-size:11px;padding:2px 8px;border-radius:4px}
-.when{font-size:12px;color:var(--red);font-weight:600;font-variant-numeric:tabular-nums}
-.hits{font-size:11px;color:var(--mute)}
-.ttl{font-size:15px;font-weight:600;margin:5px 0 1px;word-break:break-word}
-.proj{font-size:12px;color:var(--mid);word-break:break-all}
-.proj code{background:var(--bg);padding:1px 5px;border-radius:3px;font-size:11px;font-weight:600}
-.snips{margin:9px 0 0;padding:0;list-style:none}
-.snips li{border-left:2px solid var(--line);padding:3px 0 3px 10px;margin:5px 0;font-size:13px;
- color:var(--mid);word-break:break-word}
-.snips b{color:var(--red);font-weight:700;background:#FEE2E2;padding:0 2px}
-.who{font-size:11px;color:var(--mute);margin-right:6px;border:1px solid var(--line);
- border-radius:3px;padding:0 4px}
-.arts{margin-top:9px;font-size:12px;color:var(--mute)}
-.arts span{display:inline-block;background:var(--bg);border:1px solid var(--line);border-radius:4px;
- padding:1px 7px;margin:2px 4px 2px 0;font-family:Consolas,monospace;font-size:11px;cursor:pointer;
- color:var(--mid);max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
- vertical-align:bottom}
-.arts span:hover{border-color:var(--red);color:var(--red)}
 .row{display:flex;gap:12px;margin-top:11px;align-items:center;flex-wrap:wrap}
 .lnk{font-size:12px;color:var(--mute);cursor:pointer;text-decoration:underline}
 .lnk:hover{color:var(--red)}
 #mask{position:fixed;inset:0;background:rgba(15,23,42,.45);display:none;z-index:50}
-#drawer{position:fixed;top:0;right:-72%;width:72%;height:100%;background:#fff;z-index:51;
- transition:right .18s;overflow:auto;border-left:1px solid var(--line)}
-#drawer.open{right:0}
-.dh{position:sticky;top:0;background:var(--surface);border-bottom:1px solid var(--line);padding:13px 20px;z-index:2}
-.db{padding:8px 20px 70px}
-/* 对话详情：即时通讯式气泡。用户在右侧（暖色）、Agent 在左侧（沉色），
-   注入包装/工具调用收起成一行，摘要常开，日期分隔条参照微信的居中灰条。 */
-.m{display:flex;align-items:flex-start;margin:5px 0}
-.m.user{justify-content:flex-end}
-.ava{flex:none;width:27px;height:27px;border-radius:50%;display:flex;align-items:center;justify-content:center;
- font-size:12px;font-weight:600;margin:14px 9px 0 0;background:var(--sunken);color:var(--mid)}
-.m.user .ava{order:2;margin:14px 0 0 9px;background:var(--tint);color:var(--red)}
-.bcol{min-width:0;max-width:min(76%,760px);display:flex;flex-direction:column}
-.m.user .bcol{align-items:flex-end}
-.who{font-size:11px;color:var(--mute);margin:0 3px 3px}
-.bubble{background:var(--sunken);border-radius:13px;padding:9px 13px;font-size:13.5px;line-height:1.65;
- white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere}
-.m.user .bubble{background:var(--tint);border-top-right-radius:4px}
-.m:not(.user) .bubble{border-top-left-radius:4px}
-.m.sysw,.m.toolm{display:block;max-width:100%}
-.m.sysw details,.m.toolm details{background:var(--surface);border:1px dashed var(--line);border-radius:10px;
- padding:7px 12px;font-size:12.5px;color:var(--mute)}
-.m.sysw summary,.m.toolm summary{cursor:pointer;user-select:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.m.sysw summary::before,.m.toolm summary::before{content:'▸ '}
-.m.sysw details[open] summary::before,.m.toolm details[open] summary::before{content:'▾ '}
-.m.sysw details[open] summary,.m.toolm details[open] summary{white-space:normal}
-.m.sysw .mt,.m.toolm .mt{margin-top:6px;color:var(--mid);font-size:12.5px;max-height:340px;overflow:auto}
-.dsep{text-align:center;margin:16px 0 10px}
-.dsep span{background:var(--sunken);color:var(--mute);font-size:11.5px;padding:3px 13px;border-radius:12px}
-.mt{white-space:pre-wrap;word-break:break-word;font-size:13.5px}
-.meta{font-size:12px;color:var(--mute);line-height:1.85;margin-top:4px}
-.meta b{color:var(--mid)}
-.empty{padding:46px 0;text-align:center;color:var(--mute)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:10px}
+#drawer{position:fixed;top:0;height:100%;z-index:51}
 /* 表格视图：按列排序、看条数、比大小 */
 .twrap{overflow:auto;border:1px solid var(--line);border-radius:8px;max-height:78vh}
 table.tbl{width:100%;border-collapse:collapse;font-size:12.5px}
@@ -2832,80 +2937,119 @@ table.tbl{width:100%;border-collapse:collapse;font-size:12.5px}
 .toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%);background:var(--ink);
  color:#fff;padding:8px 16px;border-radius:6px;font-size:12px;opacity:0;transition:.2s;z-index:60}
 .toast.on{opacity:1}
-html:root{color-scheme:light;--ink:#1b2029;--mid:#454c57;--mute:#5e6774;--line:#dad6ce;--bg:#f5f3ef;--surface:#fff;--sunken:#efebe4;--red:#a65e2e;--tint:#f3e9dd;--on-accent:white}
-html[data-theme=dark]:root{color-scheme:dark;--ink:#e9e7e2;--mid:#c2c6cf;--mute:#a0a7b6;--line:#363a45;--bg:#0c0e14;--surface:#141822;--sunken:#1a202c;--red:#c8956c;--tint:#30261f;--on-accent:#14100b}
-html.embedded h1{display:none}html.embedded header{padding:8px 0 0}html.embedded .inner,html.embedded .wrap{max-width:none}
-html.embedded:root{--bg:var(--surface)}
-header{background:var(--bg);border:0;padding:30px 0 4px}.inner,.wrap{max-width:1100px}
-h1{font-size:28px;font-weight:650;line-height:1.35;letter-spacing:-.6px}h1 small{font-size:14px;letter-spacing:0}
-.sub{font-variant-numeric:tabular-nums;margin-top:6px}.bar{border-radius:16px;padding:14px 16px;box-shadow:none}
-.q{align-items:center}.q input,.q select,.q button{height:38px;border-radius:9px}
-.q input{min-width:0;background:var(--surface)}.q button.ghost,.session-actions button{border-color:var(--line);background:var(--surface);color:var(--mid)}
-.filter-row{display:grid;grid-template-columns:minmax(180px,240px) minmax(0,1fr);gap:12px;align-items:end}
-.toolbar-field{display:flex;flex-direction:column;gap:5px;min-width:0;font-size:12px;color:var(--mute)}
-.toolbar-field input,.toolbar-field select{width:100%;min-width:0}
-.q .source{font-size:13px}.search-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;margin-top:12px}
-.search-row input{width:100%}.search-row select{font-size:13px;padding:4px 10px}
-.toolbar-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
-.toolbar-actions{justify-content:flex-end}
-.advanced{margin-top:10px}
-.bar{max-height:calc(100dvh - 12px);overflow:auto;overflow-anchor:none}
-.search-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.search-heading strong{font-size:13px;color:var(--mid)}
-.search-heading button,.toolbar-footer>.ghost{font-size:12px;padding:5px 8px}
-.search-heading-actions{display:flex;gap:6px}
-.search-heading-actions #pin-toggle{min-width:66px}
-.search-heading button.on{border-color:var(--red);color:var(--red)}
-#search-body{margin-top:8px}
-#search-body .fold[hidden],#advanced-filters[hidden]{display:none}
-@media(max-width:600px){.filter-row{grid-template-columns:minmax(0,1fr);gap:10px}
- .search-row{grid-template-columns:minmax(0,1fr) auto}.search-row input{grid-column:1/-1}
- .toolbar-actions{justify-content:flex-start}.toolbar-actions button{flex:1}}
-#status{display:block;margin:0 2px 10px;color:var(--mute)}
-.section-label{display:flex;align-items:center;justify-content:space-between;margin:21px 2px 9px}
-.section-label b{font-size:15px}.section-label span,.group-count,.session-meta,.folder-path{font-size:12px;color:var(--mute)}
-.folder{background:var(--surface);border:1px solid var(--line);border-radius:13px;margin:8px 0;overflow:hidden}
-.folder summary{display:grid;grid-template-columns:18px minmax(0,1fr) auto;align-items:center;gap:10px;padding:13px 18px;cursor:pointer;list-style:none}
-.folder summary::-webkit-details-marker{display:none}.folder summary::before{content:'›';font-size:21px;color:var(--mute)}
-.folder[open]>summary::before{transform:rotate(90deg)}.folder summary:hover,.session-line:hover{background:var(--sunken)}
-.folder-name,.folder-path,.session-name,.session-meta{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.folder-name{font-weight:600;font-size:15px}.group-count{background:var(--bg);border-radius:20px;padding:2px 10px}
-.session-line{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;border-top:1px solid var(--line);padding:10px 18px 10px 46px}
-.session-name{font:inherit;font-weight:520;text-align:left;max-width:100%;border:0;background:none;color:var(--ink);padding:0}
-.session-name:hover{color:var(--red)}.session-meta{font-variant-numeric:tabular-nums}.session-actions button,.more-rows{padding:5px 10px;border-radius:7px;font-size:12px}
-.more-rows{margin:7px 0 10px 45px}.card,.guide,.twrap{border-radius:13px}.tag{background:var(--tint);color:var(--red)}
-button:focus-visible,summary:focus-visible,select:focus-visible{outline:2px solid var(--red);outline-offset:2px}
-@media(max-width:760px){.inner,.wrap{padding-left:12px;padding-right:12px}header{padding-top:16px}.session-line{padding-left:17px}
- #drawer{width:95%;right:-95%}#drawer.open{right:0}.q{gap:5px}.folder summary{padding:10px}.session-actions button{max-width:105px}}
+html:root{color-scheme:light;--ink:#172239;--mid:#384456;--mute:#6b6359;--line:#ded5c5;--bg:#f3ede3;--dot:#ddd3c1;--surface:#fffdf8;--sunken:#f2eee6;--red:#874014;--tint:#fff2bf;--on-accent:white;--navy:#152239;--active:white;--link:#244ca0;--tape:#fffdf4b8}
+html[data-theme=dark]:root{color-scheme:dark;--ink:#f3eee6;--mid:#ded9d2;--mute:#bbb6ac;--line:#474644;--bg:#191a1c;--dot:#333538;--surface:#24262b;--sunken:#30343b;--red:#ffd990;--tint:#49402b;--on-accent:#241c11;--navy:#ede4ce;--active:#202838;--link:#adcfff;--tape:#faf3da32}
+body{font:13px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;min-height:100dvh;background:radial-gradient(var(--dot) .85px,transparent 1px) 0 0/21px 21px var(--bg)}
+header{background:var(--surface);padding:12px 0;border-color:var(--line)}
+h1{font-size:19px}h1 small{font-size:13px}
+html.embedded header{display:none}
+.inner,.wrap{max-width:1640px;padding:0 13px;margin:auto}
+html.embedded .wrap{max-width:none}
+button,input,select{font:inherit}
+button,button.ghost,select,input[type=text],input[type=date],input[type=search],.guide,.twrap,.tbl,.chip,.card,.dh,#drawer{background:var(--surface);color:var(--ink);border:1px solid var(--line)}
+button,select,input[type=text],input[type=date],input[type=search]{padding:4px 9px;min-width:0;font-size:12px;border-radius:7px}
+select{padding-inline:6px}
+button.ghost:hover,button:hover,select:hover{border-color:var(--mute);background:var(--sunken)}
+button:focus-visible,summary:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--link);outline-offset:1px}
+button:disabled{cursor:wait;opacity:.6}
+button.go,.chip.on,.board-tools button.active,.tool-line button[aria-pressed=true],#filters .on{background:var(--navy);border-color:var(--navy);color:var(--active)}
+button.go:hover{opacity:.87}
+button[hidden],[hidden]{display:none!important}
+.bar{margin:0 -13px;padding:7px 13px;background:var(--surface);border:0;border-bottom:1px solid var(--line);border-radius:0;box-shadow:0 2px 5px #392e1710;overflow-anchor:none;max-height:70dvh;overflow:auto}
+.search-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(110px,15%) auto auto auto;gap:6px}
+.search-row>*{height:30px}.search-row button{padding-inline:13px}
+.query{position:relative;min-width:0}
+.query svg{position:absolute;left:10px;top:7px;color:var(--mute)}
+#q{width:100%;height:100%;padding-left:33px;background:var(--sunken);font-size:13px}
+.filter-row,.tool-line,.board-tools,.session-actions,.note-head,.detail-top,.detail-tools{display:flex;align-items:center;gap:6px;min-width:0}
+.filter-row{flex-wrap:wrap;margin-top:7px;font-size:12px}
+#project-query{flex:1 1 122px}#proj{max-width:145px}
+@media(max-width:990px){.filter-row button{padding-inline:6px}#proj{max-width:117px}}
+#chips{gap:4px}.note{margin-top:8px;padding-top:6px}
+#bar-restore{margin-top:8px}
+.tool-line{padding:8px 0 2px;flex-wrap:wrap;gap:4px}
+.tool-line button{padding:3px 10px;border-radius:16px;background:transparent;border-color:transparent}
+.tool-line button:hover{background:var(--surface);border-color:var(--line)}
+.tool-line .board-tools{gap:2px;border-right:1px solid var(--line);padding-right:7px;margin-right:3px}
+.tool-line button[aria-pressed=true]:hover{background:var(--navy)}
+.tool-line>#status{margin:0 3px 0 auto;min-width:0;color:var(--mute);font-variant-numeric:tabular-nums}
+#clear-filter{color:var(--link)}
+.board,.board-items{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(234px,100%),1fr));gap:13px 11px;align-items:stretch}
+.board{padding:8px 0 35px}
+.board-column{grid-column:1/-1;min-width:0}
+.board-column.single{grid-column:auto;display:flex;flex-direction:column}
+.single .board-items{flex:1;grid-template-columns:minmax(0,1fr)}
+.board-heading{display:flex;align-items:baseline;gap:8px;margin:0 0 10px 1px;min-width:0}
+.board-heading strong,.board-location,.agent-badge,.project,.detail-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.board-heading strong{font-size:14px;min-width:0}
+.board-heading span,.board-location{font-size:11.5px;color:var(--mute);white-space:nowrap}
+.board-location{flex:1}.single .board-location{display:none}
+[data-tone]{--paper:#fff5be;--brand:#805307}
+[data-tone=mint]{--paper:#def4e8;--brand:#126650}
+[data-tone=lilac]{--paper:#eee6ff;--brand:#61329d}
+[data-tone=sky]{--paper:#dfedff;--brand:#144f94}
+[data-tone=peach]{--paper:#ffe5d5;--brand:#963c22}
+[data-theme=dark] [data-tone]{--paper:#393422;--brand:#ffdd79}
+[data-theme=dark] [data-tone=mint]{--paper:#203830;--brand:#78ddba}
+[data-theme=dark] [data-tone=lilac]{--paper:#332c47;--brand:#d2b1ff}
+[data-theme=dark] [data-tone=sky]{--paper:#22344b;--brand:#94caff}
+[data-theme=dark] [data-tone=peach]{--paper:#412d26;--brand:#ffaf90}
+.board-card{min-width:0;position:relative;display:flex;flex-direction:column;padding:10px 12px 8px;gap:6px;border:1px solid #6552250d;border-radius:5px 5px 9px 5px;background:var(--paper);box-shadow:0 1px 2px #392e1714,0 6px 12px -8px #392e1745}
+.board-card::before{content:"";position:absolute;top:-5px;left:calc(50% - 22px);width:44px;height:10px;transform:rotate(-3deg);background:var(--tape);box-shadow:0 1px 2px #261c0821;pointer-events:none}
+.board-card:nth-child(even)::before{transform:rotate(3deg)}
+.board-card:focus-within,.board-card:hover{box-shadow:0 0 0 1px var(--brand),0 6px 13px -6px #392e1740}
+.agent-badge{display:inline-flex;align-items:center;gap:6px;color:var(--brand);font-size:14px;font-weight:750;letter-spacing:.1px;line-height:1.35;flex-shrink:0}
+.agent-badge::before{content:"";height:12px;width:4px;border-radius:2px;background:currentColor}
+.note-head{justify-content:space-between;flex-wrap:wrap}
+.note-head time,.session-meta{font-size:11px;color:var(--mid);font-variant-numeric:tabular-nums}
+.session-name,.excerpt{background:none;border:0;padding:0;border-radius:2px;text-align:left;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden;-webkit-line-clamp:2}
+.session-name{font-size:13px;font-weight:600;line-height:1.52}
+.excerpt{border-left:2px solid color-mix(in srgb,var(--brand) 40%,transparent);padding-left:7px;font-size:12px;color:var(--mid);line-height:1.5}
+.session-name:hover,.excerpt:hover{background:none;color:var(--brand)}
+mark{background:#ffce66;color:#472400;border-radius:2px}
+.session-actions{margin-top:auto;border-top:1px dashed color-mix(in srgb,var(--brand) 24%,transparent);padding-top:6px;gap:4px;flex-wrap:wrap}
+.session-meta{display:flex;gap:5px;align-items:center;flex:1;min-width:44px;white-space:nowrap;overflow:hidden}
+.session-meta span:last-child{overflow:hidden;text-overflow:ellipsis;flex:0 0 auto;max-width:100%}
+.session-meta:has(.project){flex-basis:100%;justify-content:space-between}
+.session-actions button.ghost{font-size:11.5px;padding:2px 6px;border-radius:5px;background:color-mix(in srgb,var(--surface) 50%,transparent);border-color:color-mix(in srgb,var(--brand) 24%,transparent)}
+button.jump{color:var(--link);font-weight:600}
+.session-actions button.ghost:hover{border-color:var(--brand);background:var(--surface)}
+.board-more{grid-column:1/-1;justify-self:center;padding:3px 14px}
+.twrap{margin-top:8px}.tbl tr:hover td{background:var(--sunken)}
+.tbl .agent-badge{font-size:12px}.tbl td{vertical-align:middle}
+body.reading{overflow:hidden}
+#drawer{width:min(850px,87vw);right:0;display:flex;flex-direction:column;overflow:hidden;box-shadow:-10px 0 30px #10172722;visibility:hidden}
+#drawer.open{visibility:visible}
+.dh{flex:none;padding:9px 14px;max-height:48dvh;overflow:auto;border:0;border-bottom:1px solid var(--line)}
+.detail-title{font-size:13px;font-weight:600;flex:1}
+.detail-tools{margin-top:7px;flex-wrap:wrap}
+.detail-tools input{flex:1;min-width:110px}
+.detail-tools button,.detail-top button{padding:3px 8px}
+#detail-info,#read-count,.who{font-size:11.5px;color:var(--mute)}
+#detail-info{overflow-wrap:anywhere;margin:6px 0}
+.db{overflow:auto;overscroll-behavior:contain;padding:0 18px 24px;min-height:0}
+.m{margin:10px 0;display:flex;flex-direction:column;align-items:flex-start}
+.m.user{align-items:flex-end}
+.who{border:0;padding:0;margin:0 2px 3px;font-weight:600}
+.who time{margin-left:4px;font-weight:400}
+.bubble{max-width:94%;background:var(--sunken);border-radius:3px 10px 10px 10px;padding:8px 11px;font-size:13px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
+.m.user .bubble{background:var(--tint);border-radius:10px 3px 10px 10px}
+.bubble pre,.bubble code{font:12px/1.55 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--surface);border-radius:4px;padding:1px 4px}
+.bubble pre{padding:8px;margin:4px 0}
+.m.focused .bubble{box-shadow:0 0 0 1.5px var(--link)}
+.extras{border-left:2px solid var(--line);padding:2px 9px;margin:6px 0}
+.extras summary,.note summary{font-size:12px;color:var(--mute);cursor:pointer}
+.extra .bubble{font:12px/1.55 Consolas,"Microsoft YaHei UI",monospace;color:var(--mid)}
+.dsep{text-align:center;color:var(--mute);font-size:11px;margin-top:10px}
+.toast{background:var(--navy);color:var(--active);pointer-events:none}
+@media(max-width:680px){
+ .search-row{grid-template-columns:1fr auto auto auto;gap:4px}
+ .query{grid-column:1/-1}.search-row button{padding-inline:7px}
+ .tool-line button{padding-inline:6px}#drawer{width:100vw}
+ .detail-top .agent-badge{font-size:12px}.db{padding-inline:10px}
+ .board,.board-items{grid-template-columns:repeat(auto-fill,minmax(min(212px,100%),1fr))}
+}
 
-header,.bar,.card,.guide,.twrap,.tbl,.dh,#drawer,.chip,.ex b,select,input[type=text],input[type=date]{background:var(--surface);color:var(--ink)}
-body{font-family:"Segoe UI","Microsoft YaHei UI",sans-serif}.q button:not(.ghost),button.go,.chip.on{background:var(--red);border-color:var(--red);color:var(--on-accent)}
-button.ghost,.guide button.ghost{background:var(--surface);border-color:var(--line);color:var(--ink)}
-button:not(.ghost):not(.go):not(.session-name):not(.more-rows){border-color:var(--red)}
-.folder summary:hover,.session-line:hover,.tbl tr:hover td{background:var(--sunken)}
-.snips b,.au,.tag{background:var(--tint);color:var(--red)}.when,.mh .r.tool{color:var(--red)}
-#drawer{box-shadow:-6px 0 24px rgb(0 0 0/.12)}.session-actions button{border-color:var(--line)}
-.board-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:16px 0 12px}
-.board-tools[hidden]{display:none}
-.board-tools .board-modes{display:flex;gap:3px;padding:3px;background:var(--sunken);border-radius:10px}
-.board-tools .board-modes button:not(.ghost):not(.go):not(.session-name):not(.more-rows){background:transparent;color:var(--mid);border:1px solid transparent;padding:6px 13px}
-.board-tools .board-modes button.active:not(.ghost):not(.go):not(.session-name):not(.more-rows){background:var(--surface);border-color:var(--line);color:var(--red);box-shadow:0 1px 3px rgb(0 0 0/.06)}
-.board-tools select{font-size:13px;padding:6px 10px}.board-tools .board-spacer{flex:1}
-.board{display:flex;flex-direction:column;gap:18px;padding:0 2px 14px}
-.board-column{min-width:0;width:100%;border-bottom:1px solid var(--line);padding-bottom:16px}
-.board-heading{display:flex;align-items:baseline;gap:8px;padding:10px 5px 8px;color:var(--ink)}
-.board-heading strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:16px}
-.board-heading span{font-size:12px;color:var(--mute);white-space:nowrap}
-.board-location{margin:-3px 5px 8px;color:var(--mute);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:16px}
-.board-items{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(250px,100%),1fr));gap:10px;padding:2px 3px 3px}
-.board-card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:13px;min-width:0;box-shadow:0 1px 3px rgb(0 0 0/.03)}
-.board-card .session-name{display:block;white-space:normal;overflow-wrap:anywhere;font-size:14px;line-height:1.55}
-.board-card .session-meta{margin-top:7px;line-height:1.5}.board-card .session-actions{display:flex;flex-wrap:wrap;gap:5px;margin-top:10px}
-.board-card .session-actions button:not(.ghost):not(.go):not(.session-name):not(.more-rows){border:1px solid var(--line);color:var(--mid);background:var(--surface)}
-.board-card .session-actions button:not(.ghost):not(.go):not(.session-name):not(.more-rows):hover{color:var(--red);border-color:var(--red)}
-.board-card .snips{max-height:115px;overflow:auto}.board-card .snips li{font-size:12px}
-.board-more{width:100%;min-height:42px;padding:7px;margin:0;background:var(--surface);color:var(--mid);border:1px solid var(--line);align-self:start}
-.board-empty{font-size:12px;color:var(--mute);padding:12px 4px}
 /* Conversation vocabulary: local-only, the same source/project scope as the board. */
 #wordcloud[hidden]{display:none}#wordcloud{--wc-tone-1:#97532c;--wc-tone-2:#326e83;--wc-tone-3:#726097;--wc-tone-4:#47765c;--wc-tone-5:#936b25;margin:14px 0;overflow-anchor:none}
 html[data-theme=dark] #wordcloud{--wc-tone-1:#dfaa83;--wc-tone-2:#83bdcf;--wc-tone-3:#b6a0dc;--wc-tone-4:#94c2a5;--wc-tone-5:#d8bc78}
@@ -2926,51 +3070,47 @@ html[data-theme=dark] #wordcloud{--wc-tone-1:#dfaa83;--wc-tone-2:#83bdcf;--wc-to
 <div class="wrap">
 <button class="ghost" id="bar-restore" type="button" onclick="restoreBar()" hidden
  aria-label="显示搜索与筛选栏">▸ 显示搜索与筛选</button>
-<div class="bar" id="search-panel"> <div class="search-heading">
-  <strong>搜索与筛选</strong>
-  <div class="search-heading-actions">
-   <button class="ghost" id="pin-toggle" type="button" aria-pressed="false" title="固定后向下滚动不再收起筛选条件，随时能改关键词">固定展开</button>
-   <button class="ghost" id="search-toggle" type="button" aria-expanded="true" aria-controls="search-body">收起搜索 ▴</button>
+<div class="bar" id="search-panel">
+ <div id="search-body">
+  <div class="search-row" role="search" aria-label="搜索会话内容">
+   <div class="query">
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+    <input id="q" type="search" aria-label="搜索会话" placeholder="搜索标题、正文或文件名    /">
+   </div>
+   <select id="source" aria-label="会话来源"><option value="">全部 Agent</option></select>
+   <select id="sort" aria-label="排序"><option value="relevance">按相关度</option><option value="time">最新在前</option><option value="time_asc">最早在前</option></select>
+   <button class="ghost" id="search-toggle" type="button" aria-expanded="true" aria-controls="filters">筛选 ▴</button>
+   <button class="go" onclick="go()">查找</button>
+  </div>
+  <div class="fold" id="filters">
+   <div class="filter-row">
+    <input id="project-query" type="text" aria-label="搜索项目名称或路径" placeholder="项目名称或路径">
+    <select id="proj" aria-label="选择项目" onchange="apply()"><option value="">全部项目</option></select>
+    <input type="date" id="from" aria-label="起始日期" onchange="apply()"><span>至</span><input type="date" id="to" aria-label="结束日期" onchange="apply()">
+    <button class="ghost" id="noauto" onclick="this.classList.toggle('on');apply()">隐藏自动任务</button>
+    <button class="ghost" id="advanced-toggle" type="button" aria-expanded="false" aria-controls="advanced-filters">多选 Agent ▾</button>
+    <button class="ghost" id="pin-toggle" type="button" aria-pressed="false" title="滚动时保留筛选条件">固定展开</button>
+    <button class="ghost" onclick="clearF()">重置筛选</button>
+   </div>
+   <div id="advanced-filters" hidden><div class="filters" id="chips"></div>
+    <details class="note"><summary>索引范围与未收录来源</summary><div id="coverage"></div></details>
+   </div>
   </div>
  </div>
- <div id="search-body">
- <div class="q filter-row fold">
-  <label class="toolbar-field" for="source">Agent
-   <select class="source" id="source" aria-label="会话来源"><option value="">全部 Agent</option></select>
-  </label>
-  <label class="toolbar-field" for="project-query">项目
-   <input id="project-query" type="text" aria-label="搜索项目名称或路径" placeholder="搜索项目名称或路径">
-  </label>
- </div>
- <div class="q search-row" role="search" aria-label="搜索会话内容">
-  <input id="q" aria-label="搜索会话" type="text" placeholder="搜索标题、正文或文件名">
-  <select id="sort" aria-label="搜索结果排序"><option value="relevance">按相关度</option><option value="time">最新在前</option>
-   <option value="time_asc">最早在前</option></select>
-  <button onclick="go()">查找</button>
- </div>
- <div class="fold">
- <div class="toolbar-footer">
- <button class="ghost" id="advanced-toggle" type="button" aria-expanded="false" aria-controls="advanced-filters">▸ 更多筛选 · 多选 Agent、项目和日期</button>
- <div class="q toolbar-actions" role="group" aria-label="索引与视图操作">
-  <button class="ghost" onclick="go(1)">刷新索引</button>
-  <button class="ghost" onclick="browse()">时间线</button>
-  <button class="ghost" id="wordcloud-toggle" type="button" onclick="openWordcloud()" aria-pressed="false">对话词云</button>
-  <button class="ghost" id="vbtn" onclick="flip()" title="切换看板和表格">表格视图</button>
- </div>
- </div>
- <div class="advanced" id="advanced-filters" hidden><div class="filters">
-  <span id="chips"></span>
-  <span style="color:#64748B;margin-left:6px">项目</span>
-  <select id="proj" onchange="apply()"><option value="">全部项目</option></select>
-  <span style="color:#64748B;margin-left:6px">日期</span>
-  <input type="date" id="from" onchange="apply()"><span>→</span><input type="date" id="to" onchange="apply()">
-  <span class="chip" id="noauto" title="产品自己跑的自动任务（记忆整理等）一场里没有你的提问，默认降权排在后面，勾上则完全不看"
-   onclick="this.classList.toggle('on');apply()">隐藏自动任务</span>
- </div><div class="note" id="coverage"></div></div>
- </div>
- </div>
 </div>
-<div class="status" role="status" id="status"></div>
+<div class="tool-line">
+ <div class="board-tools" id="board-tools" role="group" aria-label="会话分组">
+  <button id="group-project" class="active" type="button" aria-pressed="true" onclick="groupBy('project')">按项目</button>
+  <button id="group-agent" type="button" aria-pressed="false" onclick="groupBy('agent')">按 Agent</button>
+ </div>
+ <button class="ghost" id="vbtn" onclick="flip()">表格</button>
+ <button class="ghost" id="timeline" aria-pressed="false" onclick="browse()">时间线</button>
+ <button class="ghost" id="wordcloud-toggle" type="button" onclick="openWordcloud()" aria-pressed="false">对话词云</button>
+ <div class="status" role="status" id="status"></div>
+ <button class="ghost" id="clear-filter" onclick="clearF()" hidden>清除筛选</button>
+ <button class="ghost" onclick="go(1)">刷新索引</button>
+</div>
+
 <section id="wordcloud" aria-labelledby="wc-title" hidden>
  <div class="wc-head"><div><div class="wc-kicker">对话里的高频表达</div><h2 id="wc-title">我的对话词云</h2></div>
   <div class="wc-controls"><button id="wc-usage" type="button" class="ghost" onclick="wcUsage()" hidden>同范围用量</button><button type="button" class="ghost" onclick="closeWordcloud()">返回会话</button></div></div>
@@ -2996,20 +3136,9 @@ html[data-theme=dark] #wordcloud{--wc-tone-1:#dfaa83;--wc-tone-2:#83bdcf;--wc-to
  <details class="wc-notes"><summary>统计口径与覆盖范围</summary><ul id="wc-notes"></ul></details>
  <section id="wc-evidence" class="wc-panel wc-evidence" hidden aria-live="polite"></section>
 </section>
-<div class="board-tools" id="board-tools">
- <div class="board-modes" role="group" aria-label="会话分组">
-  <button id="group-agent" type="button" aria-pressed="false" onclick="groupBy('agent')">按 Agent</button>
-  <button id="group-project" class="active" type="button" aria-pressed="true" onclick="groupBy('project')">按项目</button>
- </div>
- <span class="board-spacer"></span>
- <label for="board-order">会话顺序</label>
- <select id="board-order" onchange="boardOrder(this.value)" aria-label="会话顺序">
-  <option value="desc">最新在前</option><option value="asc">最早在前</option>
- </select>
-</div>
 <div id="out"></div>
 </div>
-<div id="mask" onclick="closeD()"></div><div id="drawer"></div>
+<div id="mask" onclick="closeD()"></div><div id="drawer" role="dialog" aria-modal="true" aria-labelledby="detail-title" inert></div>
 <div class="toast" id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -3026,7 +3155,7 @@ function setSearchCollapsed(collapsed){
  if(collapsed && focused?.closest?.('#search-body .fold'))searchToggle.focus({preventScroll:true});
  searchFolds.forEach(node=>{node.hidden=collapsed;});
  searchToggle.setAttribute('aria-expanded',String(!collapsed));
- searchToggle.textContent=collapsed?'展开搜索 ▾':'收起搜索 ▴';
+ searchToggle.textContent=collapsed?'筛选 ▾':'筛选 ▴';
  searchScrollDistance=0;
  if(!collapsed)searchAutoCollapsed=false;
  // Folding changes document height. Ignore the resulting scroll anchoring events.
@@ -3048,12 +3177,12 @@ pinToggle.onclick=()=>{
  if(searchPinned)setSearchCollapsed(false);
  toast(searchPinned?'已固定：向下滚动时筛选条件一直显示':'已取消固定：向下滚动会收起筛选条件');
 };
-renderPin();
+renderPin();setSearchCollapsed(!searchPinned);
 $('advanced-toggle').onclick=()=>{
  const panel=$('advanced-filters'),button=$('advanced-toggle');
  panel.hidden=!panel.hidden;
  button.setAttribute('aria-expanded',String(!panel.hidden));
- button.textContent=(panel.hidden?'▸':'▾')+' 更多筛选 · 多选 Agent、项目和日期';
+ button.textContent='多选 Agent '+(panel.hidden?'▾':'▴');
 };
 document.addEventListener('scroll',event=>{
  const target=event.target;
@@ -3082,16 +3211,17 @@ function unc(){const m=META||{},u=(m.uncovered||[]).join(' / '),k=(m.unrecognize
  return s}
 function home(){$('q').value='';clearF()}
 function ex(q){$('q').value=q;go()}
-function clearF(){sel.clear();syncSource();[...document.querySelectorAll('.chip.on')].forEach(c=>c.classList.remove('on'));
+function clearF(){sel.clear();syncSource();if(ALL)projFill();[...document.querySelectorAll('.chip.on')].forEach(c=>c.classList.remove('on'));
  $('from').value='';$('to').value='';$('proj').value='';$('project-query').value='';$('noauto').classList.remove('on');
  const q=$('q').value.trim();q?go():filt()}
 function toast(t){const x=$('toast');x.textContent=t;x.classList.add('on');
  setTimeout(()=>x.classList.remove('on'),t.length>36?4200:1700)}
 async function j(u){const r=await fetch(u);if(!r.ok)throw new Error(r.status);return r.json()}
 // 三档跳转能力：能进对话的就写「对话」，进不去的如实说明会做什么
-const LVL={chat:['跳回那场对话','在对应应用里直接打开这场会话'],
- app:['唤起应用','这个应用不认会话级链接，只能把它带到前台，同时把会话 ID 复制好，进应用后粘贴搜索'],
- file:['定位原始记录','这个应用没有对外跳转入口，改为在资源管理器里选中它的记录文件']};
+const LVL={chat:['跳回对话','发送当前会话链接到对应的桌面客户端'],
+ terminal:['终端续聊','用对应的命令行工具恢复本场会话'],
+ app:['打开应用','打开应用并复制会话 ID，供手动查找'],
+ file:['定位文件','在资源管理器中选中原始记录']};
 async function jpost(u,body){
  const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json',
   'X-Requested-With':'agentfind'},body:JSON.stringify(body)});
@@ -3100,10 +3230,10 @@ async function jump(b){
  const t=b.dataset.sid, lv=b.dataset.lv||'file';
  b.disabled=true;
  try{
-  const r=await jpost('/api/open',{sid:t});
+  const r=await jpost('/api/open',{sid:t,level:lv});
   if(r.error){toast('跳不过去：'+r.error);return}
-  if(r.copy){try{await navigator.clipboard.writeText(r.copy)}catch(_){prompt('手动复制会话 ID：',r.copy)}}
-  toast(r.text+(r.copy?'，会话 ID 已复制':'')+(lv==='chat'?'':'（这个应用只能跳到这里）'))
+  if(r.copy){try{await navigator.clipboard.writeText(r.copy)}catch(_){prompt('手动复制会话 ID：',r.copy);return}}
+  toast(r.text+(r.copy?'，会话 ID 已复制':''))
  }catch(e){toast('跳转请求失败了')}
  finally{setTimeout(()=>{b.disabled=false},1200)}
 }
@@ -3159,12 +3289,15 @@ function filt(){
 function paint(){
  if(WC_OPEN)return;
  $('board-tools').hidden=false;
+ if(VIEW==='timeline')VIEW='card';
  for(const mode of ['agent','project']){
   const button=$('group-'+mode);
   button.classList.toggle('active',GROUP===mode);
   button.setAttribute('aria-pressed',String(GROUP===mode));
  }
- $('board-order').value=ORDER;
+ $('timeline').setAttribute('aria-pressed','false');
+ $('vbtn').textContent=VIEW==='card'?'表格':'看板';
+ $('clear-filter').hidden=!(sel.size||['from','to','proj','project-query'].some(id=>$(id).value)||$('noauto').classList.contains('on'));
  if(!LAST.length){
   $('out').innerHTML=searched?guideQ($('q').value.trim()):guide0();
   return;
@@ -3182,14 +3315,14 @@ function setsort(k){if(SJ===k)SUP=!SUP;else{SJ=k;SUP=(k==='p'||k==='l')}
  if(k==='t')ORDER=SUP?'asc':'desc';
  if(searched){LAST.sort((x,y)=>{const a=sval(x),b=sval(y);return (SUP?1:-1)*(a>b?1:a<b?-1:0)});paint()}
  else if(ALL){LAST=picked();paint()}}
-function flip(){if(WC_OPEN)closeWordcloud(false);VIEW=VIEW==='card'?'table':'card';
- $('vbtn').textContent=VIEW==='card'?'表格视图':'看板视图';paint()}
+function flip(){if(WC_OPEN){closeWordcloud();return}if(VIEW==='timeline'){VIEW='card';apply();return}VIEW=VIEW==='card'?'table':'card';
+ paint()}
 function tableRow(x){
  const action=LVL[x.open_level]||LVL.file;
  return `<tr><td class="num">${fmt(tkey(x)).slice(0,10)}</td>`
-   +`<td>${esc(x.label)}${x.auto?'<span class="au">自动</span>':''}</td><td class="num">${x.n_msg}</td>`
+   +`<td><strong class="agent-badge" data-tone="${tone(x.source)}">${esc(x.label)}</strong>${x.auto?'<span class="au">自动</span>':''}</td><td class="num">${x.n_msg}</td>`
    +`<td class="ell" title="${esc(x.project||x.project_name||'')}">${esc(x.project_name||'')}</td>`
-   +`<td class="ell"><span class="lnk" data-sid="${esc(x.sid)}" onclick="openS(this.dataset.sid)">${esc(x.title||'(无标题)')}</span></td>`
+   +`<td class="ell"><span class="lnk" data-sid="${esc(x.sid)}" onclick="openS(this.dataset.sid)">${esc(sessionTitle(x))}</span></td>`
    +`<td><button class="go" data-sid="${esc(x.sid)}" data-lv="${x.open_level||'file'}" `
    +`title="${action[1]}" onclick="jump(this)">${action[0]}</button></td></tr>`;
 }
@@ -3307,7 +3440,7 @@ function wcCustom(){
  $('wc-range').value='custom';$('from').value=$('wc-from').value;$('to').value=$('wc-to').value;wcLoad();
 }
 function openWordcloud(){
- if(WC_OPEN){wcLoad();return}
+ if(WC_OPEN){closeWordcloud();return}
  $('wc-usage').hidden=!embedded;
  ++REQ;WC_OPEN=true;$('wordcloud').hidden=false;$('out').hidden=true;$('board-tools').hidden=true;
  $('wordcloud-toggle').setAttribute('aria-pressed','true');
@@ -3455,13 +3588,6 @@ async function wcEvidence(item){
 function groupBy(value){
  if(value!==GROUP){GROUP=value;paint()}
 }
-function boardOrder(value){
- ORDER=value==='asc'?'asc':'desc';
- SJ='t';
- SUP=ORDER==='asc';
- $('sort').value=ORDER==='asc'?'time_asc':'time';
- apply();
-}
 function groupSessions(rows){
  const groups=new Map();
  for(const x of rows){
@@ -3471,49 +3597,104 @@ function groupSessions(rows){
   if(GROUP==='project' && (/^[a-z]:\//i.test(key)||key.startsWith('//')))key=key.toLowerCase();
   if(!groups.has(key)){
    const title=GROUP==='agent'?(x.label||'未知 Agent'):(x.project_name||path||'未记录项目');
-   groups.set(key,{title,path:GROUP==='project'?path:'',items:[],latest:0});
+   groups.set(key,{title,path:GROUP==='project'?path:'',items:[]});
   }
-  const group=groups.get(key);
-  group.items.push(x);
-  group.latest=Math.max(group.latest,tkey(x));
+  groups.get(key).items.push(x);
  }
  return [...groups.values()];
 }
+// 只整理阅读副本。对应序号始终指向未改动的索引消息。
+const palettes={'.workbuddy':'lemon','.workbuddy-ai':'lilac',codex:'mint',zcode:'sky',
+ '.qoder-cn':'peach','.qoder':'sky','.qwenworkcn':'mint','.claude':'peach','trae-cn':'lilac'};
+const tone=source=>palettes[source]||'lemon';
+function cleanText(value){
+ return String(value??'')
+  .replace(/<image_local_path>[\s\S]*?<\/image_local_path>/gi,' ')
+  .replace(/@image#\d+:[^\r\n]*?\.(?:png|jpe?g|gif|webp|bmp|avif|heic)(?=$|[\s，。！？、；：）)])/gi,' ')
+  .replace(/<image\s+[^>]*\bpath="[^"]*"[^>]*>[\s\S]*?<\/image>/gi,' ')
+  .replace(/^\s*# Files mentioned by the user:[\s\S]*?^##? My request:\s*/im,'')
+  .replace(/^[ \t]*Image attachment: true[ \t]*$/gmi,'')
+  .trim();
+}
+function plainText(value){
+ return cleanText(value).replace(/\*\*([^*\n]+)\*\*|`([^`\n]+)`/g,(_,a,b)=>a||b)
+  .replace(/\s+/g,' ').trim();
+}
+const sessionTitle=x=>plainText(x.title)||'图片或附件会话';
+function badge(x){
+ const el=node('strong','agent-badge',x.label||x.source||'Agent');
+ el.dataset.tone=tone(x.source);return el;
+}
+function jumpButton(x){
+ const [text,hint]=LVL[x.open_level]||LVL.file;
+ const b=node('button','ghost jump',text+' ↗');
+ b.title=hint;b.dataset.sid=x.sid;b.dataset.lv=x.open_level;b.onclick=()=>jump(b);return b;
+}
+function noteCard(x,showProject){
+ const card=node('article','board-card'),head=node('div','note-head'),foot=node('div','session-actions');
+ card.dataset.tone=tone(x.source);
+ const date=fmt(tkey(x)),sameYear=date.startsWith(new Date().getFullYear()+'-');
+ const time=node('time','',sameYear?date.slice(5):date.slice(0,10));
+ time.title=date;head.append(badge(x),time);
+ const title=node('button','session-name',sessionTitle(x));
+ const snippet=x.snippets?.find(s=>['user','assistant'].includes(s.role))||x.snippets?.[0];
+ title.title=title.textContent;
+ title.onclick=()=>openS(x.sid,snippet?.seq);
+ card.append(head,title);
+ if(snippet){
+  const excerpt=node('button','excerpt');
+  // 仅还原服务生成的加粗片段，历史对话中的标签一律当作文字。
+  for(const [i,part] of String(snippet.html).split(/<\/?b>/g).entries()){
+   const text=part.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');
+   const body=plainText(text);
+   if(body){
+    const padded=(/^\s/.test(text)?' ':'')+body+(/\s$/.test(text)?' ':'');
+    excerpt.append(i%2?node('mark','',padded):document.createTextNode(padded));
+   }
+  }
+  excerpt.title='查看命中原文 · '+excerpt.textContent;
+  excerpt.onclick=title.onclick;
+  if(excerpt.textContent)card.append(excerpt);
+ }
+ const info=node('div','session-meta');
+ if(showProject){
+  const project=node('span','project',x.project_name||'未记录项目');
+  project.title=x.project||project.textContent;info.append(project);
+ }
+ info.append(node('span','',[(x.auto?'自动':'') ,x.n_msg+' 条',x.hits?x.hits+' 次命中':''].filter(Boolean).join(' · ')));
+ const read=node('button','ghost','看对话');
+ read.onclick=()=>openS(x.sid);
+ foot.append(info,read,jumpButton(x));card.append(foot);
+ return card;
+}
 function renderBoard(groups){
- const out=$('out');out.replaceChildren();
  const board=node('div','board');
  board.setAttribute('aria-label',GROUP==='agent'?'按 Agent 分组的会话看板':'按项目分组的会话看板');
- out.append(board);
- for(const {title,path,items} of groups.sort((a,b)=>b.latest-a.latest)){
-  items.sort((a,b)=>(ORDER==='asc'?1:-1)*(tkey(a)-tkey(b))||String(a.sid).localeCompare(String(b.sid)));
+ // 保留服务端的相关度及时间顺序。组内再次按时间排序会覆盖搜索排名。
+ for(const {title,path,items} of groups){
   const column=node('section','board-column'),heading=node('div','board-heading');
-  const label=node('strong','',title);label.title=title;
-  heading.append(label,node('span','',items.length+' 场'));column.append(heading);
-  const location=node('div','board-location',path);
-  location.title=location.textContent;column.append(location);
-  const list=node('div','board-items');list.setAttribute('aria-label',title+'的会话');column.append(list);board.append(column);
+  if(items.length===1&&groups.length>1)column.classList.add('single');
+  const label=node('strong','',title);label.title=path||title;
+  heading.append(label,node('span','',items.length+' 场'));
+  if(path&&path!==title){
+   const location=node('small','board-location',path);location.title=path;heading.append(location);
+  }
+  const list=node('div','board-items');list.setAttribute('aria-label',title+'的会话');
+  column.append(heading,list);board.append(column);
   let count=0;
   function appendPage(){
    const end=Math.min(count+GROUP_PAGE_SIZE,items.length);
-   for(;count<end;count++){
-    const x=items[count],line=node('article','board-card'),actions=node('div','session-actions');
-    const name=node('button','session-name',x.title||'无标题会话');name.title=name.textContent;name.onclick=()=>openS(x.sid);
-    line.append(name,node('span','session-meta',[GROUP==='agent'?(x.project_name||'未记录项目'):x.label,fmt(tkey(x)),x.n_msg+' 条消息'].join(' · ')));
-    if(x.snippets?.length){
-     const snippets=node('ul','snips');
-     for(const snippet of x.snippets.slice(0,2)){
-      const item=node('li');item.innerHTML=snippet.html||'';snippets.append(item);
-     }
-     line.append(snippets);
-    }
-    const level=LVL[x.open_level]||LVL.file,open=node('button','',level[0]);open.title=level[1];open.dataset.sid=x.sid;open.dataset.lv=x.open_level;open.onclick=()=>jump(open);
-    actions.append(open);line.append(actions);list.append(line);
+   for(;count<end;count++)list.append(noteCard(items[count],GROUP==='agent'));
+   if(count<items.length){
+    const more=node('button','ghost board-more','再看 '+Math.min(GROUP_PAGE_SIZE,items.length-count)+' 场 · 余 '+(items.length-count));
+    more.onclick=()=>{more.remove();appendPage()};list.append(more);
    }
-   if(count<items.length){const more=node('button','board-more','显示更多（余 '+(items.length-count)+' 场）');more.onclick=()=>{more.remove();appendPage()};list.append(more)}
   }
   appendPage();
  }
+ $('out').replaceChildren(board);
 }
+
 function chipHtml(sources){
  return sources.map(s=>`<span class="chip${sel.has(s.source)?' on':''}" data-s="${esc(s.source)}" `
   +`onclick="tgl(this)">${esc(s.label)}<span class="n">${s.n}</span></span>`).join(' ');
@@ -3539,73 +3720,142 @@ function guideQ(q){return `<div class="guide"><h3>这场没查到，多半是线
   <div class="row" style="margin-top:13px"><button onclick="clearF()">去掉筛选，重查「${esc(q)}」</button>
    <button class="ghost" onclick="home()">回首页</button></div>
   <div class="note">${unc()}</div></div>`}
-function card(x){
- const arts=(x.artifacts||[]).slice(0,14);
- const when=fmt(x.started)+(x.ended&&x.ended!==x.started?' → '+fmt(x.ended):'');
- return `<div class="card"><div class="top">
-  <span class="tag">${esc(x.label)}</span>${x.auto?'<span class="tag" style="background:#fff;color:#64748B;border-color:#E2E8F0">自动任务</span>':''}<span class="when">${when}</span>
-  <span class="hits">${x.hits?`提到 ${x.hits} 次 · `:(x.snippets&&x.snippets.length?'线索在标题/项目/产物 · ':'')}这场对话 ${x.n_msg} 条</span></div>
- <div class="ttl">${esc(x.title)}</div>
- <div class="proj">项目 <code>${esc(x.project_name)}</code> ${esc(x.project||'')}
-  ${x.branch?'· '+esc(x.branch):''}${x.models.length?'· '+esc(x.models.join('/')):''}</div>
- ${x.snippets.length?`<ul class="snips">${x.snippets.map(s=>`<li><span class="who">${s.role==='user'?'我问':s.role==='tool'?'工具':s.role==='summary'?'摘要':s.role==='meta'?'线索':'它答'}</span>${s.html}</li>`).join('')}</ul>`:''}
- ${arts.length?`<div class="arts">产物 / 提及文件：${arts.map(a=>`<span title="${esc(a)}" data-p="${esc(a)}" `
-   +`onclick="cp(this.dataset.p)">${esc(a.split(/[\\/]/).pop())}</span>`).join('')}</div>`:''}
- <div class="row"><button class="go" data-sid="${esc(x.sid)}" data-lv="${x.open_level||'file'}"
-   title="${LVL[x.open_level||'file'][1]}" onclick="jump(this)">${LVL[x.open_level||'file'][0]}</button>
-  <button data-sid="${esc(x.sid)}" onclick="openS(this.dataset.sid)">阅读这场对话</button>
-  <span class="lnk" data-p="${esc(x.src_file)}" onclick="cp(this.dataset.p)">复制原始记录路径</span>
-  ${x.project_name?`<span class="lnk" data-p="${esc(x.project_name)}" onclick="q2(this.dataset.p)">只看这个项目的对话</span>`:''}
- </div></div>`}
-function q2(p){$('q').value=p;go()}
-async function openS(id,targetSeq=null){
- const d=await j('/api/session?id='+encodeURIComponent(id));
- if(d.error){toast(d.error);return}
- const s=d.session;
- SLBL=s.label||'Agent';
- $('drawer').innerHTML=`<div class="dh"><button class="ghost" style="float:right" `
-  +`onclick="closeD()">关闭</button><div class="ttl">${esc(s.title)}</div>
-  <div class="meta"><b>${esc(s.label)}</b> · ${fmt(s.started)} → ${fmt(s.ended)} · ${s.n_msg} 条<br>
-   项目 ${esc(s.project||'—')}${s.branch?' · '+esc(s.branch):''}${s.models?' · '+esc(s.models):''}<br>
-   原始记录 ${esc(s.src_file)}</div>
-  <div class="row"><button class="go" data-sid="${esc(s.sid)}" data-lv="${s.open_level||'file'}"
-   title="${LVL[s.open_level||'file'][1]}" onclick="jump(this)">${LVL[s.open_level||'file'][0]}</button>
-   <input type="text" id="filt" placeholder="在这场对话内过滤…" `
-  +`style="font-size:13px" oninput="renderM()"></div></div><div class="db" id="dbody"></div>`;
- MSGS=d.messages;renderM();
- $('mask').style.display='block';$('drawer').classList.add('open');
- if(targetSeq!==null){const target=$('dbody').querySelector(`[data-seq="${Number(targetSeq)}"]`);if(target){const details=target.querySelector('details');if(details)details.open=true;target.style.outline='2px solid var(--red)';target.style.borderRadius='9px';requestAnimationFrame(()=>target.scrollIntoView({block:'center'}))}}
+const ROLE_CN=r=>({user:'我',assistant:'Agent',summary:'摘要',tool:'工具调用'}[r]||'系统记录');
+const contextStart=/^\s*(?:# AGENTS\.md instructions for |<(?:INSTRUCTIONS|user_instructions|environment_context|turn_context|user_action|system_warning|permissions_input|persisted-file|system-reminder|environment_details|local-command-stdout|task-notification|ide_opened_file)\b)/i;
+function readingCopy(m){
+ const raw=String(m.text||'');
+ if(!['user','assistant'].includes(m.role))return '';
+ if(m.role==='assistant')return raw.trim();
+ let text=cleanText(raw);
+ if(contextStart.test(text)){
+  text=text.replace(/^# AGENTS\.md instructions for [^\n]*\n/i,'')
+   .replace(/<(INSTRUCTIONS|user_instructions|environment_context|turn_context|system-reminder|environment_details|ide_opened_file)\b[^>]*>[\s\S]*?<\/\1>/gi,'').trim();
+  if(contextStart.test(text))return '';
+ }
+ return text;
 }
-const ROLE_CN=r=>r==='user'?'用户':r==='assistant'?'Agent':r==='summary'?'摘要':'工具调用';
-const INJ_RE=/^\s*<(INSTRUCTIONS|user_instructions|environment_context|turn_context|user_action|system_warning|permissions_input|persisted-file)\b/i;
-function renderM(){
- const f=($('filt')?$('filt').value:'').toLowerCase();
- const list=MSGS.filter(m=>!f||m.text.toLowerCase().includes(f));
- let last='';
- const out=list.map(m=>{
-  const day=m.day||'';
-  const sep=day&&day!==last?`<div class="dsep"><span>${esc(day)}</span></div>`:'';
-  if(day)last=day;
-  const who=`<div class="who">${ROLE_CN(m.role)} · ${fmt(m.ts)}</div>`;
-  if(m.role==='user'){
-   // 注入包装（Codex 每轮的 <INSTRUCTIONS> 等）不是用户打的话：收起成一行，搜索时才展开
-   if(!f&&INJ_RE.test(m.text)&&m.text.length>600)
-    return sep+`<div class="m sysw" data-seq="${m.seq}"><details><summary>用户 ${fmt(m.ts)} · 注入的指令/上下文（已收起）</summary><div class="mt">${esc(m.text)}</div></details></div>`;
-   return sep+`<div class="m user" data-seq="${m.seq}"><div class="ava">我</div><div class="bcol">${who}<div class="bubble">${esc(m.text)}</div></div></div>`;
-  }
-  if(m.role==='assistant'){
-   const tag=SLBL?esc(SLBL[0].toUpperCase()):'A';
-   return sep+`<div class="m" data-seq="${m.seq}"><div class="ava">${tag}</div><div class="bcol">${who}<div class="bubble">${esc(m.text)}</div></div></div>`;
-  }
-  if(m.role==='summary')
-   return sep+`<div class="m sysw"><details open><summary>摘要 ${fmt(m.ts)}</summary><div class="mt">${esc(m.text)}</div></details></div>`;
-  const prev=esc(m.text.slice(0,120))+(m.text.length>120?'…':'');
-  return sep+`<div class="m toolm"><details><summary>工具调用 ${fmt(m.ts)} · ${prev}</summary><div class="mt">${esc(m.text)}</div></details></div>`;
+function richText(text){
+ // 先转义再排版，不加载附件、远程图片或对话中的 HTML。
+ return text.split(/(```[\s\S]*?```)/g).map((piece,i)=>{
+  if(i%2)return '<pre>'+esc(piece.slice(3,-3).replace(/^[\w+-]*\n/,''))+'</pre>';
+  return esc(piece).replace(/^#{1,5} +(.+)$/gm,'<strong>$1</strong>')
+   .replace(/`([^`\n]+)`|\*\*([^*\n]+)\*\*/g,(_,code,bold)=>code?'<code>'+code+'</code>':'<strong>'+bold+'</strong>');
  }).join('');
- $('dbody').innerHTML=out||'<div class="empty">这场对话里没有匹配内容。</div>';
 }
-function closeD(){$('mask').style.display='none';$('drawer').classList.remove('open')}
+let detailRequest=0,returnFocus=null;
+async function openS(id,targetSeq=null){
+ const req=++detailRequest;
+ let d;
+ try{d=await j('/api/session?id='+encodeURIComponent(id))}
+ catch{if(req===detailRequest)toast('原文载入失败，请重试');return}
+ if(req!==detailRequest)return;
+ if(d.error){toast(d.error);return}
+ const s=d.session,drawer=$('drawer');
+ SLBL=s.label||'Agent';MSGS=d.messages.map(m=>({...m,copy:readingCopy(m)}));
+ returnFocus=document.activeElement;
+ drawer.innerHTML=`<div class="dh">
+  <div class="detail-top"><span class="detail-title" id="detail-title"></span>
+   <button class="ghost" id="info-toggle" aria-expanded="false" aria-controls="detail-info">信息</button>
+   <button class="ghost" onclick="closeD()" id="drawer-close" title="关闭 (Esc)">关闭</button>
+  </div>
+  <div id="detail-info" hidden>${esc(fmt(s.started))} 至 ${esc(fmt(s.ended))} · ${s.n_msg} 条记录
+   <br>${esc([s.project,s.branch,s.models].filter(Boolean).join(' · '))}
+   <br>${esc(s.src_file)} <button class="ghost" id="path-copy">复制路径</button>
+   <button class="ghost" id="id-copy">复制会话 ID</button>
+   <button class="ghost" id="title-copy">复制标题</button></div>
+  <div class="detail-tools">
+   <select aria-label="阅读范围" id="read-mode"><option value="dialog">只看对话</option><option value="mine">只看我的提问</option><option value="all">全部记录</option></select>
+   <input type="search" id="filt" aria-label="搜索这场对话" placeholder="查找原文，含工具与附件">
+   <span id="read-count"></span>
+   <button class="ghost" id="prev-msg" aria-label="上一处" title="上一处">↑</button>
+   <button class="ghost" id="next-msg" aria-label="下一处" title="下一处">↓</button>
+   <button class="ghost" id="read-end">末尾</button>
+  </div></div><div class="db" id="dbody" tabindex="0"></div>`;
+ const title=$('detail-title');title.title=title.textContent=sessionTitle(s);
+ title.before(badge(s));
+ drawer.querySelector('.detail-tools').append(jumpButton(s));
+ $('title-copy').onclick=()=>cp(sessionTitle(s));
+ $('path-copy').onclick=()=>cp(s.src_file);
+ $('id-copy').onclick=()=>cp(s.sid.slice(s.sid.indexOf('|')+1));
+ $('info-toggle').onclick=()=>{
+  const info=$('detail-info');info.hidden=!info.hidden;
+  $('info-toggle').setAttribute('aria-expanded',String(!info.hidden));
+ };
+ $('read-mode').onchange=()=>renderM();
+ $('filt').oninput=()=>renderM();
+ $('filt').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)moveMatch(e.shiftKey?-1:1)};
+ $('prev-msg').onclick=()=>moveMatch(-1);$('next-msg').onclick=()=>moveMatch(1);
+ $('read-end').onclick=()=>{$('dbody').scrollTop=$('dbody').scrollHeight};
+ $('mask').style.display='block';drawer.classList.add('open');drawer.inert=false;
+ document.body.classList.add('reading');document.querySelector('.wrap').inert=true;
+ $('drawer-close').focus({preventScroll:true});
+ if(!MSGS.some(m=>m.copy)||MSGS.some(m=>m.seq===targetSeq&&!m.copy))$('read-mode').value='all';
+ renderM(targetSeq);
+}
+let matches=[],matchIndex=-1;
+function moveMatch(step){
+ if(!matches.length)return;
+ matchIndex=(matchIndex+step+matches.length)%matches.length;
+ $('read-count').textContent=(matchIndex+1)+' / '+matches.length;
+ revealMessage(matches[matchIndex]);
+}
+function revealMessage(target){
+ for(const el of $('dbody').querySelectorAll('.focused'))el.classList.remove('focused');
+ if(!target)return;
+ const group=target.closest('details');if(group)group.open=true;
+ target.classList.add('focused');
+ const body=$('dbody'),mark=target.querySelector('mark')||target;
+ body.scrollTop+=mark.getBoundingClientRect().top-body.getBoundingClientRect().top-24;
+}
+function renderM(targetSeq=null){
+ const body=$('dbody'),query=$('filt').value.trim(),mode=$('read-mode').value;
+ const pattern=query?new RegExp('('+query.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+')','gi'):null;
+ const needle=query.toLowerCase();
+ let day='',extras=null,count=0;
+ const html=[];
+ function finishExtra(){
+  if(!extras)return;
+  html.push(`<details class="extras"><summary>过程记录 · ${extras.length} 条</summary>${extras.join('')}</details>`);
+  extras=null;
+ }
+ for(const m of MSGS){
+  const raw=String(m.text||''),aux=!m.copy;
+  if(needle){
+   if(!raw.toLowerCase().includes(needle))continue;
+  }else if(mode!=='all'&&(aux||(mode==='mine'&&m.role!=='user')))continue;
+  const group=aux&&!needle;
+  if(!group||day!==m.day)finishExtra();
+  if(m.day&&day!==m.day)html.push('<div class="dsep"><span>'+esc(m.day)+'</span></div>');
+  day=m.day;
+  const text=needle||mode==='all'?raw:m.copy;
+  const content=needle?text.split(pattern).map((t,i)=>i%2?'<mark>'+esc(t)+'</mark>':esc(t)).join('')
+   :mode==='all'?esc(text):richText(text);
+  const role=aux&&m.role==='user'?'附件或上下文':m.role==='assistant'?SLBL:ROLE_CN(m.role);
+  const line=`<article class="m ${aux?'extra':m.role}" data-seq="${Number(m.seq)}">
+    <div class="who">${esc(role)} <time>${fmt(m.ts).slice(-5)}</time></div><div class="bubble">${content}</div></article>`;
+  if(group)(extras??=[]).push(line);else html.push(line);
+  count++;
+ }
+ finishExtra();
+ body.innerHTML=html.join('')||'<div class="empty">没有符合条件的记录</div>';
+ body.scrollTop=0;
+ $('read-mode').disabled=!!needle;
+ $('prev-msg').hidden=$('next-msg').hidden=!needle;
+ $('read-count').textContent=count+' 条';
+ matches=needle?[...body.querySelectorAll('[data-seq]')]:[];matchIndex=-1;
+ if(needle)moveMatch(1);
+ else if(targetSeq!=null)revealMessage(body.querySelector(`[data-seq="${Number(targetSeq)}"]`));
+}
+function closeD(){
+ ++detailRequest;
+ $('mask').style.display='none';$('drawer').classList.remove('open');$('drawer').inert=true;
+ document.body.classList.remove('reading');document.querySelector('.wrap').inert=false;
+ $('drawer').replaceChildren();MSGS=[];matches=[];
+ returnFocus?.focus({preventScroll:true});returnFocus=null;
+}
+
 async function browse(){
+ if(VIEW==='timeline'){VIEW='card';apply();return}
  if(WC_OPEN)closeWordcloud(false);
  const me=++REQ;
  $('status').textContent='载入时间线…';
@@ -3615,14 +3865,15 @@ async function browse(){
  const r={days:[...days].map(([day,items])=>({day,items}))};
  $('board-tools').hidden=true;
  $('status').textContent='时间线 · 当前范围内最近 '+items.length+' 场';
- $('out').innerHTML=r.days.map(g=>`<div class="day">${esc(g.day)} · ${g.items.length} 场</div>
-  <div class="grid">${g.items.map(x=>`<div class="card" style="margin:0">
-   <div class="top"><span class="tag">${esc(x.label)}</span></div>
-   <div class="ttl" style="font-size:13.5px">${esc(x.title)}</div>
-   <div class="proj"><code>${esc(x.project_name)}</code> · ${x.n_msg} 条 · ${fmt(x.started)}</div>
-   <div class="row"><button class="ghost" data-sid="${esc(x.sid)}" `
-    +`onclick="openS(this.dataset.sid)">阅读</button></div>
-  </div>`).join('')}</div>`).join('');
+ $('timeline').setAttribute('aria-pressed','true');
+ $('vbtn').textContent='看板';
+ VIEW='timeline';
+ $('out').replaceChildren();
+ for(const g of r.days){
+  const list=node('div','board-items');
+  $('out').append(node('div','day',g.day+' · '+g.items.length+' 场'),list);
+  for(const x of g.items)list.append(noteCard(x,true));
+ }
 }
 async function cp(t){try{await navigator.clipboard.writeText(t);toast('已复制到剪贴板')}
  catch(_){prompt('手动复制：',t)}}
@@ -3638,7 +3889,16 @@ $('project-query').addEventListener('input',event=>{
 });
 $('project-query').addEventListener('compositionend',()=>{clearTimeout(projectTimer);projectTimer=setTimeout(apply,250)});
 $('project-query').addEventListener('keydown',event=>{if(event.key==='Enter'){clearTimeout(projectTimer);apply()}});
-document.addEventListener('keydown',ev=>{if(ev.key==='Escape')closeD()});
+$('q').addEventListener('search',()=>{if(!$('q').value)apply()});
+document.addEventListener('keydown',ev=>{
+ if(ev.isComposing)return;
+ if(ev.key==='Escape'&&$('drawer').classList.contains('open')){ev.preventDefault();closeD()}
+ if(ev.key==='/'&&!ev.ctrlKey&&!ev.altKey&&!ev.metaKey&&!ev.target.closest('input,textarea,select,[contenteditable]')){
+  ev.preventDefault();
+  if($('drawer').classList.contains('open'))$('filt').focus();
+  else if(!WC_OPEN)$('q').focus();
+ }
+});
 setInterval(()=>{meta().catch(()=>{})},20000);
 setInterval(()=>{if(ALL&&!$('q').value.trim())loadIdx().catch(()=>{})},120000);   // 浏览时顺手补新会话
 (async()=>{
@@ -3658,6 +3918,7 @@ setInterval(()=>{if(ALL&&!$('q').value.trim())loadIdx().catch(()=>{})},120000); 
  syncSource();$('chips').innerHTML=chipHtml(META.sources);
  await loadIdx();
  for(const id of ['from','to','proj'])if(u.get(id))$(id).value=u.get(id);
+ if(['from','to','proj','project_query'].some(key=>u.get(key)))setSearchCollapsed(false);
  if(u.get('view')==='wordcloud'){
   $('q').value=u.get('q')||'';
   if(['user','assistant','both'].includes(u.get('wc_role')))$('wc-role').value=u.get('wc_role');
