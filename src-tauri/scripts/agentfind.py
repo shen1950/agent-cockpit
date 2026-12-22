@@ -2665,6 +2665,190 @@ def desktop_feed(con):
             "indexed_at":STATE["last_scan"]}
 
 
+# --------------------------------------------------------------------------
+# 正在进行的任务（桌面助手「任务」页）
+# --------------------------------------------------------------------------
+
+_LT_CACHE = {"at": 0.0, "data": None}
+_LT_TTL = 5.0
+_LT_LOCK = threading.Lock()
+_LT_INJ = re.compile(
+    r"^\s*<(INSTRUCTIONS|user_instructions|environment_context|turn_context|"
+    r"user_action|system_warning|permissions_input|persisted-file|qoder_[a-z_]+|"
+    r"message_quote|system-reminder|user_query|attached_files|skill_[a-z_]+)\b", re.I)
+_LT_TAG = re.compile(r"^<[A-Za-z_][\w:-]*[\s>]")
+_LT_PREFIX = re.compile(
+    r"^(#\s*AGENTS\.md instructions|\[Request interrupted|\[Interrupted|Caveat:|"
+    r"<environment_context|#\s*Context from my IDE|#\s*Files mentioned by the user|"
+    r"#\s*Environment\b|#\s*Response annotations|"
+    r"You are (implementing|working|powered by|a |an |an? assistant)|"
+    r"Read-only (research|static analysis|code review|investigation)|"
+    r"Codebase and user instructions are shown below|"
+    r"This session is being continued|"
+    r"The TodoWrite tool hasn't been used|"
+    r"Use the \w+ tool|\[Truncated:|Today's date is |Available agent types for|"
+    r"The following skills are available|"
+    r"\[@[^\]]+\]\(plugin://|@plugin#)", re.I)
+_LT_IMG = re.compile(r"<image_local_path>.*?</image_local_path>", re.S | re.I)
+_LT_IMG2 = re.compile(r"</?image[^>]*>", re.I)
+_LT_QUOTE = re.compile(r"<(conversation_quote|message_quote|original_text)\b[^>]*>.*?(?:</\1>|$)",
+                       re.S | re.I)
+_LT_AT_IMG = re.compile(r"@image#\d+:[^\s]+")
+_LT_SECRET = re.compile(
+    r"(sk-[A-Za-z0-9_\-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|"
+    r"xox[baprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z_\-]{20,}|Bearer\s+[A-Za-z0-9._\-]{16,})")
+_LT_NOISE = re.compile(
+    r"^(好的?|好|行|可以|嗯+|哦+|ok|okay|继续|谢谢|感谢|收到|对|是的|不用了?|算了|"
+    r"没问题|嗯嗯|去吧|开始吧|执行吧|试试|重试|再来|继续吧|hello|hi|go|yes|no|y|n|"
+    r"thx|thanks)[。.!！?？~～…、，,\s]*$", re.I)
+_LT_FOLLOW = re.compile(
+    r"(帮我|帮忙|请你|麻烦|给我|能不能|能否|可不可以|把.{0,40}(改|换|加|删|去|调|挪|移|修)|"
+    r"改一下|改成|改为|修改|修复|修一下|修好|修掉|新增|添加|加上|加一个|加个|去掉|删除|移除|"
+    r"实现|做一个|写一个|写个|生成|创建|整理|梳理|排查|检查|测试|验证|核对|对比|分析|调研|总结|"
+    r"查一下|查查|看看|看一下|找一下|搜一下|搜索|运行|部署|安装|下载|提交|清理|优化|重构|更新|"
+    r"复现|定位|处理|解决|完成|试试|试一下|跑一下|继续改|再来|重试|重新|换一个|换成|调一下|调整|"
+    r"补一下|补充|搞一下|弄一下|同步|迁移|升级|回滚|备份|归档|发布|编译|重启|配置|设置)")
+_LT_REQ = re.compile(r"(帮我|帮忙|请你|麻烦|给我|能不能|能否|可不可以|请)")
+_LT_GENERIC = re.compile(
+    r"^(询问当前情况|新对话|新的对话|新会话|未命名|无标题|untitled|new chat|hello|hi|"
+    r"你好|测试|test|对话|默认会话|继续)$", re.I)
+
+
+def _lt_clean(raw):
+    t = raw or ""
+    t = _LT_QUOTE.sub(" ", t)
+    t = _LT_IMG.sub(" ", t)
+    t = _LT_IMG2.sub(" ", t)
+    t = _LT_AT_IMG.sub("[图片]", t)
+    t = _LT_SECRET.sub("[密钥已隐藏]", t)
+    t = re.sub(r"\s+", " ", t.replace("\r", " ").replace("\n", " ").replace("\t", " ")).strip()
+    if len(t) > 600:
+        t = t[:600].rstrip() + "…"
+    return t
+
+
+def _lt_noise(t):
+    if len(t) < 4 or _LT_INJ.match(t) or _LT_PREFIX.match(t) or _LT_TAG.match(t) or _LT_NOISE.match(t):
+        return True
+    core = re.sub(r"\[图片\]", "", t)
+    return not re.search(r"[\w\u4e00-\u9fff]", core)
+
+
+def _lt_norm(t):
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", (t or "").lower())
+
+
+def _lt_follow(t):
+    if _lt_noise(t) or len(t) < 10 or not _LT_FOLLOW.search(t):
+        return False
+    if t.rstrip().endswith(("?", "？")) and not _LT_REQ.search(t):
+        return False
+    return True
+
+
+def live_tasks(con, force=False):
+    """此刻正在进行的任务：每场对话一行，取最近一条像任务的用户指令。
+
+    - 等你回复：桌面信号最新为 choice 且在 72 小时内
+    - 进行中：running 信号在 2 小时内，或会话 15 分钟内有活动
+    - TraeWork 每个回合记成一条 session，但同一场对话共用同一个 session_memory 文件，按文件合并
+    - 不同会话但任务文本相同（重复开的会话）只留最新一条
+    结果缓存 5 秒，桌面助手每 4 秒轮询不会反复扫全表。
+    """
+    now = time.time()
+    with _LT_LOCK:
+        if not force and _LT_CACHE["data"] and now - _LT_CACHE["at"] < _LT_TTL:
+            return _LT_CACHE["data"]
+    cutoff = now - 7 * 86400
+    rows = []
+    with NO_LOCK:
+        sessions = {}
+        for r in con.execute(
+                "select sid,source,label,title,project_name,started,ended,src_file from session "
+                "where auto=0 and coalesce(ended,started)>=? order by coalesce(ended,started) desc",
+                (cutoff,)):
+            sessions[r["sid"]] = r
+        signals = {}
+        try:
+            for r in con.execute("select sid,ts,kind from desktop_signal"):
+                signals[r["sid"]] = (r["kind"], float(r["ts"] or 0))
+        except sqlite3.Error:
+            pass
+        buckets = {}
+        for r in con.execute(
+                "select sid,ts,substr(body,1,4000) body from msg_fts where role='user' "
+                "order by sid,cast(seq as integer)"):
+            sid = r["sid"]
+            if sid not in sessions:
+                continue
+            t = _lt_clean(r["body"] or "")
+            if _lt_noise(t):
+                continue
+            ts = float(r["ts"] or 0)
+            b = buckets.setdefault(sid, {"first": None, "live": None})
+            if b["first"] is None:
+                b["first"] = (t, ts)
+                b["live"] = (t, ts)
+            elif _lt_follow(t):
+                b["live"] = (t, ts)
+    for sid, s in sessions.items():
+        ended = float(s["ended"] or 0)
+        sig = signals.get(sid)
+        b = buckets.get(sid)
+        last = b["live"] if b else None
+        text, ts = last if last else ("", 0.0)
+        if not text:
+            title = _lt_clean((s["title"] or "")[:600])
+            if not (title and len(title) >= 8 and not _lt_noise(title) and not _LT_GENERIC.match(title)):
+                continue
+            text, ts = title, float(s["started"] or 0)
+        status = ""
+        if sig:
+            kind, sts = sig
+            if kind == "choice" and sts >= now - 72 * 3600:
+                status = "waiting"
+            elif kind == "running" and sts >= now - 2 * 3600:
+                status = "running"
+        if not status and ((ended and ended >= now - 900) or (ts and ts >= now - 900)):
+            status = "running"
+        if not status or _lt_noise(text):
+            continue
+        src = str(s["src_file"] or "")
+        base = Path(src).name if src else ""
+        group = src if base.startswith("session_memory_") else sid
+        rows.append({
+            "id": "t:" + hashlib.sha1(f"{sid}|{_lt_norm(text)[:120]}".encode("utf-8")).hexdigest()[:12],
+            "sid": sid, "group": group, "text": text,
+            "agent": s["label"] or s["source"] or "Agent",
+            "project": s["project_name"] or "",
+            "session_title": _lt_clean((s["title"] or "")[:600]),
+            "status": status, "ts": ts or float(s["started"] or 0),
+            "active_ts": max(ts or 0.0, ended, sig[1] if sig else 0.0),
+            "jumpable": True,
+        })
+    by_group = {}
+    for row in rows:
+        g = row.pop("group")
+        cur = by_group.get(g)
+        if cur is None or (row["active_ts"], row["ts"]) > (cur["active_ts"], cur["ts"]):
+            by_group[g] = row
+    out, seen = [], set()
+    for row in sorted(by_group.values(), key=lambda r: (-r["active_ts"], -r["ts"])):
+        key = _lt_norm(row["text"])
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        out.append(row)
+    data = {"ok": True, "tasks": out, "count": len(out),
+            "waiting": sum(1 for t in out if t["status"] == "waiting"),
+            "running": sum(1 for t in out if t["status"] == "running"),
+            "generated_at": now}
+    with _LT_LOCK:
+        _LT_CACHE.update(at=now, data=data)
+    return data
+
+
 def browse(con):
     with NO_LOCK:
         rows = con.execute(
@@ -2748,6 +2932,8 @@ def serve(port, open_browser, initial_query):
                     self._send(PAGE.encode("utf-8"), "text/html; charset=utf-8")
                 elif u.path == "/api/desktop-feed":
                     self._json(desktop_feed(read_con()))
+                elif u.path == "/api/live-tasks":
+                    self._json(live_tasks(read_con()))
                 elif u.path == "/api/agentfind":
                     self._json({"service": "AgentFind", "sessions_ui": 1,
                                 "script": SCRIPT_FINGERPRINT, "sessions_contract": SESSIONS_CONTRACT,
