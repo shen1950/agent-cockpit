@@ -28,6 +28,24 @@ let noticeUntil = 0;
 let lastUpdate = '';
 let hideTimer = null;
 let showTimer = null;
+let zoomFixed = false;
+
+// WebView2 在这个窗口上会带着系统 DPI 的额外缩放（devicePixelRatio 比显示器 scale 大），
+// 页面元素会整体放大、被窗口裁切。这里按 layout 返回的显示器 scale 把页面缩放校正回
+// 「1 CSS px = 1 逻辑 px」，保证卡片尺寸、字体、圆角和旧版桌面卡片一致。
+function applyZoom(scale) {
+  if (zoomFixed || !scale) return;
+  const dpr = window.devicePixelRatio || 1;
+  const z = scale / dpr;
+  if (Math.abs(z - 1) > 0.01) {
+    const root = document.documentElement;
+    root.style.zoom = String(z);
+    // zoom 会连带缩小 100% 尺寸，这里按比例放大回去，保证卡片仍铺满整个窗口。
+    root.style.width = (100 / z).toFixed(4) + '%';
+    root.style.height = (100 / z).toFixed(4) + '%';
+  }
+  zoomFixed = true;
+}
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -78,6 +96,7 @@ async function layoutPanel(detect = false) {
   if (!detect && state.x != null && state.y != null) { p.x = state.x; p.y = state.y; }
   const r = await invoke('layout', p);
   if (r) {
+    applyZoom(r.scale);
     if (detect) state.dock = r.edge || '';
     state.x = r.x;
     state.y = r.y;
