@@ -55,5 +55,22 @@ test('copying the client search title does not activate the window',async()=>{
  }});
  vm.runInContext(block('async function copySearchTitle','function jumpButton'),sandbox);
  await sandbox.copySearchTitle({sid:'zcode|child',open_level:'focus'});
- assert.deepEqual(values,['上级标题']);
+ await sandbox.copySearchTitle({sid:'zcode|child',open_level:'locate'});
+ assert.deepEqual(values,['上级标题','上级标题']);
+});
+
+test('locate sends one request and opens the indexed transcript on an unverified target',async()=>{
+ const calls=[],read=[];
+ const sandbox=vm.createContext({jpost:async(path,body)=>{
+  assert.equal(button.textContent,'定位中…');
+  calls.push([path,body.sid,body.level,body.start]);
+  return {error:'未确认目标会话',unverified:true};
+ },$:()=>({classList:{contains:()=>false}}),openS:async sid=>read.push(sid),toast:()=>{},setTimeout:fn=>fn()});
+ vm.runInContext(block('async function jump(b)','function fmt(ts)'),sandbox);
+ const button={textContent:'定位会话',dataset:{sid:'trae-cn|history',lv:'locate'}};
+ await sandbox.jump(button);
+ assert.deepEqual(calls,[['/api/open','trae-cn|history','locate',false]]);
+ assert.deepEqual(read,['trae-cn|history']);
+ assert.equal(button.disabled,false);
+ assert.equal(button.textContent,'定位会话');
 });

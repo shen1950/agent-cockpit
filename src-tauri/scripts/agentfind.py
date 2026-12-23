@@ -2078,6 +2078,9 @@ def trae_titles():
         if owners.setdefault(key,str(user)) != str(user):
             conflicts.add(key)
         names[key] = title.strip()
+    for item in trae_observed().values():
+        if isinstance(item,dict) and isinstance(item.get('chat_session_id'),str) and re.fullmatch('[a-f0-9]{24}',item['chat_session_id']):
+            record(item)
     # renderer 日志包含 session_updated 事件，摘要本身只含意图。
     pat = re.compile(rb'"chat_session_id":"([a-f0-9]{24})","user_id":"(\d+)","title":("(?:[^"\\\r\n]|\\.){1,450}")')
     try:
@@ -2125,6 +2128,8 @@ def trae_ide_url(key):
 
 
 def with_trae_fields(item):
+    if item.get('open_level')=='focus' and item['source'] in _SIDEBAR_CLIENTS:
+        item['open_level']='locate'
     if item['source']=='dsh':
         item['title']=dsh_title(item['sid'].partition('|')[2]) or item['title']
     if item['source']==TRAE_SOURCE:
@@ -2693,8 +2698,11 @@ def open_desktop(con,source,sid,op,url):
             if op['kind']!='focus':
                 return {'ok':True,'level':op['level'],'text':OPEN_TEXT[op['level']],
                         'copy':sid.partition('|')[2] if op['level']=='app' else ''}
-            # 冷启动交给应用本身。即使已有带标题的 HWND，渲染进程也可能尚未就绪。
+            if op['level']=='locate':
+                return open_sidebar(con,source,sid,None)
             return history_hint(con,source,sid,'已请求启动应用')
+        if op['level']=='locate':
+            return open_sidebar(con,source,sid,client)
         if op['kind']=='focus':
             return history_hint(con,source,sid,client())
         if op['level']=='chat':
@@ -2707,7 +2715,7 @@ def open_desktop(con,source,sid,op,url):
 
 
 def window_ready(u,w):
-    # WM_NULL 只检查窗口消息循环。它不能证明渲染进程健康，不能据此操作侧栏。
+    # WM_NULL 只检查窗口消息循环。操作侧栏还需前台、进程和界面检查。
     if not u.IsWindowEnabled(w):
         raise ValueError('客户端窗口暂不可用，请先处理应用中的对话框')
     if u.IsHungAppWindow(w) or not u.SendMessageTimeoutW(w,0,0,0,0x23,220,None):
@@ -2811,7 +2819,7 @@ def desktop_client(source):
         return None
     hwnd,pid,path=chosen
     receiver = None
-    if source in ('codex', '.workbuddy', '.workbuddy-ai', '.qoder-cn', '.qoder', '.qwenworkcn', 'dsh'):
+    if source in ('codex', '.workbuddy', '.workbuddy-ai', '.qoder-cn', '.qoder', '.qwenworkcn', 'dsh', 'zcode'):
         h = None
         for i in range(512):
             h = u.FindWindowExW(wt.HWND(-3), wt.HWND(h), 'Chrome_MessageWindow', None)
@@ -2827,8 +2835,8 @@ def desktop_client(source):
         if not still_owner():
             raise ValueError('原窗口已关闭，请重新选择')
         w=wt.HWND(hwnd)
-        # Harness 的 second-instance 由应用自身恢复主窗口，无需伪造会话链接。
-        tray_wake = source=='dsh' and not url and not u.IsWindowVisible(w)
+        # Harness 和 ZCode 的 second-instance 由应用自身恢复主窗口，无需伪造会话链接。
+        tray_wake = source in ('dsh','zcode') and not url and not u.IsWindowVisible(w)
         if not url and not tray_wake:
             return foreground_client(u,w,still_owner)
         if not receiver or pid_for(receiver) != pid:
@@ -2858,6 +2866,13 @@ def desktop_client(source):
             raise ValueError('原窗口没有确认接收请求，未另开窗口')
         # 让接收方按自己的生命周期显示界面，不干预隐藏、还原和焦点。
         return '已请求客户端恢复窗口' if tray_wake else '已将会话链接交给原窗口'
+    u.GetForegroundWindow.restype=wt.HWND
+    activate.hwnd,activate.pid=hwnd,pid
+    activate.still_owner=still_owner
+    activate.visible=lambda: still_owner() and bool(u.IsWindowVisible(wt.HWND(hwnd)))
+    activate.ready=lambda: (activate.visible() and not u.IsIconic(wt.HWND(hwnd)) and
+                            u.GetForegroundWindow()==hwnd and u.IsWindowEnabled(wt.HWND(hwnd)) and
+                            not u.IsHungAppWindow(wt.HWND(hwnd)))
     return activate
 
 
@@ -2873,7 +2888,7 @@ def dsh_title(key):
         return ''
 
 
-def zcode_history(path,key):
+def zcode_history(path,key,unique=False):
     """子任务没有独立侧栏条目，只定位同一客户端库中的上级对话。"""
     if not path or not Path(path).is_absolute() or not Path(path).is_file():
         return None
@@ -2886,12 +2901,579 @@ def zcode_history(path,key):
                 return None
             title,kind,parent=record
             if kind not in ('subagent_child','selection_side_chat'):
+                if unique and (not title or db.execute(
+                    "select count(*) from session where title=? and time_archived is null and time_deleted is null "
+                    "and coalesce(task_type,'') not in ('subagent_child','selection_side_chat')",(title,)
+                ).fetchone()[0]!=1):
+                    return None
                 return key,title or ''
             if not parent:
                 return None
             key=parent
     finally:
         db.close()
+
+
+_TRAE_TRAY = r"""
+$ErrorActionPreference='Stop'
+$req=[Console]::In.ReadToEnd() | ConvertFrom-Json
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class TrayClient {
+ [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h,out int pid);
+ [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
+ [StructLayout(LayoutKind.Sequential)] struct Icon { public int size; public IntPtr hwnd; public uint id; public Guid guid; }
+ [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
+ [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref Icon icon,out Rect rect);
+ // Explorer can expose an empty accessible name. Only accept a unique icon of this exact process.
+ public static int[] Bounds(int pid){
+  IntPtr h=IntPtr.Zero;
+  int[] found=null;
+  for(int n=0;n<128;n++){
+   h=FindWindowEx(IntPtr.Zero,h,"Electron_NotifyIconHostWindow",null);
+   if(h==IntPtr.Zero) return found;
+   int owner;
+   if(GetWindowThreadProcessId(h,out owner)==0 || owner!=pid) continue;
+   Icon icon=new Icon{size=Marshal.SizeOf(typeof(Icon)),hwnd=h};
+   for(icon.id=0;icon.id<32;icon.id++){
+    Rect r;
+    if(Shell_NotifyIconGetRect(ref icon,out r)!=0 || r.right<=r.left || r.bottom<=r.top) continue;
+    if(found!=null) return null;
+    found=new int[]{r.left,r.top,r.right,r.bottom};
+   }
+  }
+  return null;
+ }
+ public static bool Hidden(IntPtr h,int pid){
+  int n;
+  return GetWindowThreadProcessId(h,out n)!=0 && n==pid && !IsWindowVisible(h);
+ }
+}
+"@
+$ae=[System.Windows.Automation.AutomationElement]
+$scope=[System.Windows.Automation.TreeScope]::Descendants
+function Tray-Root([string]$name){
+ $ae::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.PropertyCondition]::new($ae::ClassNameProperty,$name))
+}
+function Tray-Invoke($el){$el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()}
+function Matches-Icon($el,$rect){
+ $c=$el.Current
+ if($c.ClassName -ne 'SystemTray.NormalButton' -or $c.IsOffscreen -or !$c.IsEnabled){return $false}
+ $name=$c.Name.Trim()
+ if($name -and $name -ne 'TRAE CN'){return $false}
+ if(!$rect){return $false}
+ $b=$c.BoundingRectangle
+ return [Math]::Abs($b.Left-$rect[0]) -le 2 -and [Math]::Abs($b.Top-$rect[1]) -le 2 -and
+        [Math]::Abs($b.Right-$rect[2]) -le 2 -and [Math]::Abs($b.Bottom-$rect[3]) -le 2
+}
+function Find-Icon($root){
+ if(!$root){return}
+ $rect=[TrayClient]::Bounds($req.pid)
+ foreach($el in $root.FindAll($scope,[System.Windows.Automation.PropertyCondition]::new($ae::AutomationIdProperty,'NotifyItemIcon'))){
+  if(Matches-Icon $el $rect){$el}
+ }
+}
+$tray=Tray-Root 'Shell_TrayWnd'
+if(!$tray){exit 3}
+$over=Tray-Root 'TopLevelWindowForOverflowXamlIsland'
+$icons=@(Find-Icon $tray)
+try{
+ if(!$icons.Count -and !$over){
+  $more=$tray.FindFirst($scope,[System.Windows.Automation.PropertyCondition]::new($ae::NameProperty,'显示隐藏的图标'))
+  if(!$more -or $more.Current.AutomationId -ne 'SystemTrayIcon'){exit 3}
+  Tray-Invoke $more
+  $opened=$true
+ }
+ # Wait for the notification area animation and its accessible children, without toggling twice.
+ if(!$icons.Count -or $over){
+  for($try=0;$try -lt 6;$try++){
+   if($opened){Start-Sleep -Milliseconds 130}
+   $over=Tray-Root 'TopLevelWindowForOverflowXamlIsland'
+   $extra=@(Find-Icon $over)
+   if($extra.Count -or !$opened){$icons+=$extra;break}
+  }
+ }
+ if($icons.Count -ne 1 -or ![TrayClient]::Hidden([intptr][long]$req.hwnd,$req.pid)){exit 4}
+ if(!(Matches-Icon $icons[0] ([TrayClient]::Bounds($req.pid)))){exit 4}
+ Tray-Invoke $icons[0]
+ Start-Sleep -Milliseconds 240
+}finally{
+ if($opened -and (Tray-Root 'TopLevelWindowForOverflowXamlIsland')){
+  try{Tray-Invoke $more}catch{}
+ }
+}
+"""
+
+
+def restore_trae(client):
+    window_ready(ctypes.windll.user32,wt.HWND(client.hwnd))
+    reserve_tray_wake(TRAE_SOURCE,client.pid)
+    if not run_window_helper(_TRAE_TRAY,dict(hwnd=client.hwnd,pid=client.pid),4):
+        return False
+    for _ in range(14):
+        if client.visible():
+            return True
+        time.sleep(.12)
+    return False
+
+
+def run_window_helper(script,args,timeout):
+    ps=Path(os.environ.get('SystemRoot',''))/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    if not ps.is_absolute() or not ps.is_file():
+        return False
+    try:
+        proc=subprocess.run([str(ps),'-NoLogo','-NoProfile','-NonInteractive','-Command',script],
+                            input=json.dumps(args).encode('ascii'),stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,timeout=timeout,creationflags=subprocess.CREATE_NO_WINDOW)
+        return proc.returncode==0
+    except (OSError,subprocess.TimeoutExpired):
+        return False
+
+
+
+_SIDEBAR_CHECK = r"""
+# No global input. All operations are confined to the validated foreground window.
+$ErrorActionPreference='Stop'
+$req=[Console]::In.ReadToEnd() | ConvertFrom-Json
+$h=[intptr][long]$req.hwnd
+$title=[string]$req.title
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class ClientWindow {
+ [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h,out int pid);
+ [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+ [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+ [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
+ public static bool Ready(IntPtr h,int pid){
+   int current;
+   return GetForegroundWindow()==h && GetWindowThreadProcessId(h,out current)!=0 && current==pid &&
+      IsWindowVisible(h) && IsWindowEnabled(h) && !IsIconic(h) && !IsHungAppWindow(h);
+ }
+}
+"@
+function Check-Client {if(![ClientWindow]::Ready($h,$req.pid)){exit 7}}
+Check-Client
+"""
+
+_TASK_SIDEBAR = r"""
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$ae=[System.Windows.Automation.AutomationElement]
+$ct=[System.Windows.Automation.ControlType]
+$one=[System.Windows.Automation.TreeScope]::Children
+$all=[System.Windows.Automation.Condition]::TrueCondition
+$top=$ae::FromHandle($h)
+$docCond=[System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,$ct::Document)
+# Stop at the first document. Traverse only the known sidebar branch, never the messages.
+$doc=$top.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$docCond)
+if(!$doc){
+ Start-Sleep -Milliseconds 600
+ Check-Client
+ $doc=$top.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$docCond)
+}
+if(!$doc){exit 3}
+function Child-ByType($root,$type){
+ $root.FindFirst($one,[System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,$type))
+}
+function Read-Name($element){$element.Current.Name}
+$root=Child-ByType $doc $ct::Group
+if(!$root){exit 3}
+$found=@()
+if($req.source -eq 'dsh'){
+ $base=Child-ByType $root $ct::Group
+ if(!$base){exit 3}
+ $tree=Child-ByType $base $ct::Tree
+ if(!$tree -or $tree.Current.ClassName -notmatch '_list\b'){exit 3}
+ $pattern='^'+[regex]::Escape($title)+'(?:\s+(?:刚刚|\d+(?:秒|分钟|小时|天|个月|周|年)(?:前)?))?$'
+ foreach($row in $tree.FindAll($one,$all)){
+  if($row.Current.ControlType -eq $ct::TreeItem -and $row.Current.ClassName -match '_sessionRow\b' -and (Read-Name $row) -cmatch $pattern){$found+=$row}
+ }
+}elseif($req.source -eq 'zcode'){
+ # ZCode renders an empty group before its main panel on some launches.
+ # Only inspect direct child groups at the two known levels, never the conversation body.
+ $groups=[System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,$ct::Group)
+ $panels=$root.FindAll($one,$groups)
+ if($panels.Count -gt 12){exit 3}
+ foreach($panel in $panels){
+  $layouts=$panel.FindAll($one,$groups)
+  if($layouts.Count -gt 12){exit 3}
+  foreach($candidate in $layouts){
+   if($candidate.Current.ClassName -notmatch '^h-full(?:\s|$)'){continue}
+   foreach($part in $candidate.FindAll($one,$groups)){
+    if($part.Current.ClassName -notmatch '^h-full overflow-hidden select-none\b'){continue}
+    if($side){exit 4}
+    $layout=$candidate
+    $side=$part
+   }
+  }
+ }
+ if(!$side){exit 3}
+ function Get-Header {
+  foreach($el in $layout.FindAll($one,$all)){
+   if($el.Current.ClassName -match '@container/workspace-header\b'){
+    $text=Child-ByType $el $ct::Text
+    if($text){return $text.Current.Name}
+   }
+  }
+ }
+ $sections=@($side)
+ foreach($el in $side.FindAll($one,$all)){
+  if($el.Current.ClassName -match 'group/purpose-section\b'){$sections+=$el}
+ }
+ $count=0
+ foreach($section in $sections){
+  foreach($list in $section.FindAll($one,$all)){
+   if($list.Current.ControlType -ne $ct::List){continue}
+   foreach($row in $list.FindAll($one,$all)){
+    if(++$count -gt 100){exit 3}
+    if($row.Current.ControlType -ne $ct::ListItem -or $row.Current.ClassName -notmatch '(?:^|\s)group/task-item(?:\s|$)'){continue}
+    if(!(Read-Name $row).StartsWith($title,[StringComparison]::Ordinal)){continue}
+    $label=Child-ByType $row $ct::Text
+    if($label -and $label.Current.Name -ceq $title){$found+=$row}
+   }
+  }
+ }
+}else{exit 3}
+if($found.Count -ne 1){exit 4}
+$target=$found[0]
+if(!$target.Current.IsEnabled -or $target.Current.IsOffscreen){exit 4}
+if($req.source -eq 'dsh'){
+ $item=$target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+ if(!$item.Current.IsSelected){
+  Check-Client
+  if((Read-Name $target) -cnotmatch $pattern){exit 4}
+  $item.Select()
+ }
+}else{
+ if((Get-Header) -cne $title){
+  $item=$target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+  Check-Client
+  if((Child-ByType $target $ct::Text).Current.Name -cne $title){exit 4}
+  $item.Invoke()
+ }
+}
+foreach($delay in 180,340,600){
+ Start-Sleep -Milliseconds $delay
+ Check-Client
+ if($req.source -eq 'dsh'){
+  if($top.Current.Name -ceq ($title+' — DeepSeek Harness') -and $item.Current.IsSelected){exit 0}
+ }elseif((Get-Header) -ceq $title){exit 0}
+}
+exit 6
+"""
+
+_TRAE_SIDEBAR = r"""
+Add-Type -AssemblyName System.Drawing,System.Runtime.WindowsRuntime
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class NativeCapture{
+[DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref long point);
+[DllImport("user32.dll")] static extern IntPtr WindowFromPoint(long point);
+[DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
+[DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h,int msg,IntPtr wp,IntPtr lp);
+public static bool Choose(IntPtr h,int x,int y){
+ long point=((long)y<<32)|(uint)x;
+ if(!ClientToScreen(h,ref point))return false;
+ IntPtr hit=WindowFromPoint(point);
+ if((hit!=h && !IsChild(h,hit))||GetForegroundWindow()!=h)return false;
+ IntPtr lp=(IntPtr)((y<<16)|x);
+ return PostMessageW(h,0x201,(IntPtr)1,lp) && PostMessageW(h,0x202,IntPtr.Zero,lp);
+}
+[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, [Out] int[] r);
+[DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+[DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpi);
+}
+"@
+$null=[NativeCapture]::SetThreadDpiAwarenessContext([intptr](-4))
+$rect=[int[]]::new(4)
+if(![NativeCapture]::GetClientRect($h,$rect)){exit 1}
+$w=$rect[2];$height=$rect[3]
+if($w -lt 800 -or $height -lt 500 -or $height -gt 4096 -or $w -gt 8192){exit 4}
+$scale=[Math]::Min(1.35,4000.0/$height)
+function Capture-Sidebar {
+Check-Client
+$bmp=[Drawing.Bitmap]::new([int]($w*.32),$height)
+$gfx=[Drawing.Graphics]::FromImage($bmp)
+$dc=$gfx.GetHdc()
+$ok=[NativeCapture]::PrintWindow($h,$dc,3)
+$gfx.ReleaseHdc($dc)
+$gfx.Dispose()
+if(!$ok){exit 2}
+return $bmp
+}
+$original=Capture-Sidebar
+$bmp=$original
+$stream=[IO.MemoryStream]::new()
+$bmp=[Drawing.Bitmap]::new($bmp,[int]($bmp.Width*$scale),[int]($bmp.Height*$scale));$bmp.Save($stream,[Drawing.Imaging.ImageFormat]::Png)
+$bmpWidth=$bmp.Width
+$bmp.Dispose()
+$stream.Position=0
+$null=[Windows.Storage.Streams.IRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
+$null=[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+$null=[Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+$null=[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
+$null=[Windows.Media.Ocr.OcrResult,Windows.Foundation,ContentType=WindowsRuntime]
+$null=[Windows.Globalization.Language,Windows.Globalization,ContentType=WindowsRuntime]
+$awaiter=[System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {$_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetGenericArguments().Count -eq 1}|Select-Object -First 1
+function Wait-Result($op,$type){
+ $task=$awaiter.MakeGenericMethod($type).Invoke($null,@($op))
+ if(!$task.Wait(1800)){throw 'OCR timeout'}
+ $task.Result
+}
+$rs=[IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($stream)
+$decoder=Wait-Result ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($rs)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap=Wait-Result ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('zh-Hans'))
+$data=Wait-Result ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+$rows=@()
+$anchor=$false
+$project=$false
+foreach($line in $data.Lines){
+ $words=@($line.Words)
+ if(!$words.Count){continue}
+ $box=$words[0].BoundingRect
+ $last=$words[-1].BoundingRect
+ $x=[int]($box.X/$scale)
+ $y=[int]($box.Y/$scale)
+ $text=$line.Text -replace '\s+',''
+ if($text -match '(新建任务|新建.{1,3}|TRAE宝)$' -and $y -lt $height*.26){$anchor=$true}
+ if($text -match '^项目.{0,1}$' -and $x -lt $w*.09){
+   $project=$true
+   $indent=$x
+   $unit=[Math]::Max(10,$box.Height/$scale)
+   $start=$y
+ }
+ if($text -match '会员首月|升级会员|立即升级|用户设置'){$project=$false}
+ if($project -and $text -ceq ($title -replace '\s+','') -and $x -gt 0 -and $x -lt $w*.15 -and
+    $y -gt $start+$unit*2 -and $y -lt $height*.86 -and
+    $x -gt $indent+$unit*.85 -and $x -lt $indent+$unit*3.4 -and ($last.X+$last.Width) -lt ($bmpWidth-4)){
+   $rows+=@([pscustomobject]@{x=$x;y=$y;indent=$indent;size=[int]($box.Height/$scale)})
+ }
+}
+if(!$anchor -or $rows.Count -ne 1){exit 4}
+$row=$rows[0]
+$step=[int]($row.size/2)
+if($step -lt 4 -or $step -gt 36){exit 4}
+# A project row has an icon to the left. A task row must have an empty indentation gutter.
+$indent=$row.indent
+$baseColor=$original.GetPixel([int]$indent,$row.y+$step)
+for($a=[int]$indent;$a -lt $row.x-$step;$a+=2){
+ for($b=$row.y;$b -lt $row.y+2*$step;$b+=2){
+  if([Math]::Abs($original.GetPixel($a,$b).GetBrightness()-$baseColor.GetBrightness()) -gt .22){exit 4}
+ }
+}
+$x=$row.x+$step
+$y=$row.y+$step
+Check-Client
+# The row and its neighbors must have remained unchanged while OCR was running.
+$again=Capture-Sidebar
+for($i=0;$i -lt [Math]::Min(12,$title.Length)*$step*2;$i+=3){
+ for($j=-$step;$j -le $step;$j+=3){
+  if($original.GetPixel($x+$i,$y+$j) -ne $again.GetPixel($x+$i,$y+$j)){exit 4}
+ }
+}
+Check-Client
+if(![NativeCapture]::Choose($h,$x,$y)){exit 7}
+exit 0
+"""
+
+
+# UIA and Windows OCR run in a short-lived helper. A timeout never triggers a second action.
+_SIDEBAR_CLIENTS = {TRAE_SOURCE,'zcode','dsh'}
+
+
+def trae_active():
+    """Only accept the latest local renderer's explicit active session, never an arbitrary sessionId."""
+    logs=Path(os.environ.get('APPDATA',''))/'Trae CN/logs'
+    if not logs.is_absolute():
+        return None
+    try:
+        latest=max(logs.glob('*/window*/renderer.log'),key=lambda p:p.stat().st_mtime)
+        with latest.open('rb') as f:
+            f.seek(max(0,latest.stat().st_size-2_000_000))
+            data=f.read(2_000_000)
+        # After restore the mention provider can initialize a background task last.
+        # A newer explicit foreground report supersedes that initialization.
+        events=re.finditer(
+            rb'\[MentionPortImpl\] setRepoInfo called: [^\r\n]*?"currentSessionId":"([^"]*)"'
+            rb'|\[BrowserUse\]\[targetGroup\] sessionId=([0-9a-f]{24}), currentSessionId=\2, isForeground=true\b'
+            rb'|\[SessionEnv\] cache_update_attempt [^\r\n]*?"sessionId":"([0-9a-f]{24})","userId":"\d{1,32}"',
+            data)
+        raw=confirmed=None
+        for event in events:
+            if event[1] is not None:
+                raw=event[1]
+            elif event[2]:
+                confirmed=raw=event[2]
+            elif event[3]==raw:
+                confirmed=raw
+        # A background mention provider alone cannot change an established foreground identity.
+        if raw!=confirmed:
+            return None
+        if not raw or not re.fullmatch(rb'[0-9a-f]{24}',raw):
+            return None
+        key=raw.decode()
+        owners=set(re.findall(rb'\[SessionEnv\] cache_update_attempt [^\r\n]*?"sessionId":"'+raw+
+                              rb'","userId":"(\d{1,32})"',data))
+        if len(owners)==1:
+            return key,owners.pop().decode()
+    except (OSError,ValueError):
+        pass
+    return None
+
+
+def window_title(client):
+    if not client.still_owner():
+        return ''
+    buf=ctypes.create_unicode_buffer(512)
+    ctypes.windll.user32.GetWindowTextW(wt.HWND(client.hwnd),buf,len(buf))
+    return buf.value.strip()
+
+
+def trae_observed():
+    try:
+        entries=json.loads((APP_DIR/'trae-visible.json').read_text(encoding='utf8'))
+        if isinstance(entries,dict):
+            return entries
+    except (OSError,ValueError):
+        pass
+    return {}
+
+
+def remember_trae(client,active,title):
+    """Cache only a stable foreground title paired with the renderer's current local ID."""
+    if not active or not title or title.lower() in ('trae','trae cn','trae solo','新建任务') or len(title)>180:
+        return
+    key,owner=active
+    if (not client.ready() or window_title(client)!=title or trae_active()!=active
+            or not re.fullmatch('[a-f0-9]{24}',key) or not re.fullmatch('[0-9]{1,32}',owner)):
+        return
+    titles=trae_titles()
+    if (key in titles and titles[key]!=title) or any(k!=key and v==title for k,v in titles.items()):
+        return
+    entries=trae_observed()
+    item=dict(chat_session_id=key,title=title,user_id=owner)
+    if key in entries:
+        return
+    entries[key]=item
+    try:
+        tmp=APP_DIR/'trae-visible.json.tmp'
+        tmp.write_text(json.dumps(entries,ensure_ascii=False),encoding='utf8')
+        tmp.replace(APP_DIR/'trae-visible.json')
+        global _TRAE_TITLES
+        _TRAE_TITLES=(0,{}, {})
+    except OSError:
+        pass
+
+
+def sidebar_target(con,source,sid):
+    row=con.execute('select src_file from session where sid=?',(sid,)).fetchone()
+    if not row:
+        return
+    raw=key=sid.partition('|')[2]
+    if source==TRAE_SOURCE:
+        key=trae_id(row[0])
+        titles=trae_titles()
+        title=titles.get(key)
+        if not title or len(re.sub(r'\s+','',title))<4:
+            return
+        if sum(re.sub(r'\s+','',v or '')==re.sub(r'\s+','',title) for v in titles.values())!=1:
+            return
+    elif source=='dsh':
+        title=dsh_title(key)
+        if not title or sum(dsh_title(r[0].partition('|')[2])==title for r in
+                             con.execute('select sid from session where source=?',(source,)))!=1:
+            return
+    elif source=='zcode':
+        try:
+            record=zcode_history(row[0],key,unique=True)
+        except sqlite3.Error:
+            return
+        if not record:
+            return
+        key,title=record
+    else:
+        return
+    if title and 2<=len(title)<=200 and not any(ord(ch)<32 for ch in title):
+        return key,title,source=='zcode' and key!=raw
+
+
+def locate_sidebar(client,source,target):
+    key,title,parent=target
+    if not client.ready():
+        return False
+    window_ready(ctypes.windll.user32,wt.HWND(client.hwnd))
+    if source==TRAE_SOURCE:
+        active=trae_active()
+        owner=_TRAE_TITLES[2].get(key)
+        if not active or active[1]!=owner:
+            return False
+        if active[0]==key:
+            return window_title(client)==title and client.ready()
+    args=dict(hwnd=client.hwnd,pid=client.pid,source=source,title=title)
+    script=_SIDEBAR_CHECK+(_TRAE_SIDEBAR if source==TRAE_SOURCE else _TASK_SIDEBAR)
+    if not run_window_helper(script,args,6) or not client.ready():
+        return False
+    if source==TRAE_SOURCE:
+        for _ in range(8):
+            time.sleep(.25)
+            if not client.ready():
+                return False
+            if window_title(client)==title and trae_active()==(key,owner):
+                break
+        else:
+            return False
+    window_ready(ctypes.windll.user32,wt.HWND(client.hwnd))
+    return True
+
+
+def open_sidebar(con,source,sid,client):
+    # Wait only for a normal visible HWND. Never scan the controls of a cold/hidden application.
+    if client is None:
+        for _ in range(40):
+            time.sleep(.25)
+            candidate=desktop_client(source)
+            if candidate and candidate.visible():
+                client=candidate
+                break
+        if not client:
+            return {'error':'已请求启动，客户端窗口尚未就绪','unverified':True}
+        # Give the first render time to finish. Never issue another launch to handle a slow startup.
+        time.sleep(1)
+        if source==TRAE_SOURCE:
+            for _ in range(12):
+                if trae_active() and window_title(client).lower() not in ('','trae','trae cn'):
+                    break
+                time.sleep(.25)
+    if source==TRAE_SOURCE and not client.visible():
+        if not restore_trae(client):
+            return {'error':'Trae 托盘未恢复，已停止操作','unverified':True}
+        time.sleep(.45)  # Let the restored sidebar settle before reading pixels.
+    if not client.ready():
+        client()
+    for _ in range(10):
+        if client.ready():
+            break
+        time.sleep(.12)
+    if not client.ready():
+        return {'error':'应用未到前台，已停止定位','unverified':True}
+    if source==TRAE_SOURCE:
+        active,title=trae_active(),window_title(client)
+        time.sleep(.18)
+        remember_trae(client,active,title)
+    target=sidebar_target(con,source,sid)
+    if target and locate_sidebar(client,source,target):
+        return {'ok':True,'level':'locate','verified':True,'copy':'',
+                'text':'已核对上级会话标题' if target[2] else
+                       ('已核对 Trae 会话 ID' if source==TRAE_SOURCE else '已核对客户端会话标题')}
+    return {'error':'未确认目标会话，已停止操作。请查看看板原文','unverified':True}
 
 
 def history_hint(con,source,sid,message):
@@ -2981,6 +3563,8 @@ def open_session(con, sid, expected=None, explicit_ide=False):
         except (OSError,ValueError) as error:
             return {'error':str(error)}
     op = opener_for(source, sid, refresh=True, terminal=expected=='terminal')
+    if expected=='locate' and op['kind']=='focus' and source in _SIDEBAR_CLIENTS:
+        op=dict(op,level='locate')
     if expected=='hint' and op['kind']=='focus':
         return {'hint':history_hint(con,source,sid,'')['hint']}
     if expected is not None and expected != op["level"]:
@@ -3017,7 +3601,7 @@ def open_session(con, sid, expected=None, explicit_ide=False):
                 "copy": raw if op["level"] == "app" else ""}
     except (OSError, ValueError, sqlite3.Error) as e:
         err = f"{type(e).__name__}: {e}"
-    return {"error": err}
+    return {"error":err,"unverified":True} if expected=='locate' else {"error":err}
 
 
 def example_terms(con):
@@ -3913,6 +4497,7 @@ function toast(t){const x=$('toast');x.textContent=t;x.classList.add('on');
 async function j(u){const r=await fetch(u);if(!r.ok)throw new Error(r.status);return r.json()}
 // 按会话能力显示入口。命令行恢复只作为桌面客户端的可选操作。
 const LVL={chat:['跳回对话','发送当前会话链接到对应的桌面客户端'],
+ locate:['定位会话','优先使用原窗口，未运行时自动启动。仅在侧栏找到唯一匹配并核对后报告成功'],
  focus:['打开应用','优先切回原窗口，未运行时自动启动。请在客户端内按标题查找会话'],
  terminal:['命令行恢复','在新的终端窗口中恢复会话'],
  app:['打开应用','打开应用并复制会话 ID，供手动查找'],
@@ -3923,10 +4508,15 @@ async function jpost(u,body){
  if(!r.ok)throw new Error(r.status);return r.json()}
 async function jump(b){
  const t=b.dataset.sid, lv=b.dataset.lv||'file';
+ const before=b.textContent;
  b.disabled=true;
+ if(lv==='locate')b.textContent='定位中…';
  try{
   const r=await jpost('/api/open',{sid:t,level:lv,start:lv==='trae-ide'});
-  if(r.error){toast('跳不过去：'+r.error);return}
+  if(r.error){
+   if(r.unverified&&b.isConnected!==false&&!$('drawer').classList.contains('open'))await openS(t);
+   toast(r.error);return
+  }
   if(r.hint){
    toast(r.text+'「'+r.hint.slice(0,52)+(r.hint.length>52?'…':'')+'」');
    return;
@@ -3934,7 +4524,7 @@ async function jump(b){
   if(r.copy){try{await navigator.clipboard.writeText(r.copy)}catch(_){prompt('手动复制会话 ID：',r.copy);return}}
   toast(r.text+(r.copy?'，会话 ID 已复制':''))
  }catch(e){toast('跳转请求失败了')}
- finally{setTimeout(()=>{b.disabled=false},1200)}
+ finally{if(lv==='locate')b.textContent=before;setTimeout(()=>{b.disabled=false},1200)}
 }
 function fmt(ts){if(!ts)return '时间未知';const d=new Date(ts*1000),p=n=>String(n).padStart(2,'0');
  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`}
@@ -4325,7 +4915,7 @@ function badge(x){
  el.dataset.tone=tone(x.source);return el;
 }
 async function copySearchTitle(x){
- if(x.open_level!=='focus')return cp(sessionTitle(x));
+ if(!['focus','locate'].includes(x.open_level))return cp(sessionTitle(x));
  try{
   const r=await jpost('/api/open',{sid:x.sid,level:'hint'});
   if(r.hint)return cp(r.hint);

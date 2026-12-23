@@ -94,8 +94,10 @@ class Board(unittest.TestCase):
                 self.assertIn('上级会话',af.open_session(self.db,sid,'focus')['text'])
                 self.assertEqual(af.open_session(self.db,sid,'focus')['hint'],'TieZ-Guling 项目')
                 self.assertEqual(af.zcode_history(str(path),'sess_fork')[0],'sess_fork')
+                self.assertEqual(af.sidebar_target(self.db,'zcode',sid),('sess_main','TieZ-Guling 项目',True))
                 db.execute("insert into session values('sess_other','TieZ-Guling 项目','interactive',null,null,null)")
                 db.commit()
+                self.assertIsNone(af.sidebar_target(self.db,'zcode',sid))
                 self.assertIn('hint',af.open_session(self.db,sid,'focus'))
                 launch.assert_not_called()
             db.close()
@@ -193,6 +195,144 @@ class Board(unittest.TestCase):
                 af.reserve_tray_wake('dsh',10)
             af.reserve_tray_wake('dsh',10)
             af.reserve_tray_wake('dsh',11)
+
+    def test_cold_locate_waits_for_one_visible_client(self):
+        sid=self.add('dsh')
+        client=Mock()
+        hidden=Mock()
+        hidden.visible.return_value=False
+        self.client.side_effect=[None,None,hidden,client]
+        with patch.object(af,'launch_desktop') as launch, patch.object(af.time,'sleep'), \
+                patch.object(af,'dsh_title',return_value='目标会话'), \
+                patch.object(af,'locate_sidebar',return_value=True) as locate:
+            self.assertTrue(af.open_session(self.db,sid,'locate')['verified'])
+            launch.assert_called_once_with('dsh',None)
+            hidden.assert_not_called()
+            locate.assert_called_once_with(client,'dsh',(UUID,'目标会话',False))
+
+    def test_locate_cold_timeout_and_old_or_wrong_buttons(self):
+        for src in ('trae-cn','zcode','dsh'):
+            sid=self.add(src)
+            with patch.object(af,'launch_desktop') as launch, patch.object(af.time,'sleep'), \
+                    patch.object(af,'run_window_helper') as helper:
+                self.assertIn('error',af.open_session(self.db,sid,'locate'))
+                self.assertIn('error',af.open_session(self.db,sid,'locate'))
+                launch.assert_called_once_with(src,None)
+                helper.assert_not_called()
+        self.assertIn('error',af.open_session(self.db,self.add('codex'),'locate'))
+
+    def test_dsh_reject_duplicate_and_unready(self):
+        sid=self.add('dsh')
+        client=self.client.return_value=Mock()
+        client.ready.return_value=False
+        with patch.object(af.time,'sleep'), patch.object(af,'dsh_title',return_value='同名会话'), \
+                patch.object(af,'run_window_helper') as helper:
+            self.assertIn('error',af.open_session(self.db,sid,'locate'))
+            client.ready.return_value=True
+            self.add('dsh','session-'+UUID)
+            self.assertTrue(af.open_session(self.db,sid,'locate')['unverified'])
+            helper.assert_not_called()
+
+    def test_trae_active_needs_unambiguous_owner_and_current_id(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(af.os.environ,APPDATA=folder):
+            p=Path(folder)/'Trae CN/logs/date/window1/renderer.log'
+            p.parent.mkdir(parents=True)
+            key='def0'*6
+            active='[MentionPortImpl] setRepoInfo called: {"currentSessionId":"'+key+'"}\n'
+            owner='[SessionEnv] cache_update_attempt {"sessionId":"'+key+'","userId":"1234"}\n'
+            for body,want in [(active,None),(active+owner,(key,'1234')),
+                              (active+owner+owner.replace('1234','5678'),None),
+                              (active+owner+active.replace(key,''),None)]:
+                p.write_text(body,encoding='utf8')
+                self.assertEqual(af.trae_active(),want)
+
+            foreground='[BrowserUse][targetGroup] sessionId='+key+', currentSessionId='+key+', isForeground=true, part=true\n'
+            background=active.replace(key,'ffff'*6)
+            for event,expected in [(foreground,(key,'1234')), (foreground.replace('true','false'),None),
+                                   (foreground.replace(key,'eeee'*6,1),None), (foreground+background,None),
+                                   (owner.replace(key,'ffff'*6)+foreground+background,None)]:
+                p.write_text(owner+background+event,encoding='utf8')
+                self.assertEqual(af.trae_active(),expected)
+
+    @unittest.skipUnless(sys.platform=='win32','Windows UI Automation')
+    def test_sidebar_with_empty_sibling_and_exact_header(self):
+        # Inert objects model the observed accessibility tree. Never connect to a real desktop here.
+        fake=r"""
+function Check-Client {}
+function Node($kind,$cls,$name,$children=@()){
+ $node=[pscustomobject]@{Current=[pscustomobject]@{ControlType=$kind;Name=$name;ClassName=$cls;IsEnabled=$true;IsOffscreen=$false;IsSelected=$false};Kids=$children}
+ $node|Add-Member ScriptMethod FindAll {param($scope,$cond) $this.Kids}
+ $node|Add-Member ScriptMethod GetCurrentPattern {param($p) return $this}
+ $node|Add-Member ScriptMethod Select {$this.Current.IsSelected=$true;$top.Current.Name=$title+' — DeepSeek Harness'}
+ $node|Add-Member ScriptMethod Invoke {$headText.Current.Name=$title}
+ $node
+}
+function Child-ByType($root,$type){foreach($k in $root.Kids){if($k.Current.ControlType -eq $type){return $k}}}
+$top=Node $ct::Window '' ''
+if($req.source -eq 'dsh'){
+ $row=Node $ct::TreeItem 'wnFoaW_sessionRow' ($title+' 1个月')
+ $tree=Node $ct::Tree 'GAkraW_list' '' @($row)
+ $base=Node $ct::Group '' '' @($tree)
+}else{
+ $headText=Node $ct::Text '' '未选择'
+ $head=Node $ct::Group '@container/workspace-header' '' @($headText)
+ $label=Node $ct::Text '' $title
+ $row=Node $ct::ListItem 'group/task-item' ($title+' 5分钟前') @($label)
+ $list=Node $ct::List '' '' @($row)
+ $part=Node $ct::Group 'group/purpose-section' '' @($list)
+ $side=Node $ct::Group 'h-full overflow-hidden select-none' '' @($part)
+ $layout=Node $ct::Group 'h-full' '' @($side,$head)
+ $base=Node $ct::Group '' '' @($layout)
+}
+$gap=Node $ct::Group '' ''
+$root=Node $ct::Group 'zcode-startup-ready' '' @($gap,$base)
+if($req.source -eq 'dsh'){$root.Kids=@($base)}
+function Read-Name($element){$element.Current.Name}
+
+$side=$null
+"""
+        script=(af._SIDEBAR_CHECK.split('Add-Type')[0]+af._TASK_SIDEBAR.split('$top=')[0]+
+                fake+'\n$found=@()'+af._TASK_SIDEBAR.split('$found=@()')[1])
+        self.assertNotIn('FromHandle',script)
+        for source in ('zcode','dsh'):
+            args=dict(hwnd=0,pid=0,title='联调测试',source=source)
+            self.assertTrue(af.run_window_helper(script,args,6))
+        duplicate=script.replace('@($gap,$base)','@($base,$base)')
+        self.assertFalse(af.run_window_helper(duplicate,dict(args,source='zcode'),6))
+
+    def test_trae_tray_and_matching_title_do_not_prove_identity(self):
+        key='abcd'*6
+        sid=self.add('trae-cn','trae:message-id','session_memory_'+key+'.jsonl')
+        client=self.client.return_value=Mock(hwnd=10,pid=12)
+        client.visible.return_value=False
+        title='目标会话'
+        with patch.object(af,'window_ready'),patch.object(af.ctypes,'windll',create=True), \
+                patch.object(af,'restore_trae',return_value=False) as restore, \
+                patch.object(af.time,'sleep'),patch.object(af,'remember_trae'), \
+                patch.object(af,'window_title',return_value=title), \
+                patch.object(af,'_TRAE_TITLES',(af.time.monotonic(),{key:title},{key:'123'})), \
+                patch.object(af,'trae_active',return_value=('bbbb'*6,'123')) as current, \
+                patch.object(af,'run_window_helper',return_value=True) as helper:
+            self.assertTrue(af.open_session(self.db,sid,'locate')['unverified'])
+            restore.assert_called_once_with(client)
+            restore.return_value=True
+            current.return_value=(key,'456')
+            self.assertTrue(af.open_session(self.db,sid,'locate')['unverified'])
+            helper.assert_not_called()
+            current.return_value=('bbbb'*6,'123')
+            self.assertTrue(af.open_session(self.db,sid,'locate')['unverified'])
+            helper.assert_called_once()
+            current.return_value=(key,'123')
+            self.assertTrue(af.open_session(self.db,sid,'locate')['verified'])
+            helper.assert_called_once()
+
+    def test_locate_helper_timeout(self):
+        with patch.object(af.Path,'is_file',return_value=True),patch.object(af.Path,'is_absolute',return_value=True), \
+                patch.object(af.subprocess,'run',side_effect=af.subprocess.TimeoutExpired('helper',6),create=True) as run, \
+                patch.object(af.subprocess,'CREATE_NO_WINDOW',0,create=True):
+            self.assertFalse(af.run_window_helper('test',dict(title='测试'),6))
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs['timeout'],6)
 
     def test_invalid_protocol_is_never_launched(self):
         for url in ['file:///C:/x','codex://threads/x" --flag','cmd://bad']:
