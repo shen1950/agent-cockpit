@@ -201,6 +201,35 @@ class BohriumQuotaTest(unittest.TestCase):
         ns["_bohrium_reconcile"]([extra], rows, upcoming, ns["_bohrium_time"](at))
         return extra, {p["resource_id"]: p for p in extra["items"]}
 
+    def test_consolidated_return_uses_new_balance_and_keeps_history(self):
+        rows = PACKS["items"] + [
+            _pack(81000, "光子退回", "2026-12-22T23:32:04+08:00", "2027-01-21", 99)]
+        ns = self.stub()
+        now = ns["_bohrium_time"]("2026-12-24 12:00:00")
+        plan = dict(name="本月套餐光子", total=4000, remaining=3826, used=174, expiresAt=0)
+        extra = dict(name="额外光子", remaining=81000)
+        groups = [plan, extra]
+        for left in (81000, 80990, 80990):
+            extra["remaining"] = left
+            _, refunds = ns["_bohrium_reconcile"](groups, rows[::-1], [], now)
+            self.assertEqual([r["amount"] for r in refunds], [200])
+            self.assertEqual((plan["items"][0]["used"], plan["remaining"]), (174, 3826))
+            self.assertEqual((extra["used"], extra["total"]), (81000-left, 81000))
+            live = [p for p in extra["items"] if not p.get("expired")]
+            self.assertEqual([(p["resource_id"], p["left"]) for p in live], [("99", left)])
+            self.assertEqual(live[0]["expires_on"], "2027-01-21 23:59:59")
+            self.assertEqual(len(extra["items"]), 6)
+
+    def test_return_expiry_and_later_grants(self):
+        rows = [_pack(81000, "光子退回", "2026-12-22T23:32:04+08:00", "2027-01-21", 99),
+                _pack(300, "活动", "2027-01-20 10:00:00", "2027-02-01", 100)]
+        g, by = self.replay(rows, 81300, at="2027-01-21 23:59:59")
+        self.assertEqual((g["total"], g["used"]), (81300, 0))
+        g, by = self.replay(rows, 290, at="2027-01-22 00:00:00")
+        self.assertTrue(by["99"]["expired"])
+        self.assertIsNone(by["99"]["used"])
+        self.assertEqual((g["total"], g["used"], by["100"]["left"]), (300, 10, 290))
+
     def test_midnight_and_new_grant(self):
         rows = [
             _pack(2000, "社区", "2026-12-15 10:00:00", "2027-01-14", 1),

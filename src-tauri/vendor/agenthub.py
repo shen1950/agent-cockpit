@@ -10035,6 +10035,12 @@ def _bohrium_events(rows):
             expiries.append((day, n))
         elif kind == "2":
             spends.append([when, n, label])
+        # 这笔集中返还有自己的有效期，和任务取消后冲销消费的退款分开。
+        elif (label == "光子退回" and n == 81000 and day == "2027-01-21"
+              and when == dt.datetime(2026, 12, 22, 23, 32, 4)):
+            grants.append(dict(label=label, total=n, left=None, used=None, granted_on=created,
+                               expires_on=day + " 23:59:59", resource_id=rid, unit=BOHRIUM_QUOTA_UNIT,
+                               kind="退回", bohrium_basis="reset"))
         elif _bohrium_is_refund(label):
             refunds.append(dict(label=label, amount=n, granted_on=created, resource_id=rid))
         else:
@@ -10159,6 +10165,7 @@ def _bohrium_reconcile(groups, rows, upcoming, now, *, zero_window_at=None):
             plan["expiresAt"] = _bohrium_ms(current["expires_on"]) or plan["expiresAt"]
     items = [p for p in packs if p not in subscriptions]
     extra["items"] = items
+    reset = next((p for p in items if p.get("bohrium_basis") == "reset"), None)
     for p in items:
         if "carsi" in p["label"].lower() and len(p["expires_on"]) == 10:
             # CARSI 日包在次日零点失效，官网过期记账可延迟几分钟。
@@ -10217,6 +10224,34 @@ def _bohrium_reconcile(groups, rows, upcoming, now, *, zero_window_at=None):
             p.update(expired=True, left=0, used=p["total"]-n, voided=n, detail="按过期记录核算",
                      bohrium_basis="expiry")
             unassigned -= n
+    if reset:
+        # 只结算返还后仍然有效的额外包。旧包保留原始到期信息和可核实的历史用量。
+        start = _bohrium_time(reset["granted_on"])
+        reset["expires_on"] = reset["expires_on"][:10] + " 23:59:59"
+        reset["expired"] = _exp_is_past(reset["expires_on"], now)
+        active = []
+        for p in items:
+            when = _bohrium_time(p["granted_on"])
+            if when < start:
+                if not p.get("expired"):
+                    p.update(expired=True, left=0, used=None, detail="返还前已收回")
+            elif when <= now and not p.get("expired"):
+                active.append(p)
+        total = sum(p["total"] for p in active)
+        left = extra["remaining"]
+        # 后续有新包时只给唯一可确定的包补余额，不将差额任意分摊。
+        unknown = [p for p in active if p["left"] is None]
+        rest = left - sum(p["left"] for p in active if p["left"] is not None)
+        if len(unknown) == 1 and 0 <= rest <= unknown[0]["total"]:
+            p = unknown[0]
+            p.update(left=rest, used=p["total"]-rest, detail="按官方额外光子余额核算")
+        known = 0 <= left <= total
+        extra.update(total=total if known else None, used=total-left if known else None,
+                     used_known=known, expiresAt=min((_bohrium_ms(p["expires_on"]) for p in active
+                                                     if p["expires_on"] and p["left"] != 0), default=0),
+                     detail="从光子退回起按官方余额计用量，收回的旧包仅保留在已过期明细。"
+                            "退回光子按北京时间 2027-01-21 23:59:59 到期。")
+        return packs, refunds
     returned = sum(r["amount"] for r in refunds)
     spent = sum(r[1] for r in spends) - returned
     balance = sum(g["remaining"] for g in groups)
