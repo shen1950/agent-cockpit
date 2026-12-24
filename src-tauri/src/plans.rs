@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
+mod antdigital;
 mod uplan;
 
 // 所有台账写操作共用这把锁，HTTP 在锁外执行。
@@ -136,6 +137,9 @@ fn presets() -> Value {
             }
           } }),
         uplan::preset(),
+        // 蚂蚁 MaaS Token 套餐：接口形态来自控制台前端包（2026-12-20），未登录的 403 已实测。
+        // 读取要连问接口，plans/antdigital.rs 按 URL 认人；这里只登记第一步（问租户）的 URL。
+        antdigital::preset(),
         json!({ "id": "bailian", "product": "阿里云百炼", "name": "Token Plan", "unit": "tokens",
           "homepage": "https://bailian.console.aliyun.com/",
           "hint": "百炼用量页同样走登录态；Plan Credits 的百分比与 Resets 时间取到期字段。" }),
@@ -1642,6 +1646,12 @@ pub fn fetch(id: &str) -> Value {
     let jar = crate::plans_session::jar_cookie_for(&url);
     let (cookie_src, cookie) = crate::plans_session::choose_cookie(&jar, &stored);
     let cookie = if cookie.is_empty() { None } else { Some(cookie.to_string()) };
+    // 蚂蚁 MaaS 要连问接口（userInfo → 租户 → packages），下面这条「一次 GET」装不下。
+    // 和 U Plan 一样按 URL 认人，只是认得更早：在发请求之前就整条交给 plans/antdigital.rs，
+    // 这样未登录的 403 也走模块里同一套文案（假控制台能整条测到）。
+    if url == antdigital::URL {
+        return fetch_antdigital(&plan, antdigital::ORIGIN, &headers, cookie.as_deref(), cookie_src);
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(crate::httpclient::CONNECT_TIMEOUT)
         .resolver(crate::httpclient::resolve_ipv4_first)
@@ -1896,6 +1906,56 @@ pub fn fetch(id: &str) -> Value {
         Ok(saved) => {
             park_shared_jar(cookie_src);
             json!({ "ok": true, "msg": format!("读到 {} 笔资源包", packs.len()), "plan": stats(&saved) })
+        }
+        Err(e) => json!({ "ok": false, "msg": e }),
+    }
+}
+
+/// 蚂蚁 MaaS Token 套餐：读取那一条链（userInfo → 租户 → packages）在 `plans/antdigital.rs`，
+/// 这里只管台账这一半——合并旧笔、落盘、把共享罐停回空白，规矩和 U Plan 那段一样：
+/// 读不到就只记 `last_error`，上一份数字原样留着（文件头第 ① 条）。
+/// `base` 平时就是 `antdigital::ORIGIN`；测试传假控制台的地址。
+fn fetch_antdigital(
+    plan: &Value,
+    base: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    cookie: Option<&str>,
+    cookie_src: &str,
+) -> Value {
+    // 会话 Cookie 进出一趟：读的过程中控制台若换发了新的 authorization（旧的随即作废），
+    // 就得把新的存回共享罐——否则下一次刷新又拿作废的旧 Cookie 去问，界面就一直报「会话已过期」。
+    let mut jar = cookie.map(|c| c.to_string());
+    let before = jar.clone();
+    let mut reading = match antdigital::read(base, &mut jar, headers) {
+        Ok(reading) => reading,
+        Err(msg) => return fail(plan, msg),
+    };
+    // 换发了新的会话：存回共享罐（按域存档，罐里的同名 cookie 会被换成新的）
+    if let (Some(after), Some(before)) = (jar.as_ref(), before.as_ref()) {
+        if after != before {
+            crate::plans_session::save_archive_domain(&antdigital::ORIGIN, after);
+        }
+    }
+    let msg = reading.message();
+    let now = Local::now().naive_local();
+    let old_packs = plan["packs"].as_array().cloned().unwrap_or_default();
+    let packs = antdigital::merge(
+        std::mem::take(&mut reading.current),
+        std::mem::take(&mut reading.dead),
+        &old_packs,
+        &dropped_ids(plan),
+        now,
+    );
+    match commit_snapshot(plan, |entry| {
+        entry["unit"] = json!(antdigital::UNIT);
+        entry["packs"] = json!(normalize_packs(&packs, antdigital::UNIT));
+        entry["source"]["cookie_source"] = json!(cookie_src);
+        entry["source"]["last_ok"] = json!(now_ts());
+        entry["source"]["last_error"] = json!("");
+    }) {
+        Ok(saved) => {
+            park_shared_jar(cookie_src);
+            json!({ "ok": true, "msg": msg, "plan": stats(&saved) })
         }
         Err(e) => json!({ "ok": false, "msg": e }),
     }
@@ -2291,6 +2351,61 @@ mod tests {
         let again = archive_uplan_periods(&kept, &current, "2026-12-01 23:05");
         assert_eq!(again.len(), 2, "已归档的那笔原样留着");
         assert_eq!(again[1]["archived_on"], json!("2026-12-01 23:00"), "归档时刻不被刷新");
+    }
+
+    /// 蚂蚁 MaaS 的预置要能被调度认出来：表单存下的 URL 就是模块认的那个 URL，
+    /// 登录页按 product 字符串回填（`login_url` 认的是 product，不是 id）。
+    #[test]
+    fn antdigital_preset_is_dispatchable_and_opens_the_console() {
+        let pre = presets().as_array().unwrap().iter()
+            .find(|p| p["id"] == "antdigital").expect("预置里要有蚂蚁 MaaS").clone();
+        assert_eq!(pre["source"]["kind"], json!("web"));
+        assert_eq!(pre["source"]["method"], json!("get"));
+        assert_eq!(pre["source"]["url"], json!(antdigital::URL));
+        let plan = json!({"product": pre["product"], "source": {"kind": "web", "url": antdigital::URL}});
+        assert_eq!(login_url(&plan), "https://maas.antdigital.com/console/token-plan-agent");
+    }
+
+    /// 蚂蚁 MaaS 整条读取在 plans/antdigital.rs；这里验台账这一半：
+    /// 读到的笔落盘、单位固定、会话失效时保留上一份数字（文件头第 ① 条）。
+    #[test]
+    fn antdigital_fetch_commits_packs_and_keeps_them_when_the_session_expires() {
+        let (_path, _guard) = temp_store("antdigital");
+        let (ok, msg, id) = save(&json!({"product":"蚂蚁 MaaS","name":"Token 套餐（Agent）","unit":"credits",
+            "source":{"kind":"web","url":antdigital::URL,"method":"get","map":{}}}));
+        assert!(ok, "{msg}");
+        let (base, server) = antdigital::console(json!({
+            "/spi/userInfo": [200, r#"{"success":true,"data":{"userId":42,"tenantId":"T-1"}}"#],
+            "/credit/plan/packages": [200, r#"{"success":true,"data":{"packages":[
+                {"instanceUniqueId":"pkg-1","status":"ACTIVE","packageName":"agent-1000","packageDisplayName":"Agent 1000 包",
+                 "totalCredit":1000,"usedCredit":100,"remainingCredit":900,"expireTime":"2999-01-01 00:00:00"},
+                {"instanceUniqueId":"pkg-2","status":"PENDING","packageName":"agent-2000","packageDisplayName":"Agent 2000 包",
+                 "totalCredit":2000,"usedCredit":0,"remainingCredit":2000,"expireTime":"2999-02-01 00:00:00"}
+            ]}}"#],
+        }));
+        let out = fetch_antdigital(&get(&id).unwrap(), &base, &Default::default(), Some("authorization=good"), "shared");
+        server.join().unwrap();
+        assert_eq!(out["ok"], json!(true), "{}", out["msg"]);
+        assert_eq!(out["msg"], json!("读到 2 笔资源包"));
+        // 待生效的那笔列在明细里，但不进余额
+        assert_eq!(out["plan"]["left"], json!(900.0));
+        assert_eq!(out["plan"]["live_count"], json!(2));
+        let saved = get(&id).unwrap();
+        assert_eq!(saved["unit"], json!("credits"));
+        assert_eq!(saved["packs"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["packs"][0]["left"], json!(900.0));
+        assert_eq!(saved["source"]["cookie_source"], json!("shared"));
+        assert!(saved["source"]["last_ok"].as_f64().unwrap() > 0.0);
+
+        // 会话过期：403 → 只记 last_error，上一份数字原样留着
+        let (base, server) = antdigital::console(json!({}));
+        let out = fetch_antdigital(&saved, &base, &Default::default(), None, "none");
+        server.join().unwrap();
+        assert_eq!(out["ok"], json!(false));
+        assert!(out["msg"].as_str().unwrap().contains("未登录"), "{}", out["msg"]);
+        let after = get(&id).unwrap();
+        assert_eq!(after["packs"][0]["left"], json!(900.0));
+        assert!(after["source"]["last_error"].as_str().unwrap().contains("未登录"));
     }
 
     #[test]

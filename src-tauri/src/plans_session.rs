@@ -50,6 +50,45 @@ pub fn cookie_header(pairs: &[(String, String)]) -> String {
         .join("; ")
 }
 
+/// 合并两份 Cookie 头：**按名逐个取**，罐里有的用罐里的（新鲜），罐里没有的留住存档里的。
+///
+/// 为什么不能整份覆盖：控制台的 `authorization` 会被清掉/过期，而罐里还留着
+/// `jsh_t_c_e`、`UM_distinctid` 这类统计 Cookie——罐于是「非空」，整份覆盖存档就把
+/// 唯一一份好会话冲掉了，之后罐里再读不到会话，就再也回不来了（2026-12-23 实测：
+/// 蚂蚁 MaaS 一直报「会话已过期」，而 Magpie 那边同一账号的会话一直有效）。
+pub fn merge_cookie_headers(jar: &str, stored: &str) -> String {
+    let jar_map: BTreeMap<String, String> = cookie_header_pairs(jar);
+    let stored_map: BTreeMap<String, String> = cookie_header_pairs(stored);
+    let mut out: BTreeMap<String, String> = stored_map;
+    for (name, value) in jar_map {
+        out.insert(name, value);
+    }
+    out.into_iter()
+        .map(|(n, v)| format!("{n}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Cookie 头拆成「名 → 值」。同名后者覆盖前者（罐里的那份是新的）。
+fn cookie_header_pairs(header: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for part in header.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once('=') {
+            Some((name, value)) => {
+                out.insert(name.trim().to_owned(), value.trim().to_owned());
+            }
+            None => {
+                out.insert(part.to_owned(), String::new());
+            }
+        }
+    }
+    out
+}
+
 /// 来源选择：共享罐优先，回退手抄/保管箱那份，都没有则 none。
 pub fn choose_cookie<'a>(jar: &'a str, stored: &'a str) -> (&'static str, &'a str) {
     if !jar.trim().is_empty() {
@@ -145,9 +184,13 @@ pub fn read_jar_cookie(app: &tauri::AppHandle, url: &str) -> Result<String, Stri
         .map_err(|e| format!("取共享罐 cookie 失败：{e}"))?;
     let jar = cookie_header(&pairs);
     if !jar.is_empty() {
-        save_archive_domain(url, &jar);
-        return Ok(jar);
+        // 存档按名合并：罐里新读到的覆盖存档里的，罐里没有的（会话 cookie 过期后
+        // 会被清掉）留住存档里那份——整份覆盖会把唯一一份好会话冲掉。
+        let merged = merge_cookie_headers(&jar, &load_archive_domain(url));
+        save_archive_domain(url, &merged);
+        return Ok(merged);
     }
+
     // 罐是空的＝没登录：不傻等，回落存档
     Ok(load_archive_domain(url))
 }
@@ -436,6 +479,31 @@ mod tests {
         assert_eq!(cookie_header(&pairs), "a=1; b=2");
         assert_eq!(cookie_header(&[]), "");
     }
+    /// **残缺的罐不许冲掉存档里的好会话**（2026-12-23 蚂蚁 MaaS 实测踩到）。
+    ///
+    /// 控制台的会话 cookie 过期后会被清掉，罐里却还留着 `jsh_t_c_e` 这类统计 cookie——
+    /// 罐于是「非空」，整份覆盖存档就把唯一一份 `authorization` 冲掉了，之后再也回不来。
+    #[test]
+    fn a_thin_jar_does_not_overwrite_a_good_session_in_the_archive() {
+        let jar = "jsh_t_c_e=abc; UM_distinctid=xyz";
+        let stored = "authorization=GOOD; jsh_t_c_e=old";
+        let merged = merge_cookie_headers(jar, stored);
+        // 罐里有的用罐里的，罐里没有的留住存档里的
+        assert!(merged.contains("authorization=GOOD"), "{merged}");
+        assert!(merged.contains("UM_distinctid=xyz"), "{merged}");
+        assert!(merged.contains("jsh_t_c_e=abc"), "同名取罐里的新值：{merged}");
+        assert!(!merged.contains("jsh_t_c_e=old"), "{merged}");
+    }
+
+    #[test]
+    fn merge_keeps_the_new_jar_value_for_the_same_name() {
+        let merged = merge_cookie_headers("authorization=NEW", "authorization=OLD; keep=1");
+        assert!(merged.contains("authorization=NEW"), "{merged}");
+        assert!(merged.contains("keep=1"), "{merged}");
+        assert!(!merged.contains("OLD"), "{merged}");
+    }
+
+
 
     #[test]
     fn domain_of_uses_host_not_path() {
