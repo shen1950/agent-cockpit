@@ -414,18 +414,19 @@ def read_lines(path: Path):
 # --------------------------------------------------------------------------
 
 TRAE_SOURCE = "trae-cn"
-TRAE_LABEL = "TraeWork CN"
+TRAE_LABEL = "TraeCN"
 
-DISPLAY_NAMES = {"dsh": "DeepSeek Harness", ".workbuddy-ai": "WorkBuddy AI", ".codebuddy": "CodeBuddy",
+DISPLAY_NAMES = {TRAE_SOURCE: TRAE_LABEL, ".catpaw": "妙手", ".meituan-catpaw": "妙手", ".qoder": "Qoder",
+                 "dsh": "DeepSeek Harness", ".workbuddy-ai": "WorkBuddy AI", ".codebuddy": "CodeBuddy",
                  ".qwenworkcn": "千问办公", "opencode": "OpenCode"}
 
 
 NAMED_CLAUDE = [
     (".qoder-cn", "Qoder CN"),
-    (".qoder", "Qoder 国际版"),
+    (".qoder", "Qoder"),
     (".claude", "Claude Code"),
-    (".catpaw", "CatPaw"),
-    (".meituan-catpaw", "美团 CatPaw"),
+    (".catpaw", "妙手"),
+    (".meituan-catpaw", "妙手"),
     (".openclaw", "OpenClaw"),
     (".workbuddy", "WorkBuddy"),
     (".qwenworkcn", "QwenWork CN"),
@@ -938,6 +939,9 @@ def desktop_signal(previous, rec, ts):
         first = questions[0] if isinstance(questions, list) and questions else {}
         question = (first.get("question") or first.get("title")) if isinstance(first, dict) else ""
         return ts, "choice", str(question or "有一个选项等你确认")[:240], str(call.get("id") or call.get("call_id") or call.get("callId") or "")
+    # WorkBuddy（国内版 / AI）新版收尾记录：acp-terminal-state 带 stopReason（实测 end_turn）。
+    if kind == "acp-terminal-state" and (rec.get("stopReason") or rec.get("stop_reason")):
+        return ts, "complete", "本轮已结束", ""
     if kind == "task_complete" or (message.get("role") == "assistant" and message.get("stop_reason") == "end_turn"):
         summary = rec.get("last_agent_message") or " ".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
         return ts, "complete", str(summary or "本轮已结束")[:240], ""
@@ -1790,6 +1794,138 @@ def project_name(p):
     return str(Path(str(p).rstrip("/\\")).name) or p
 
 
+# --------------------------------------------------------------------------
+# WorkBuddy 侧的「项目」与「会话名」覆盖层
+#
+# WorkBuddy 把一场对话「移动到另一个项目」时**不移动磁盘上的 jsonl**，只写
+# ~/.workbuddy/space-history/conversations/<会话id>.json 的 spaceIdHistory
+# （reason=migrate）和 spaces/<spaceId>.json 的 primaryFolderPath。
+# 会话名同理：客户端里显示的是 Agent 总结/用户改过的名字，存在
+# <用户目录>/sidebar-list-snapshot.json 的 items[].title，解析器从首条用户消息
+# 推出来的那个不是它。所以这两项必须每次刷新都按客户端自己的记录覆盖一遍，
+# 不能靠文件 mtime 增量（文件根本没变）。
+WB_SOURCES = (".workbuddy", ".workbuddy-ai")
+_WB_OVERLAY_TTL = 15.0
+_WB_OVERLAY_CACHE = {}
+# 侧边栏里 Agent 自动生成的占位名没有信息量，别拿它盖掉解析器推出来的标题。
+_WB_GENERIC_TITLE = re.compile(
+    r"^(你好|您好|嗨|hi|hello|hey|新对话|新的对话|新会话|未命名|无标题|untitled|new chat|"
+    r"测试|test|对话|继续|开始)$", re.I)
+
+
+def _wb_home(source: str) -> Path:
+    return HOME / (".workbuddy" if source == ".workbuddy" else ".workbuddy-ai")
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def wb_overlay(source: str):
+    """返回 ({会话id: 项目路径}, {会话id: 客户端会话名})，带短缓存。"""
+    home = _wb_home(source)
+    if not home.is_dir():
+        return {}, {}
+    now = time.time()
+    hit = _WB_OVERLAY_CACHE.get(source)
+    if hit and now - hit[0] < _WB_OVERLAY_TTL:
+        return hit[1], hit[2]
+
+    # spaceId -> 该空间的主目录
+    space_path = {}
+    sdir = home / "space-history" / "spaces"
+    if sdir.is_dir():
+        for f in sdir.glob("*.json"):
+            d = _read_json(f)
+            if not isinstance(d, dict):
+                continue
+            snaps = [s for s in (d.get("snapshots") or []) if isinstance(s, dict)]
+            if not snaps:
+                continue
+            last = max(snaps, key=lambda s: s.get("at") or 0)
+            p = str(last.get("primaryFolderPath") or "").strip()
+            if p:
+                space_path[str(d.get("spaceId") or f.stem)] = p
+
+    # 会话 -> 当前所属 space（取时间最新的一条，migrate 排在最后）
+    conv_space = {}
+    cdir = home / "space-history" / "conversations"
+    if cdir.is_dir():
+        for f in cdir.glob("*.json"):
+            d = _read_json(f)
+            if not isinstance(d, dict):
+                continue
+            hist = [s for s in (d.get("spaceIdHistory") or []) if isinstance(s, dict)]
+            if not hist:
+                continue
+            last = max(hist, key=lambda s: s.get("at") or 0)
+            cid = str(d.get("sessionId") or f.stem)
+            conv_space[cid] = str(last.get("spaceId") or "")
+
+    # 会话 -> 客户端里显示的名字；顺带记下侧边栏里的项目，用于没有迁移记录的会话
+    titles, snap_space = {}, {}
+    for f in home.glob("*/sidebar-list-snapshot.json"):
+        d = _read_json(f)
+        if not isinstance(d, dict):
+            continue
+        for it in d.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            cid = str(it.get("id") or "")
+            if not cid:
+                continue
+            t = str(it.get("title") or "").strip()
+            if t:
+                titles[cid] = t[:200]
+            sp = it.get("space")
+            if isinstance(sp, dict) and str(sp.get("name") or "").strip():
+                snap_space[cid] = str(sp["name"]).strip()
+
+    projects = {}
+    for cid, space_id in conv_space.items():
+        p = space_path.get(space_id)
+        if p:
+            projects[cid] = p
+    for cid, p in snap_space.items():
+        projects.setdefault(cid, p)
+
+    _WB_OVERLAY_CACHE[source] = (now, projects, titles)
+    return projects, titles
+
+
+def apply_wb_overlay(con):
+    """按 WorkBuddy 自己的记录覆盖索引里的 project / title。返回改动行数。"""
+    n = 0
+    for source in WB_SOURCES:
+        projects, titles = wb_overlay(source)
+        if not projects and not titles:
+            continue
+        prefix = source + "|"
+        rows = con.execute(
+            "select sid,title,project,project_name from session where source=?",
+            (source,)).fetchall()
+        for row in rows:
+            sid = row["sid"]
+            cid = sid[len(prefix):] if sid.startswith(prefix) else sid
+            cand = titles.get(cid)
+            if cand and len(cand) >= 6 and not _WB_GENERIC_TITLE.match(cand):
+                new_title = cand
+            else:
+                new_title = row["title"]
+            new_project = projects.get(cid) or row["project"]
+            new_name = project_name(new_project)
+            if (new_title, new_project, new_name) != (row["title"], row["project"], row["project_name"]):
+                con.execute(
+                    "update session set title=?,project=?,project_name=? where sid=?",
+                    (new_title, new_project, new_name, sid))
+                n += 1
+    return n
+
+
+
 def drop_session(con, sid):
     con.execute("delete from msg_fts where sid=?", (sid,))
     con.execute("delete from session where sid=?", (sid,))
@@ -1908,6 +2044,7 @@ def refresh(con, sources, force=False, log=None):
                     con.execute("delete from file where path=?", (r["path"],))
             con.execute("insert or replace into meta(k,v) values('last_refresh',?)",
                         (str(time.time()),))
+            apply_wb_overlay(con)
             con.execute("commit")
         except Exception:
             con.execute("rollback")
@@ -2075,6 +2212,8 @@ def trae_titles():
         user = item.get('user_id')
         if not isinstance(key,str) or not user or not isinstance(title, str) or not title.strip() or len(title)>200:
             return
+        if not re.fullmatch('[a-f0-9]{24}',key) or not re.fullmatch('[0-9]{1,32}',str(user)):
+            return
         if owners.setdefault(key,str(user)) != str(user):
             conflicts.add(key)
         names[key] = title.strip()
@@ -2089,11 +2228,24 @@ def trae_titles():
             try:
                 with p.open('rb') as f:
                     f.seek(max(0,p.stat().st_size-8_000_000))
-                    for m in pat.finditer(f.read(8_000_000)):
-                        try:
-                            record(dict(chat_session_id=m[1].decode(), user_id=m[2].decode(), title=json.loads(m[3])))
-                        except ValueError:
-                            pass
+                    for line in f.read(8_000_000).splitlines():
+                        if b'"chat_session_id"' not in line:
+                            continue
+                        # Same renderer event as the card's live status, independent of field order.
+                        _, marker, payload=line.partition(b'Handle event: session_updated ')
+                        if marker and len(payload)<=65536:
+                            try:
+                                event=json.loads(payload)
+                            except ValueError:
+                                event=None
+                            if isinstance(event,dict):
+                                record(event)
+                                continue
+                        for m in pat.finditer(line):
+                            try:
+                                record(dict(chat_session_id=m[1].decode(), user_id=m[2].decode(), title=json.loads(m[3])))
+                            except ValueError:
+                                pass
             except OSError:
                 continue
     except OSError:
@@ -2553,7 +2705,16 @@ def chat_targets(root, source):
             db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.15)
             try:
                 query=sql
-                if source!='.qwenworkcn' and 'deleted_at' not in {x[1] for x in db.execute('pragma table_info(chat_sessions)')}:
+                if source=='.qwenworkcn':
+                    # Deleted chats can leave their sub_chats intact. The notification
+                    # handler still accepts the URL but cannot navigate to that parent.
+                    columns={x[1] for x in db.execute('pragma table_info(chats)')}
+                    if columns:
+                        query=('select s.session_id,s.chat_id,s.id from sub_chats s '
+                               'join chats c on c.id=s.chat_id where s.session_id is not null')
+                        if 'deleted_at' in columns:
+                            query+=' and c.deleted_at is null'
+                elif 'deleted_at' not in {x[1] for x in db.execute('pragma table_info(chat_sessions)')}:
                     query='select session_id from chat_sessions'
                 for sid, *ids in db.execute(query):
                     if not sid or not all(ids):
@@ -2607,7 +2768,7 @@ $desktop.Document.Application.ShellExecute([string]$target.path,'','','open',1)
 """
 _APP_IDS = {'astudio':'cn.xfyun.acode', 'doubao':'Doubao.ChatApp'}
 _HISTORY_SCHEMES = {'dsh':'dsh', 'antigravity':'antigravity', 'raccoon':'raccoon-work',
-                    TRAE_SOURCE:'trae-cn','zcode':'zcode','opencode':'opencode'}
+                    TRAE_SOURCE:'trae-cn','zcode':'zcode','opencode':'opencode','.catpaw':'catpaw-app'}
 _WINDOW_LOCKS = {s:threading.Lock() for s in CLIENTS}
 _LAST_START = {}
 
@@ -2686,7 +2847,7 @@ def open_desktop(con,source,sid,op,url):
                 client=desktop_client(source)
                 if client:
                     break
-            if not client:
+            if not client and source!='astudio':
                 return {'error':'应用进程已在运行，但没有可识别的窗口。请从托盘恢复后再试'}
         if client is None:
             if time.monotonic()-_LAST_START.get(source,-60)<20:
@@ -2697,7 +2858,7 @@ def open_desktop(con,source,sid,op,url):
                 return {'ok':True,'level':'trae-ide','text':'已发送 IDE 历史链接，是否可用由 Trae 校验','copy':''}
             if op['kind']!='focus':
                 return {'ok':True,'level':op['level'],'text':OPEN_TEXT[op['level']],
-                        'copy':sid.partition('|')[2] if op['level']=='app' else ''}
+                        'copy':''}
             if op['level']=='locate':
                 return open_sidebar(con,source,sid,None)
             return history_hint(con,source,sid,'已请求启动应用')
@@ -2709,7 +2870,7 @@ def open_desktop(con,source,sid,op,url):
             client(url)
             return {'ok':True,'level':'chat','text':'已将会话链接交给原窗口','copy':''}
         message=client()
-        return {'ok':True,'level':'app','text':message,'copy':sid.partition('|')[2]}
+        return {'ok':True,'level':'app','text':message,'copy':''}
     finally:
         lock.release()
 
@@ -2742,8 +2903,103 @@ def foreground_client(u,w,still_owner):
     if not still_owner() or not u.IsWindowVisible(w):
         raise ValueError('窗口已关闭或隐藏，请从托盘恢复应用')
     if not u.SetForegroundWindow(w):
-        raise ValueError('系统未允许切换，请从任务栏选择原窗口')
+        # Windows may complete a foreground handoff asynchronously.
+        target = getattr(w, 'value', w)
+        for _ in range(6):
+            if u.GetForegroundWindow() == target and still_owner():
+                break
+            time.sleep(.05)
+        else:
+            # 前台锁超时极大（ForegroundLockTimeout 实测可达 0x7FFFFFFF）时，后台进程裸调
+            # SetForegroundWindow 必败；临时附加前台线程与目标线程输入队列再置前，结束后解除。
+            def handoff():
+                fg = u.GetForegroundWindow()
+                fg_hwnd = getattr(fg, 'value', fg)
+                fg_hwnd = fg_hwnd if isinstance(fg_hwnd, int) else 0
+                cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+                fg_tid = u.GetWindowThreadProcessId(wt.HWND(fg_hwnd), None) if fg_hwnd else 0
+                t_tid = u.GetWindowThreadProcessId(w, None)
+                attached = []
+                for tid in (fg_tid, t_tid):
+                    if (isinstance(tid, int) and tid and tid != cur_tid and tid not in attached
+                            and u.AttachThreadInput(cur_tid, tid, True)):
+                        attached.append(tid)
+                try:
+                    u.BringWindowToTop(w)
+                    u.SetForegroundWindow(w)
+                    u.SetActiveWindow(w)
+                finally:
+                    for tid in attached:
+                        u.AttachThreadInput(cur_tid, tid, False)
+            # 托盘恢复瞬间前台可能是弹层/任务栏，附加置前失败后重来一次（总 sleep 6+2=8）。
+            for _ in range(2):
+                handoff()
+                time.sleep(.1)
+                if u.GetForegroundWindow() == target and still_owner():
+                    break
+            else:
+                raise ValueError('窗口未到前台，已取消侧栏操作')
     return '已切回原窗口'
+
+
+def codex_shared_profiles(pids):
+    """Only the native client and Cockpit profiles pointing at this index's store qualify."""
+    ps=Path(os.environ.get('SystemRoot',''))/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    if not ps.is_absolute() or not ps.is_file():
+        return set()
+    # Return only PID and profile directory. No account files, credentials or environment.
+    script=r"""
+    $ErrorActionPreference='Stop'
+    [Console]::OutputEncoding=[Text.UTF8Encoding]::new()
+    $ids=[Console]::In.ReadToEnd() | ConvertFrom-Json
+    Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe' OR Name='Codex.exe'" | ForEach-Object {
+      if($ids -contains $_.ProcessId -and $_.CommandLine -and $_.CommandLine -notmatch '--type='){
+        $dir=''
+        if($_.CommandLine -match '--user-data-dir'){
+          if($_.CommandLine -notmatch '--user-data-dir[= ](?:"([^"]+)"|([^\s"]+))'){return}
+          $dir=$Matches[1]+$Matches[2]
+        }
+        @{pid=$_.ProcessId;dir=$dir} | ConvertTo-Json -Compress
+      }
+    }
+    """
+    valid=set()
+    try:
+        res=subprocess.run([str(ps),'-NoProfile','-NonInteractive','-Command',script],
+            input=json.dumps(sorted(pids)).encode(),capture_output=True,timeout=3,creationflags=subprocess.CREATE_NO_WINDOW)
+        if res.returncode:
+            return valid
+        for line in res.stdout.decode('utf-8-sig').splitlines():
+            record=json.loads(line)
+            directory=record['dir']
+            if directory:
+                profile=Path(directory)
+                runtime=Path(__file__).resolve().parent
+                base=runtime.parent if runtime.name=='agentfind-runtime' else HOME/'.agent-cockpit'
+                if not re.fullmatch(r'account-\d+-\d+',profile.name) or not profile.is_absolute():
+                    continue
+                try:
+                    if not profile.parent.samefile(base/'instances/codex-desktop'):
+                        continue
+                    home=base/'chatgpt-auth'/profile.name
+                    if not all((home/name).samefile(HOME/'.codex'/name) for name in ('sessions','archived_sessions')):
+                        continue
+                except OSError:
+                    continue
+            valid.add(record['pid'])
+    except (OSError,ValueError,KeyError,TypeError,subprocess.TimeoutExpired):
+        return set()
+    return valid
+
+
+def codex_window(u,found):
+    # EnumWindows is in desktop Z order. Prefer a restored main window over minimized/tray ones.
+    pids={row[1] for row in found.values()}
+    eligible=codex_shared_profiles(pids) if len(pids)>1 else pids
+    rows=[row for row in found.values() if row[1] in eligible]
+    if not rows:
+        raise ValueError('这些 Codex 窗口的共享会话目录未能核实')
+    return min(rows,key=lambda row: (not u.IsWindowVisible(wt.HWND(row[0])), bool(u.IsIconic(wt.HWND(row[0])))))
 
 
 def client_window(u,found):
@@ -2770,6 +3026,20 @@ def reserve_tray_wake(source,pid):
     if previous and previous[0]==pid and now-previous[1]<4:
         raise ValueError('已请求恢复窗口，请稍候')
     _LAST_WAKE[source]=(pid,now)
+
+
+def restore_raccoon_window(u, w):
+    """小浣熊隐藏到托盘时，只能用应用自身入口（second-instance）恢复主窗口。
+    绝不外部 SW_SHOW：实测强拉出来的是停在旧画面的死壳（PrintWindow 全黑、鼠标与 Invoke 均无效），
+    由应用自己恢复后再点击可正常切换会话。小浣熊不走 WM_COPYDATA，故不需要链接接收窗口。"""
+    if u.IsWindowVisible(w):
+        return True
+    launch_desktop('raccoon')
+    for _ in range(15):
+        time.sleep(.2)
+        if u.IsWindowVisible(w):
+            return True
+    return False
 
 
 def desktop_client(source):
@@ -2814,12 +3084,17 @@ def desktop_client(source):
         found[h] = (h, pid, path)
         return True
     u.EnumWindows(collect, 0)
-    chosen=client_window(u,found)
+    if source=='codex' and len(found)>1:
+        chosen=codex_window(u,found)
+    else:
+        chosen=client_window(u,found)
     if not chosen:
         return None
     hwnd,pid,path=chosen
     receiver = None
-    if source in ('codex', '.workbuddy', '.workbuddy-ai', '.qoder-cn', '.qoder', '.qwenworkcn', 'dsh', 'zcode'):
+    # 只有会走 URL/托盘唤醒投递的客户端才需要 Electron 链接接收窗口；小浣熊只做聚焦，
+    # 它的 Chrome_MessageWindow 可能不止一个，强制唯一会让跳转直接失败。
+    if source in ('codex', '.workbuddy', '.workbuddy-ai', '.qoder-cn', '.qoder', '.qwenworkcn', 'dsh', 'zcode', 'astudio', '.catpaw', 'opencode'):
         h = None
         for i in range(512):
             h = u.FindWindowExW(wt.HWND(-3), wt.HWND(h), 'Chrome_MessageWindow', None)
@@ -2836,8 +3111,13 @@ def desktop_client(source):
             raise ValueError('原窗口已关闭，请重新选择')
         w=wt.HWND(hwnd)
         # Harness 和 ZCode 的 second-instance 由应用自身恢复主窗口，无需伪造会话链接。
-        tray_wake = source in ('dsh','zcode') and not url and not u.IsWindowVisible(w)
+        tray_wake = source in ('dsh','zcode','astudio','.catpaw','opencode') and not url and not u.IsWindowVisible(w)
         if not url and not tray_wake:
+            # 小浣熊隐藏到托盘时绝不外部 SW_SHOW（会拉出死画面并诱发渲染器卡死）；让其自身托盘唤醒。
+            if source == 'raccoon' and not u.IsWindowVisible(w):
+                reserve_tray_wake(source,pid)
+                if not restore_raccoon_window(u,w):
+                    raise ValueError('小浣熊未恢复窗口，已停止操作')
             return foreground_client(u,w,still_owner)
         if not receiver or pid_for(receiver) != pid:
             raise ValueError('未找到原窗口的接收入口，请从托盘恢复应用')
@@ -3011,8 +3291,12 @@ try{
 def restore_trae(client):
     window_ready(ctypes.windll.user32,wt.HWND(client.hwnd))
     reserve_tray_wake(TRAE_SOURCE,client.pid)
-    if not run_window_helper(_TRAE_TRAY,dict(hwnd=client.hwnd,pid=client.pid),4):
-        return False
+    args=dict(hwnd=client.hwnd,pid=client.pid)
+    # 托盘图标弹出层/UIA 偶发瞬时退出（实测 0.16s 非零返回），隔 0.25s 重试一次。
+    if not run_window_helper(_TRAE_TRAY,args,7):
+        time.sleep(.25)
+        if not run_window_helper(_TRAE_TRAY,args,7):
+            return False
     for _ in range(14):
         if client.visible():
             return True
@@ -3085,13 +3369,71 @@ $root=Child-ByType $doc $ct::Group
 if(!$root){exit 3}
 $found=@()
 if($req.source -eq 'dsh'){
- $base=Child-ByType $root $ct::Group
- if(!$base){exit 3}
+ # Current Harness exposes the tree directly. Older layouts wrap the entire panel.
+ $base=$root
  $tree=Child-ByType $base $ct::Tree
+ if(!$tree){
+  $base=Child-ByType $root $ct::Group
+  if(!$base){exit 3}
+  $tree=Child-ByType $base $ct::Tree
+ }
  if(!$tree -or $tree.Current.ClassName -notmatch '_list\b'){exit 3}
  $pattern='^'+[regex]::Escape($title)+'(?:\s+(?:刚刚|\d+(?:秒|分钟|小时|天|个月|周|年)(?:前)?))?$'
- foreach($row in $tree.FindAll($one,$all)){
-  if($row.Current.ControlType -eq $ct::TreeItem -and $row.Current.ClassName -match '_sessionRow\b' -and (Read-Name $row) -cmatch $pattern){$found+=$row}
+ function Find-SessionRows {
+  foreach($row in $tree.FindAll($one,$all)){
+   if($row.Current.ControlType -eq $ct::TreeItem -and $row.Current.ClassName -match '_sessionRow\b' -and (Read-Name $row) -cmatch $pattern){$row}
+  }
+ }
+ $found=@(Find-SessionRows)
+ if(!$found.Count -and $req.project){
+  $inside=$false
+  $extra=@()
+  foreach($row in $tree.FindAll($one,$all)){
+   if($row.Current.ClassName -match '_projectRow\b'){$inside=(Read-Name $row) -ceq $req.project}
+   if($inside -and $row.Current.ControlType -eq $ct::Button -and $row.Current.ClassName -match '_sessionOverflowButton\b' -and (Read-Name $row) -match '^展开其余\s*\d+\s*个会话$'){$extra+=$row}
+  }
+  if($extra.Count -eq 1){
+   Check-Client
+   $extra[0].GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+   Start-Sleep -Milliseconds 280
+   Check-Client
+   $found=@(Find-SessionRows)
+  }
+ }
+ if(!$found.Count){
+  # Use only the workspace's own empty search control. No keyboard or clipboard input.
+  $search=@($base.FindAll($one,$all)|Where-Object {$_.Current.ClassName -match '_search\b'})
+  if($search.Count -ne 1){exit 4}
+  $field=Child-ByType $search[0] $ct::Edit
+  $toggle=Child-ByType $search[0] $ct::Button
+  if(!$field -or $field.Current.ClassName -notmatch '_searchInput\b' -or (Read-Name $toggle) -ne '搜索会话'){exit 4}
+  $inputValue=$field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+  $exp=$toggle.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+  if($inputValue.Current.Value -or $exp.Current.ExpandCollapseState -ne 'Collapsed'){exit 4}
+  Check-Client
+  $exp.Expand()
+  try{
+   Start-Sleep -Milliseconds 180
+   Check-Client
+   if(!$inputValue.Current.Value){
+    $inputValue.SetValue($title)
+    Start-Sleep -Milliseconds 450
+    Check-Client
+    $found=@(Find-SessionRows)
+    if($found.Count -eq 1 -and $inputValue.Current.Value -ceq $title){
+     $found[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+     Start-Sleep -Milliseconds 400
+    }
+   }
+  }finally{
+   if([ClientWindow]::Ready($h,$req.pid)){
+    if($inputValue.Current.Value -ceq $title){$inputValue.SetValue('')}
+    if(!$inputValue.Current.Value -and $exp.Current.ExpandCollapseState -eq 'Expanded'){$exp.Collapse()}
+   }
+  }
+  Check-Client
+  if($found.Count -eq 1 -and $top.Current.Name -ceq ($title+' — DeepSeek Harness')){exit 0}
+  exit 4
  }
 }elseif($req.source -eq 'zcode'){
  # ZCode renders an empty group before its main panel on some launches.
@@ -3121,9 +3463,13 @@ if($req.source -eq 'dsh'){
    }
   }
  }
+ # Pinned tasks and project tasks can be wrapped in separate scroll containers.
  $sections=@($side)
- foreach($el in $side.FindAll($one,$all)){
-  if($el.Current.ClassName -match 'group/purpose-section\b'){$sections+=$el}
+ for($i=0;$i -lt $sections.Count;$i++){
+  if($sections.Count -gt 48){exit 3}
+  foreach($el in $sections[$i].FindAll($one,$groups)){
+   if($el.Current.ClassName -match 'group/purpose-section\b|overflow-y-auto|scroll-area|flex (?:min-h-0 |flex-1 )?flex-col|space-y-|relative shrink-0'){$sections+=$el}
+  }
  }
  $count=0
  foreach($section in $sections){
@@ -3132,16 +3478,107 @@ if($req.source -eq 'dsh'){
    foreach($row in $list.FindAll($one,$all)){
     if(++$count -gt 100){exit 3}
     if($row.Current.ControlType -ne $ct::ListItem -or $row.Current.ClassName -notmatch '(?:^|\s)group/task-item(?:\s|$)'){continue}
-    if(!(Read-Name $row).StartsWith($title,[StringComparison]::Ordinal)){continue}
     $label=Child-ByType $row $ct::Text
     if($label -and $label.Current.Name -ceq $title){$found+=$row}
    }
   }
  }
+}elseif($req.source -in 'astudio','opencode','.catpaw','doubao'){
+ # Restrict traversal to the left navigation. No content document, editor or global text search.
+ $bounds=$doc.Current.BoundingRectangle
+ $edge=$bounds.Left+[Math]::Min($bounds.Width*.52,920.0)
+ $queue=[Collections.Queue]::new()
+ $queue.Enqueue(@($doc,0,''))
+ $seen=0
+ $route='/session/'+[regex]::Escape([string]$req.key)+'/?$'
+ function Read-Route($elem){
+  $pattern=$null
+  if($elem.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)){return $pattern.Current.Value}
+ }
+ function Is-Task($el,$parentClass){
+  $c=$el.Current
+  # Never invoke a link, even if its URL or its text contains a session identifier.
+  if($c.ControlType -notin $ct::Button,$ct::TreeItem,$ct::ListItem){return $false}
+  if($req.source -eq 'opencode'){
+   if($c.ControlType -ne $ct::Button -or $c.ClassName -notmatch '^flex h-10 min-w-0 w-full flex-1 shrink-0 cursor-default items-center '){return $false}
+   if($parentClass -notmatch '^group/session\s'){return $false}
+   return ($c.Name -ceq $title -or (Child-ByType $el $ct::Text).Current.Name -ceq $title)
+  }
+  if($req.source -eq 'astudio'){
+   if(($c.ClassName+' '+$parentClass) -notmatch 'thread-row|thread-item|group/thread'){return $false}
+  }elseif(($c.ClassName+' '+$parentClass) -notmatch '(?:session|chat|conversation|task)[-_]?(?:item|row|link|entry|title)'){return $false}
+  return ($c.Name -ceq $title -or ($c.Name.StartsWith($title+' ') -and (Child-ByType $el $ct::Text).Current.Name -ceq $title))
+ }
+ while($queue.Count){
+  $entry=$queue.Dequeue()
+  $parent=$entry[0]
+  if($entry[1] -gt 12){continue}
+  foreach($el in $parent.FindAll($one,$all)){
+   if(++$seen -gt 360){exit 4}
+   $c=$el.Current
+   # 小浣熊侧栏存在同名不可见副本（IsOffscreen=True），不剪枝会重复计数导致 $found.Count>1。
+   $b=$c.BoundingRectangle
+   if($b.Left -gt $edge -or $b.Right -lt $bounds.Left -or $b.Width -lt 2){continue}
+   if($b.Right -gt $edge -and $entry[1] -ge 2 -and $b.Left -gt $bounds.Left+12){continue}
+   if($b.Right -le $edge -and (Is-Task $el $entry[2])){
+    $found+=$el
+    $container=$entry[2]
+    continue
+   }
+   if(($c.ControlType -in $ct::Group,$ct::Pane,$ct::List,$ct::Tree,$ct::ListItem,$ct::Custom) -and
+      $c.ClassName -notmatch 'message-body|editor|composer|chat-content|markdown|titlebar'){
+    $context=$c.ClassName
+    if($entry[2] -match '^group/session\s|group/thread-row' -and !$context){$context=$entry[2]}
+    $queue.Enqueue(@($el,($entry[1]+1),$context))
+   }
+  }
+ }
+ if($found.Count -ne 1){exit 4}
+ $target=$found[0]
+ if(!$target.Current.IsEnabled){exit 4}
+ if($target.Current.IsOffscreen){
+  Check-Client
+  $target.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
+  Start-Sleep -Milliseconds 180
+ }
+ if($target.Current.IsOffscreen -or !(Is-Task $target $container)){exit 4}
+ $action=$null
+ Check-Client
+ if($target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$action)){
+  $action.Invoke()
+ }elseif($target.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$action)){
+  $action.Select()
+ }else{exit 4}
+ foreach($delay in 220,360,560){
+  Start-Sleep -Milliseconds $delay
+  Check-Client
+  $url=Read-Route $doc
+  $uri=$null
+  $absolute=$url -and [Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uri)
+  if($req.source -eq 'opencode' -and $absolute -and $uri.AbsolutePath -cmatch $route){exit 0}
+  if($req.source -eq 'astudio' -and $absolute -and $uri.AbsolutePath.Trim('/') -ceq $req.key){exit 0}
+  if($req.source -eq 'opencode' -and $absolute -and $uri.AbsolutePath -cmatch '/session/[^/]+/?$'){continue}
+  if($req.source -eq 'astudio' -and $absolute -and $uri.AbsolutePath -match '^/[a-f0-9-]{36}/?$'){continue}
+  if(!(Is-Task $target $container)){exit 4}
+  $aria=$null
+  if($ae::AriaPropertiesProperty){$aria=$target.GetCurrentPropertyValue($ae::AriaPropertiesProperty)}
+  if($aria -match '(?:^|;)current=(?:true|page)(?:;|$)'){exit 0}
+  $selection=$null
+  if($target.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selection) -and $selection.Current.IsSelected){exit 0}
+  if($req.source -ne 'opencode' -and $top.Current.Name -ceq $title){exit 0}
+ }
+ exit 6
 }else{exit 3}
 if($found.Count -ne 1){exit 4}
 $target=$found[0]
-if(!$target.Current.IsEnabled -or $target.Current.IsOffscreen){exit 4}
+if(!$target.Current.IsEnabled){exit 4}
+if($target.Current.IsOffscreen){
+ Check-Client
+ $target.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
+ Start-Sleep -Milliseconds 160
+ Check-Client
+ if($target.Current.IsOffscreen){exit 4}
+}
 if($req.source -eq 'dsh'){
  $item=$target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
  if(!$item.Current.IsSelected){
@@ -3285,8 +3722,9 @@ exit 0
 """
 
 
-# UIA and Windows OCR run in a short-lived helper. A timeout never triggers a second action.
-_SIDEBAR_CLIENTS = {TRAE_SOURCE,'zcode','dsh'}
+# Raccoon hides on blur. Do not invoke, scan or simulate clicks in its renderer.
+_TITLE_CLIENTS = {'astudio','opencode','.catpaw','doubao'}
+_SIDEBAR_CLIENTS = {TRAE_SOURCE,'zcode','dsh'} | _TITLE_CLIENTS
 
 
 def trae_active():
@@ -3373,8 +3811,30 @@ def remember_trae(client,active,title):
         pass
 
 
+def astudio_target(path,key):
+    # Desktop thread IDs differ from the IDs in the rollout. Only use an explicit resume cursor.
+    sessions=next((d for d in Path(path).parents if d.name=='sessions'),None)
+    if not sessions or not sessions.is_absolute() or sessions.parent.name!='acode-home-overlay':
+        return
+    state=sessions.parent.parent/'userdata/state.sqlite'
+    if not state.is_file():
+        return
+    db=sqlite3.connect(state.as_uri()+'?mode=ro',uri=True,timeout=.25)
+    try:
+        rows=db.execute(
+            "select t.thread_id,t.title from projection_threads t join provider_session_runtime r using(thread_id) "
+            "where t.archived_at is null and t.deleted_at is null and json_valid(r.resume_cursor_json) "
+            "and json_extract(r.resume_cursor_json,'$.threadId')=? "
+            "and not exists(select 1 from projection_threads b where b.thread_id<>t.thread_id "
+            "and b.title=t.title and b.archived_at is null and b.deleted_at is null) limit 2",(key,)).fetchall()
+        if len(rows)==1 and rows[0][1] not in ('新建任务','新对话'):
+            return rows[0]
+    finally:
+        db.close()
+
+
 def sidebar_target(con,source,sid):
-    row=con.execute('select src_file from session where sid=?',(sid,)).fetchone()
+    row=con.execute('select src_file,title from session where sid=?',(sid,)).fetchone()
     if not row:
         return
     raw=key=sid.partition('|')[2]
@@ -3399,13 +3859,61 @@ def sidebar_target(con,source,sid):
         if not record:
             return
         key,title=record
+    elif source=='astudio':
+        try:
+            record=astudio_target(row[0],key)
+        except (sqlite3.Error,OSError):
+            return
+        if not record:
+            return
+        key,title=record
+    elif source in _TITLE_CLIENTS:
+        title=(row[1] or '').strip()
+        if source=='opencode' and not re.fullmatch(r'ses_[a-zA-Z0-9]+',key):
+            return
+        if (len(title)<4 or title in ('Experts','(无标题)','新建任务') or
+              con.execute('select count(*) from session where source=? and trim(title)=?',
+                          (source,title)).fetchone()[0]!=1):
+            return
     else:
         return
     if title and 2<=len(title)<=200 and not any(ord(ch)<32 for ch in title):
         return key,title,source=='zcode' and key!=raw
 
 
+def zcode_activation(pid):
+    """Check the renderer subscription for this process only. Never trust a different instance."""
+    log=HOME/'.zcode/v2/logs'/(datetime.now().strftime('%Y-%m-%d')+'.log')
+    try:
+        with log.open('rb') as f:
+            offset=max(0,os.fstat(f.fileno()).st_size-512000)
+            f.seek(offset)
+            data=f.read(512000)
+        # A warm return reuses its subscription. The renderer logs only the
+        # lease acquisition. Require both the session and the conversation topic.
+        prefix=rb'\[pid:'+str(int(pid)).encode()+rb'\] \[renderer\] v4 '
+        pattern=prefix+rb'(?:conversation subscription activated[^\r\n]*?(sess_[a-f0-9-]{36})|session data lease acquired (\{[^\r\n]{1,2048}\}))'
+        for match in reversed(list(re.finditer(pattern,data))):
+            if match[1]:
+                return match[1].decode()
+            try:
+                item=json.loads(match[2])
+            except ValueError:
+                continue
+            key=item.get('sessionId')
+            if (item.get('event')=='v4.session_data.acquire' and item.get('status')=='completed'
+                    and item.get('openKind')=='keep_warm' and item.get('refCount')==1
+                    and isinstance(key,str) and re.fullmatch(r'sess_[a-f0-9-]{36}',key)
+                    and item.get('topic')=='conversation/'+key):
+                return key
+    except (OSError,ValueError):
+        pass
+    return None
+
+
 def locate_sidebar(client,source,target):
+    if source not in _SIDEBAR_CLIENTS:
+        return False
     key,title,parent=target
     if not client.ready():
         return False
@@ -3419,7 +3927,28 @@ def locate_sidebar(client,source,target):
             return window_title(client)==title and client.ready()
     args=dict(hwnd=client.hwnd,pid=client.pid,source=source,title=title)
     script=_SIDEBAR_CHECK+(_TRAE_SIDEBAR if source==TRAE_SOURCE else _TASK_SIDEBAR)
-    if not run_window_helper(script,args,6) or not client.ready():
+    args['key']=key
+    if source=='dsh':
+        args['project']=getattr(client,'workspace','')
+    previous=zcode_activation(client.pid) if source=='zcode' else None
+    selected=run_window_helper(script,args,7)
+    if source=='zcode':
+        # A sidebar click can navigate after the helper has exited, even if the
+        # user has switched focus. Only observe the original process from here.
+        for _ in range(14):
+            if not client.still_owner():
+                return False
+            event=zcode_activation(client.pid)
+            if selected and event is None and client.ready():
+                break  # Header matched on clients without a subscription log.
+            if event==key and (selected or previous not in (None,key)):
+                time.sleep(.15)
+                if client.still_owner() and zcode_activation(client.pid)==key:
+                    break
+            time.sleep(.2)
+        else:
+            return False
+    elif not selected or not client.ready():
         return False
     if source==TRAE_SOURCE:
         for _ in range(8):
@@ -3452,12 +3981,28 @@ def open_sidebar(con,source,sid,client):
                 if trae_active() and window_title(client).lower() not in ('','trae','trae cn'):
                     break
                 time.sleep(.25)
+    target=sidebar_target(con,source,sid)
+    # Keep the board in front for unmatched history entries. Never guess from a summary.
+    if not target and not client.ready() and source!='astudio':
+        return unmatched_history(source)
     if source==TRAE_SOURCE and not client.visible():
         if not restore_trae(client):
             return {'error':'Trae 托盘未恢复，已停止操作','unverified':True}
         time.sleep(.45)  # Let the restored sidebar settle before reading pixels.
     if not client.ready():
+        was_hidden=not client.visible()
         client()
+        if was_hidden:
+            for _ in range(20):
+                time.sleep(.15)
+                if client.visible():
+                    break
+                candidate=desktop_client(source)
+                if candidate and candidate.pid==client.pid and candidate.visible():
+                    client=candidate
+                    break
+            if client.visible() and not client.ready():
+                client()
     for _ in range(10):
         if client.ready():
             break
@@ -3468,12 +4013,26 @@ def open_sidebar(con,source,sid,client):
         active,title=trae_active(),window_title(client)
         time.sleep(.18)
         remember_trae(client,active,title)
-    target=sidebar_target(con,source,sid)
+        target=sidebar_target(con,source,sid)
+    if source=='dsh' and target:
+        row=con.execute('select project from session where sid=?',(sid,)).fetchone()
+        client.workspace=Path(row[0] or '').name
     if target and locate_sidebar(client,source,target):
         return {'ok':True,'level':'locate','verified':True,'copy':'',
                 'text':'已核对上级会话标题' if target[2] else
-                       ('已核对 Trae 会话 ID' if source==TRAE_SOURCE else '已核对客户端会话标题')}
-    return {'error':'未确认目标会话，已停止操作。请查看看板原文','unverified':True}
+                       ('已核对 Trae 会话 ID' if source==TRAE_SOURCE else
+                        '已核对 ZCode 会话' if source=='zcode' else '已核对客户端会话标题')}
+    if not target:
+        return unmatched_history(source)
+    return {'error':'侧栏没有选中可核实的会话「'+target[1][:60]+'」','unverified':True}
+
+
+def unmatched_history(source):
+    reason={TRAE_SOURCE:'这条记录只有摘要，缺少能与客户端核对的唯一任务标题',
+            'zcode':'该任务已归档、已移除或标题重复，无法唯一匹配',
+            '.catpaw':'未匹配到唯一的妙手桌面任务，SDK 记录可能没有对应窗口',
+            'astudio':'未匹配到唯一的 AStudio 桌面对话，标题生成记录可能没有独立窗口'}
+    return {'error':reason.get(source,'本地记录没有可唯一匹配的客户端标题'),'unverified':True}
 
 
 def history_hint(con,source,sid,message):
@@ -3493,7 +4052,7 @@ def history_hint(con,source,sid,message):
         if record:
             parent=record[0]!=key
             key,title=record
-    return {'ok':True,'level':'focus','text':message+'，请在应用内查找'+('上级会话' if parent else '会话'),
+    return {'ok':True,'level':'focus','unverified':True,'text':message+('，该子任务归入上级会话' if parent else '，未切换会话'),
             'hint':title or key,'resume_id':key,'copy':''}
 
 
@@ -3563,7 +4122,11 @@ def open_session(con, sid, expected=None, explicit_ide=False):
         except (OSError,ValueError) as error:
             return {'error':str(error)}
     op = opener_for(source, sid, refresh=True, terminal=expected=='terminal')
-    if expected=='locate' and op['kind']=='focus' and source in _SIDEBAR_CLIENTS:
+    # Cards send only the SID. Use the same allowlist as the board, including
+    # when the client was closed. A stale Raccoon button must never run UIA.
+    if source=='raccoon' and expected=='locate':
+        expected='focus'
+    if expected in (None,'locate') and op['kind']=='focus' and source in _SIDEBAR_CLIENTS:
         op=dict(op,level='locate')
     if expected=='hint' and op['kind']=='focus':
         return {'hint':history_hint(con,source,sid,'')['hint']}
@@ -3598,9 +4161,9 @@ def open_session(con, sid, expected=None, explicit_ide=False):
                 return {"error": "原始记录文件已经不在了"}
             return {"ok": True, "level": "file", "text": OPEN_TEXT["file"], "copy": ""}
         return {"ok": True, "level": op["level"], "text": OPEN_TEXT[op["level"]],
-                "copy": raw if op["level"] == "app" else ""}
+                "copy": ""}
     except (OSError, ValueError, sqlite3.Error) as e:
-        err = f"{type(e).__name__}: {e}"
+        err = str(e) if isinstance(e,ValueError) else '客户端或本地会话库暂时不可用'
     return {"error":err,"unverified":True} if expected=='locate' else {"error":err}
 
 
@@ -3677,7 +4240,7 @@ def overview(con):
                 continue
             seen.add(sid)
             c = counts.get(sid)
-            all_srcs.append({"source": sid, "label": rlabel,
+            all_srcs.append({"source": sid, "label": DISPLAY_NAMES.get(sid, rlabel),
                              "n": c["n"] if c else 0, "b": c["b"] if c else None})
         # 有数据的排前面，没数据的排后面；各自按数量/名称排
         all_srcs.sort(key=lambda s: (-s["n"], s["label"]))
@@ -4212,6 +4775,11 @@ table.tbl{width:100%;border-collapse:collapse;font-size:12.5px}
 .ex b:hover{border-color:var(--ink);color:var(--ink);background:#fff}
 .note{font-size:12.5px;color:var(--mute);margin-top:14px;border-top:1px dashed var(--line);padding-top:11px}
 .note em{font-style:normal;color:var(--red);font-weight:700}
+#jump-status:not([hidden]){display:flex;align-items:center;gap:12px;position:fixed;bottom:14px;right:16px;
+ max-width:min(470px,calc(100vw - 32px));padding:10px 12px;border-radius:10px;
+ color:var(--ink);background:var(--bg);border:1px solid var(--link);box-shadow:0 3px 16px #0002;z-index:62}
+#jump-message{overflow-wrap:anywhere;line-height:1.5;font-size:13px;max-height:28vh;overflow:auto}
+#jump-status button{flex:none}
 .toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%);background:var(--ink);
  color:#fff;padding:8px 16px;border-radius:6px;font-size:12px;opacity:0;transition:.2s;z-index:60}
 .toast.on{opacity:1}
@@ -4417,6 +4985,10 @@ html[data-theme=dark] #wordcloud{--wc-tone-1:#dfaa83;--wc-tone-2:#83bdcf;--wc-to
 <div id="out"></div>
 </div>
 <div id="mask" onclick="closeD()"></div><div id="drawer" role="dialog" aria-modal="true" aria-labelledby="detail-title" inert></div>
+<aside id="jump-status" role="status" aria-live="polite" hidden>
+ <span id="jump-message"></span>
+ <button class="ghost" type="button" onclick="$('jump-status').hidden=true">关闭</button>
+</aside>
 <div class="toast" id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -4498,32 +5070,48 @@ async function j(u){const r=await fetch(u);if(!r.ok)throw new Error(r.status);re
 // 按会话能力显示入口。命令行恢复只作为桌面客户端的可选操作。
 const LVL={chat:['跳回对话','发送当前会话链接到对应的桌面客户端'],
  locate:['定位会话','优先使用原窗口，未运行时自动启动。仅在侧栏找到唯一匹配并核对后报告成功'],
- focus:['打开应用','优先切回原窗口，未运行时自动启动。请在客户端内按标题查找会话'],
+ focus:['打开应用','切回原窗口或启动应用，不切换会话'],
  terminal:['命令行恢复','在新的终端窗口中恢复会话'],
- app:['打开应用','打开应用并复制会话 ID，供手动查找'],
+ app:['打开应用','此记录仅支持打开应用'],
  file:['定位文件','在资源管理器中选中原始记录']};
 async function jpost(u,body){
  const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json',
   'X-Requested-With':'agentfind'},body:JSON.stringify(body)});
  if(!r.ok)throw new Error(r.status);return r.json()}
+let jumpSequence=0;
+async function requestBoardFocus(){
+ if(window.parent===window||typeof MessageChannel==='undefined')return;
+ const channel=new MessageChannel();
+ try{
+  await new Promise(resolve=>{
+   const timeout=setTimeout(resolve,600);
+   channel.port1.onmessage=()=>{clearTimeout(timeout);resolve()};
+   window.parent.postMessage({type:'agentfind-focus'},'*',[channel.port2]);
+  });
+ }finally{channel.port1.close()}
+}
 async function jump(b){
- const t=b.dataset.sid, lv=b.dataset.lv||'file';
- const before=b.textContent;
+ const t=b.dataset.sid, lv=b.dataset.lv||'file', seq=++jumpSequence;
+ const before=b.textContent, panel=$('jump-status');
+ panel.hidden=true;
  b.disabled=true;
  if(lv==='locate')b.textContent='定位中…';
+ function report(message){
+  if(seq!==jumpSequence)return;
+  const item=ALL?.find(x=>x.sid===t);
+  $('jump-message').textContent=(item?item.label+' · '+sessionTitle(item).slice(0,42)+'。':'')+message;
+  panel.hidden=false;
+ }
  try{
+  if(['chat','locate','focus','app'].includes(lv))await requestBoardFocus();
+  if(seq!==jumpSequence)return;
   const r=await jpost('/api/open',{sid:t,level:lv,start:lv==='trae-ide'});
-  if(r.error){
-   if(r.unverified&&b.isConnected!==false&&!$('drawer').classList.contains('open'))await openS(t);
-   toast(r.error);return
+  if(seq!==jumpSequence)return;
+  if(r.error||r.unverified||['focus','app'].includes(lv)){
+   report(r.error||r.text||'未能核对目标会话');return
   }
-  if(r.hint){
-   toast(r.text+'「'+r.hint.slice(0,52)+(r.hint.length>52?'…':'')+'」');
-   return;
-  }
-  if(r.copy){try{await navigator.clipboard.writeText(r.copy)}catch(_){prompt('手动复制会话 ID：',r.copy);return}}
-  toast(r.text+(r.copy?'，会话 ID 已复制':''))
- }catch(e){toast('跳转请求失败了')}
+  toast(r.text)
+ }catch(e){report('会话服务未返回结果，无法确认是否切换成功')}
  finally{if(lv==='locate')b.textContent=before;setTimeout(()=>{b.disabled=false},1200)}
 }
 function fmt(ts){if(!ts)return '时间未知';const d=new Date(ts*1000),p=n=>String(n).padStart(2,'0');

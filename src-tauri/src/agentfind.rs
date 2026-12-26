@@ -235,6 +235,49 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// The foreground app can delegate focus to the local board on a user click.
+/// The iframe supplies neither a program nor a PID. Never start a service here.
+#[tauri::command]
+pub async fn agentfind_foreground(port: u16) -> bool {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(move || grant_board_focus(port))
+            .await.unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    { let _ = port; false }
+}
+
+#[cfg(windows)]
+fn grant_board_focus(port: u16) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    #[link(name = "user32")]
+    extern "system" { fn AllowSetForegroundWindow(pid: u32) -> i32; }
+
+    let default = std::env::var("AGENTFIND_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(8790);
+    if !candidate_ports(&data_home(), default).contains(&port) { return false; }
+    let http = ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
+        .timeout(Duration::from_millis(350)).build();
+    let Some(id) = http.get(&format!("http://127.0.0.1:{port}/api/agentfind"))
+        .call().ok().and_then(|r| r.into_json::<Value>().ok()) else { return false };
+    if id["service"] != "AgentFind" || id["script"] != script_fingerprint() { return false; }
+    let Some(pid) = id["pid"].as_u64().and_then(|v| u32::try_from(v).ok())
+        .filter(|&p| p != 0 && p != u32::MAX) else { return false };
+    let key = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[key]), true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet));
+    let Some(process) = sys.process(key) else { return false };
+    let Ok(script) = crate::registry::base_dir().join("agentfind-runtime/agentfind.py").canonicalize()
+        else { return false };
+    if !matches!(process.name().to_string_lossy().to_ascii_lowercase().as_str(),"pythonw.exe"|"python.exe")
+        || !process.cmd().windows(2).any(|args| args[1] == "--no-open"
+            && Path::new(&args[0]).canonicalize().is_ok_and(|path| path == script)) {
+        return false;
+    }
+    unsafe { AllowSetForegroundWindow(pid) != 0 }
+}
+
 #[tauri::command]
 pub async fn agentfind_port() -> Result<u16, String> {
     tauri::async_runtime::spawn_blocking(|| {

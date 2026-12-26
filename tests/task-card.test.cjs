@@ -1,58 +1,80 @@
-/* 任务卡片：AgentCockpit 只负责起/关原版独立卡片进程，界面不重写；数据规则用合成数据验证。 */
+/* 内置卡片与实时任务接口的离线回归 */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
-const standalone = path.resolve(root, '../projects/01-agent-tooling/task-notes');
 
-test('卡片本体与独立版逐字节一致，界面没有被重写', () => {
-  for (const name of ['widget.py', 'app.py']) {
-    const embedded = path.join(root, 'src-tauri/scripts/task-card', name);
-    assert.ok(fs.existsSync(embedded), `缺少内置卡片脚本 ${name}`);
-    const original = path.join(standalone, name);
-    if (fs.existsSync(original)) {
-      assert.deepEqual(
-        fs.readFileSync(embedded),
-        fs.readFileSync(original),
-        `${name} 必须与独立版完全一致`,
-      );
-    }
-  }
-  const widget = fs.readFileSync(path.join(root, 'src-tauri/scripts/task-card/widget.py'), 'utf8');
-  assert.match(widget, /import tkinter/);
-  assert.match(widget, /正在进行的任务/);
+test('便签墙弹窗在全局边距清零后仍按窗口居中', () => {
+  const css = fs.readFileSync(path.join(root, 'ui/settings-ui.css'), 'utf8');
+  const style = css.match(/#task-wall\s*\{([^}]+)\}/)[1];
+  assert.match(style, /position:\s*fixed;/);
+  assert.match(style, /inset:\s*0;/);
+  assert.match(style, /margin:\s*auto;/);
+  assert.match(style, /background:\s*var\(--bg-raised\)/);
 });
 
-test('驾驶舱只做起进程/关进程，不再自建卡片窗口', () => {
+test('便签墙卡片紧凑化并保持四列排布', () => {
+  const html = fs.readFileSync(path.join(root, 'src-tauri/scripts/task-card/index.html'), 'utf8');
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  assert.match(style, /\.notes\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(style, /\.note\s*\{[^}]*padding:\s*10px 11px 8px/);
+  assert.match(style, /\.text\s*\{[^}]*font-size:\s*12\.5px/);
+  assert.match(style, /-webkit-line-clamp:\s*3/);
+  assert.match(style, /\.act\s*\{[^}]*font-size:\s*11px/);
+  for (const width of ['860px', '640px', '460px']) assert.ok(style.includes('max-width:' + width), width);
+  assert.doesNotMatch(style, /column-width/);
+  assert.match(html, /function dayTitle\(day\) \{\s*if \(!\//);
+  assert.ok(html.includes("return ['未分组', '']"));
+});
+
+test('Esc 先关便签墙，保留底下的设置页和驾驶舱', () => {
+  const js = fs.readFileSync(path.join(root, 'ui/app.js'), 'utf8');
+  const end = js.indexOf('\n  });', js.indexOf('else escapeToTray()'));
+  const start = js.lastIndexOf("document.addEventListener('keydown'", end);
+  const wall = {open:true};
+  const S = {view:'settings'};
+  let handle, hidden = false;
+  require('node:vm').runInNewContext(js.slice(start, end + 6), {
+    document:{addEventListener:(_, fn) => { handle = fn; }},
+    $: id => id === 'task-wall' ? wall : {hidden:true},
+    S, render() {}, escapeToTray(){ hidden = true; }
+  });
+  handle({key:'Escape'});
+  assert.equal(S.view,'settings');
+  wall.open = false;
+  handle({key:'Escape'});
+  assert.equal(S.view,'agents');
+  wall.open = true;
+  handle({key:'Escape'});
+  assert.equal(hidden,false);
+});
+
+test('内置卡片只有一个来源，禁止按进程名强杀', () => {
   const rs = fs.readFileSync(path.join(root, 'src-tauri/src/task_card.rs'), 'utf8');
-  const main = fs.readFileSync(path.join(root, 'src-tauri/src/main.rs'), 'utf8');
-  const settings = fs.readFileSync(path.join(root, 'src-tauri/src/settings.rs'), 'utf8');
-
-  assert.match(rs, /include_str!\("\.\.\/scripts\/task-card\/widget\.py"\)/);
-  assert.match(rs, /include_str!\("\.\.\/scripts\/task-card\/app\.py"\)/);
-  assert.match(rs, /pythonw\.exe/);
-  assert.match(rs, /import tkinter/);
-  assert.match(rs, /LOCK_PORT: u16 = 8794/);
-  assert.match(rs, /pub fn show/);
-  assert.match(rs, /pub fn close/);
-  // 界面交给原版脚本：这里不该再出现 WebView 窗口或自绘布局
-  assert.doesNotMatch(rs, /WebviewWindowBuilder/);
-  assert.doesNotMatch(rs, /tasks\.html/);
-  assert.doesNotMatch(rs, /fn layout/);
-
-  assert.match(main, /mod task_card;/);
-  assert.match(main, /task_card::task_card,/);
-  assert.match(main, /"task_card", "任务卡片"/);
-  assert.match(main, /task_card_enabled\(\)/);
-  assert.match(settings, /"task_card": \{ "enabled": false \}/);
-
-  for (const name of ['tasks.html', 'tasks.css', 'tasks.js']) {
-    assert.equal(fs.existsSync(path.join(root, 'ui', name)), false, `${name} 应已删除`);
+  assert.doesNotMatch(rs, /taskkill|Win32_Process|projects\/01-agent-tooling/);
+  assert.match(rs, /task-card-state/);
+  const settings = fs.readFileSync(path.join(root, 'ui/settings-ui.js'), 'utf8');
+  for (const command of ['reset_size','sync_style']) {
+    assert.ok(rs.includes(command) && settings.includes(command));
   }
-  const companionJs = fs.readFileSync(path.join(root, 'ui/companion.js'), 'utf8');
-  assert.doesNotMatch(companionJs, /live_tasks/);
+  for (const label of ['卡片字体','卡片字号','卡片行间距','恢复默认文字']) assert.ok(settings.includes(label));
+  const wall = fs.readFileSync(path.join(root, 'src-tauri/scripts/task-card/index.html'), 'utf8');
+  assert.doesNotMatch(wall, /demoPayload|_blank/);
+  new Function(wall.split('<script>')[1].split('</script>')[0]);
+});
+
+test('实际卡片八向缩放、字体布局、尺寸恢复、贴边提示、刷新动画与任务操作', () => {
+  const out = spawnSync('python', ['-B', '-X', 'utf8', path.join(__dirname, 'task-card-refresh.py')], {encoding:'utf8'});
+  assert.equal(out.status, 0, out.stderr || out.stdout);
+  console.log(out.stdout);
+});
+
+test('卡片保留待验收任务，完成或忽略后可跨重启恢复', () => {
+  const out = spawnSync('python', ['-B', '-X', 'utf8', path.join(__dirname, 'task-card-retention.py')], {encoding:'utf8'});
+  assert.equal(out.status, 0, out.stderr || out.stdout);
+  console.log(out.stdout);
 });
 
 test('AgentFind live_tasks：同一场对话合并、重复文本去重、状态判定', () => {
@@ -94,8 +116,8 @@ test('AgentFind live_tasks：同一场对话合并、重复文本去重、状态
   assert.equal(data.waiting, 1);
   assert.equal(data.running, 2);
   const byAgent = Object.fromEntries(data.tasks.map(t => [t.agent, t]));
-  assert.match(byAgent['TraeWork CN'].text, /贴边隐藏/);
-  assert.equal(byAgent['TraeWork CN'].sid, 'trae-cn|m2');
+  assert.match(byAgent['TraeCN'].text, /贴边隐藏/);
+  assert.equal(byAgent['TraeCN'].sid, 'trae-cn|m2');
   assert.equal(byAgent['Codex'].sid, 'codex|b');
   assert.equal(byAgent['WorkBuddy'].status, 'waiting');
   for (const task of data.tasks) {

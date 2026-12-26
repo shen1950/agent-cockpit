@@ -36,6 +36,151 @@ class Board(unittest.TestCase):
         self.db.execute('insert into session values(?,?,?,?,?)', (sid, source, '', path, 'Test history'))
         return sid
 
+    def test_shared_codex_prefers_visible_then_z_order(self):
+        user=Mock()
+        user.IsWindowVisible.side_effect=lambda h:h.value!=3
+        user.IsIconic.side_effect=lambda h:h.value==1
+        found={i:(i,100+i,'app') for i in [3,1,2,4]}
+        with patch.object(af,'codex_shared_profiles',return_value={101,102,103,104}) as shared:
+            self.assertEqual(af.codex_window(user,found),found[2])
+            shared.return_value={101,103}
+            self.assertEqual(af.codex_window(user,found),found[1])
+            shared.return_value=set()
+            with self.assertRaises(ValueError):
+                af.codex_window(user,found)
+
+    def test_board_labels_and_all_locator_actions(self):
+        for source,label in (('.catpaw','妙手'),('trae-cn','TraeCN'),('.qoder','Qoder'),('dsh','DeepSeek Harness')):
+            self.assertEqual(af.display_label({'source':source,'label':'stale'}),label)
+        for source in ('raccoon','astudio','opencode','.catpaw','doubao','trae-cn','zcode','dsh'):
+            sid=self.add(source)
+            data=af.with_trae_fields(dict(source=source,open_level=af.opener_for(source,sid)['level'],
+                sid=sid,src_file='',title='Test'))
+            self.assertEqual(data['open_level'],'focus' if source=='raccoon' else 'locate',source)
+
+    def test_card_and_board_use_same_sidebar_policy(self):
+        with patch.object(af,'open_sidebar',return_value={'ok':True,'verified':True}) as locate:
+            self.client.return_value=Mock()
+            for src in ['zcode','dsh','astudio','opencode','doubao','.catpaw','trae-cn']:
+                sid=self.add(src)
+                for level in (None,'locate'):
+                    with self.subTest(source=src, level=level):
+                        locate.reset_mock()
+                        self.assertTrue(af.open_session(self.db,sid,level)['verified'])
+                        locate.assert_called_once_with(self.db,src,sid,self.client.return_value)
+
+    def test_raccoon_never_clicks_even_for_stale_board(self):
+        sid=self.add('raccoon')
+        self.client.return_value=Mock(return_value='已切回原窗口')
+        with patch.object(af,'open_sidebar',side_effect=AssertionError('unsafe sidebar')), \
+                patch.object(af,'run_window_helper',side_effect=AssertionError('no mouse or UIA')):
+            for level in (None,'focus','locate'):
+                result=af.open_session(self.db,sid,level)
+                self.assertEqual(result['level'],'focus')
+                self.assertTrue(result['unverified'])
+                self.assertFalse(af.locate_sidebar(self.client.return_value,'raccoon',(UUID,'A',False)))
+
+    def test_trae_status_event_title_does_not_depend_on_json_order(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(af.os.environ,APPDATA=tmp), \
+                patch.object(af,'_TRAE_TITLES',(0,{},{})), patch.object(af,'trae_observed',return_value={}):
+            folder=Path(tmp)/'Trae CN/logs/1/window1'
+            folder.mkdir(parents=True)
+            key='a'*24
+            event=dict(status=3,title='两天的同一个项目',user_id='42',chat_session_id=key)
+            (folder/'renderer.log').write_text('Handle event: session_updated '+af.json.dumps(event),encoding='utf8')
+            self.assertEqual(af.trae_titles().get(key),event['title'])
+            self.assertEqual(af._TRAE_TITLES[2][key],'42')
+
+    def test_no_automatic_copy_or_misleading_selection(self):
+        for src in ('.catpaw','doubao'):
+            sid=self.add(src)
+            self.assertEqual(af.sidebar_target(self.db,src,sid),(UUID,'Test history',False))
+            self.add(src,'other')
+            self.assertIsNone(af.sidebar_target(self.db,src,sid))
+        self.client.return_value=Mock(side_effect=ValueError('窗口已关闭'))
+        self.assertEqual(af.open_session(self.db,sid,'focus')['error'],'窗口已关闭')
+
+    def test_astudio_projection_and_hidden_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp)
+            (base/'userdata').mkdir()
+            path=base/'acode-home-overlay/sessions/2026/12/06/file.jsonl'
+            d=sqlite3.connect(base/'userdata/state.sqlite')
+            d.executescript("""
+                create table provider_session_runtime(thread_id,resume_cursor_json);
+                create table projection_threads(thread_id,title,deleted_at,archived_at);
+                insert into provider_session_runtime values('native','{"threadId":"rollout"}');
+                insert into projection_threads values('native','真实的桌面标题',null,null);
+            """)
+            d.close()
+            sid=self.add('astudio','rollout',str(path))
+            self.assertEqual(af.sidebar_target(self.db,'astudio',sid),('native','真实的桌面标题',False))
+            self.assertIsNone(af.astudio_target(path,'wrong'))
+            hidden=self.client.return_value=Mock(pid=6)
+            hidden.ready.side_effect=[False,True,True,True]
+            hidden.visible.side_effect=[False,True,True]
+            with patch.object(af,'locate_sidebar',return_value=True),patch.object(af.time,'sleep'):
+                self.assertTrue(af.open_session(self.db,sid,'locate')['verified'])
+                hidden.assert_called_once_with()
+
+    def test_astudio_without_window_uses_own_activation_once(self):
+        sid=self.add('astudio')
+        self.running.return_value=True
+        with patch.object(af,'launch_desktop') as launch,patch.object(af.time,'sleep'):
+            for _ in range(2):
+                self.assertIn('error',af.open_session(self.db,sid,'locate'))
+            launch.assert_called_once_with('astudio',None)
+
+    def test_zcode_activation_uses_correct_pid_and_last_record(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(af,'HOME',Path(tmp)):
+            folder=Path(tmp)/'.zcode/v2/logs'
+            folder.mkdir(parents=True)
+            log=folder/(af.datetime.now().strftime('%Y-%m-%d')+'.log')
+            def line(pid,c):
+                return f'[pid:{pid}] [renderer] v4 conversation subscription activated sess_{c*36}\\n'
+            log.write_text(line(25,'a')+line(25,'b')+line(125,'c'),encoding='utf8')
+            self.assertEqual(af.zcode_activation(25),'sess_'+'b'*36)
+            self.assertIsNone(af.zcode_activation(12))
+
+    def test_zcode_cached_return_uses_latest_completed_lease(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp,patch.object(af,'HOME',Path(tmp)):
+            folder=Path(tmp)/'.zcode/v2/logs'
+            folder.mkdir(parents=True)
+            log=folder/(af.datetime.now().strftime('%Y-%m-%d')+'.log')
+            def lease(pid,ch,topic):
+                return f'[pid:{pid}] [renderer] v4 session data lease acquired '+json.dumps({
+                    'event':'v4.session_data.acquire','status':'completed','refCount':1,
+                    'openKind':'keep_warm','sessionId':'sess_'+ch*36,'topic':'conversation/sess_'+topic*36})+'\n'
+            log.write_text('[pid:25] [renderer] v4 conversation subscription activated sess_'+'a'*36+'\n'
+                           +lease(25,'b','b')+lease(25,'c','d')+lease(33,'d','d'))
+            self.assertEqual(af.zcode_activation(25),'sess_'+'b'*36)
+
+    def test_zcode_does_not_accept_foreign_id_after_matching_title(self):
+        client=Mock(pid=25,hwnd=32)
+        with patch.object(af,'window_ready'),patch.object(af.ctypes,'windll',create=True), \
+                patch.object(af,'run_window_helper',return_value=True),patch.object(af.time,'sleep'), \
+                patch.object(af,'zcode_activation',return_value='sess_wrong'):
+            self.assertFalse(af.locate_sidebar(client,'zcode',('sess_right','唯一名称',False)))
+
+    def test_zcode_delayed_subscription_after_focus_loss_never_clicks_twice(self):
+        client=Mock(pid=25,hwnd=32)
+        client.ready.side_effect=[True,False]
+        with patch.object(af,'window_ready'),patch.object(af.ctypes,'windll',create=True), \
+                patch.object(af,'run_window_helper',return_value=False) as helper,patch.object(af.time,'sleep'), \
+                patch.object(af,'zcode_activation',side_effect=['old','old','old','new','new']):
+            self.assertTrue(af.locate_sidebar(client,'zcode',('new','唯一名称',False)))
+            helper.assert_called_once()
+
+    def test_zcode_failed_action_does_not_reuse_old_subscription(self):
+        for prior,current,owns in [('new','new',True),(None,'new',True),('old','new',False)]:
+            client=Mock(pid=25,hwnd=32)
+            client.still_owner.return_value=owns
+            with patch.object(af,'window_ready'),patch.object(af.ctypes,'windll',create=True), \
+                    patch.object(af,'run_window_helper',return_value=False),patch.object(af.time,'sleep'), \
+                    patch.object(af,'zcode_activation',side_effect=[prior]+[current]*30):
+                self.assertFalse(af.locate_sidebar(client,'zcode',('new','唯一名称',False)))
+
     def test_no_duplicate_codex_window(self):
         with patch.object(af,'launch_desktop') as launch, patch.object(
                 af,'route_data',return_value={'codex':'codex://threads/{sid}'}):
@@ -286,7 +431,7 @@ if($req.source -eq 'dsh'){
 }
 $gap=Node $ct::Group '' ''
 $root=Node $ct::Group 'zcode-startup-ready' '' @($gap,$base)
-if($req.source -eq 'dsh'){$root.Kids=@($base)}
+if($req.source -eq 'dsh'){$root.Kids=@($gap,$tree)}
 function Read-Name($element){$element.Current.Name}
 
 $side=$null
@@ -368,6 +513,29 @@ $side=$null
                 client.assert_called_once_with(link + UUID)
                 start.assert_not_called()
         self.assertEqual(af.opener_for('.workbuddy-ai', '.workbuddy-ai|trae-pin-abc')['level'], 'file')
+
+    def test_qwen_requires_live_parent_when_chats_table_exists(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d) / 'QwenWorkCN/data'
+            folder.mkdir(parents=True)
+            db = sqlite3.connect(folder / 'agents.db')
+            try:
+                db.executescript("""
+                    create table sub_chats(session_id,chat_id,id);
+                    create table chats(id,deleted_at);
+                    insert into chats values('active',null),('gone',1790000000);
+                    insert into sub_chats values('keep','active','a'),('removed','gone','b'),
+                       ('orphan','unknown','c'),('keep','gone','d');
+                """)
+                targets = af.chat_targets(Path(d), '.qwenworkcn')
+                self.assertEqual(targets, {'keep': ('active','a')})
+                with patch.object(af,'route_data',return_value=targets), patch.object(af,'open_desktop') as send:
+                    for raw in ('removed','orphan'):
+                        sid = self.add('.qwenworkcn',raw)
+                        self.assertIn('error',af.open_session(self.db,sid,'chat'))
+                    send.assert_not_called()
+            finally:
+                db.close()
 
     def test_ambiguous_and_missing(self):
         with tempfile.TemporaryDirectory() as d:

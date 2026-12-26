@@ -47,6 +47,13 @@ const cockpitSessions = (() => {
   window.addEventListener('message', event => {
     const frame = $('sessions-frame'), data = event.data;
     if (!frame?.src || event.source !== frame.contentWindow || event.origin !== new URL(frame.src).origin) return;
+    if (data?.type === 'agentfind-focus') {
+      const reply = event.ports?.[0];
+      if (!reply || frame.hidden || S.view !== 'sessions') return;
+      const port = Number(new URL(frame.src).port);
+      invoke('agentfind_foreground', {port}).then(ok => reply.postMessage(ok), () => reply.postMessage(false));
+      return;
+    }
     if (data?.type !== 'cockpit-wordcloud-usage' || !validDay(data.from) || !validDay(data.to)) return;
     // An Agent can span several conversation sources (ChatGPT is codex-desktop
     // plus codex). Carry the whole app list back so the scope does not widen

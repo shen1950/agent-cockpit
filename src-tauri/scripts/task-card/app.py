@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""任务便签 · 任务清单自动生成器（独立本地小应用，零第三方依赖）。
+"""任务便签 · AgentCockpit 内置任务清单。
 
 只读本机两个数据源，自动抽取「我发出的任务」：
   1. AgentFind 会话索引  ~/.agentfind/index.sqlite
@@ -10,32 +10,32 @@
      - dispatches 表（子 Agent 派工记录）
      - notes 表 kind='dispatch'（派工型记忆）
 
-用户的勾选/忽略/置顶/手动便签保存在本目录 data/state.json，不写任何源库。
+任务卡片的本地快照、勾选/忽略/置顶/手动便签保存在本目录 data/state.json，不写任何源库。
 服务只监听 127.0.0.1。
 """
 from __future__ import annotations
 
-import argparse
 import difflib
 import hashlib
 import json
 import os
 import re
-import socket
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-import webbrowser
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 HERE = Path(__file__).resolve().parent
 HOME = Path.home()
+CODEX_HOME = HOME / ".codex"
 AGENTFIND_DB = HOME / ".agentfind" / "index.sqlite"
 AGENTFIND_PORT_FILE = HOME / ".agentfind" / "running.port"
 AGENTHUB_DB = HOME / ".agenthub" / "memory.sqlite"
@@ -44,9 +44,12 @@ INDEX_HTML = HERE / "index.html"
 
 MAX_WINDOW_DAYS = 90
 MAX_FOLLOWUPS = 4
+MAX_HISTORY = 20
+HISTORY_TEXT_LIMIT = 240
 TEXT_LIMIT = 600
 CACHE_TTL = 20.0
-DEFAULT_PORT = 8793
+# 卡片 ID 改为按会话稳定后，老 state.json 里的同会话多卡需要归并一次。
+CARD_SCHEMA_VERSION = 2
 
 # ---------------------------------------------------------------- 文本清洗
 
@@ -123,14 +126,23 @@ AGENT_LABELS = {
     "qoder": "Qoder",
     "zcode": "ZCode",
     "workbuddy": "WorkBuddy",
-    "trae-cn": "TraeWork CN",
+    "trae-cn": "TraeCN",
+    "catpaw": "妙手",
+    "meituan-catpaw": "妙手",
     "qwenworkcn": "QwenWork",
-    "dsh": "DSH",
+    "dsh": "DeepSeek Harness",
     "antigravity": "Antigravity",
     "raccoon": "商汤小浣熊",
     "codebuddy": "CodeBuddy",
     "user": "我",
 }
+
+
+def session_label(sid, fallback):
+    source = (sid or "").partition("|")[0].lstrip(".")
+    if source in ("trae-cn", "catpaw", "meituan-catpaw", "qoder", "dsh"):
+        return AGENT_LABELS[source]
+    return fallback
 
 
 def clean_text(raw: str) -> str:
@@ -232,6 +244,37 @@ def _make_id(source: str, key: str, text: str) -> str:
     return prefix + ":" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
+def _card_id(sid: str) -> str:
+    """卡片 ID 只跟会话走。以前把最新指令文本混进 ID，会话每换一条指令就多一张卡。"""
+    return "s:" + hashlib.sha1((sid or "").encode("utf-8")).hexdigest()[:12]
+
+
+def _history_item(text: str, ts: float) -> dict:
+    t = (text or "").strip()
+    if len(t) > HISTORY_TEXT_LIMIT:
+        t = t[:HISTORY_TEXT_LIMIT].rstrip() + "…"
+    return {"text": t, "ts": float(ts or 0)}
+
+
+def _merge_history(*groups) -> list:
+    """合并多组历史提问，按时间正序，文本近似去重。"""
+    out = []
+    for group in groups:
+        for item in group or []:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            if any(similar(text, x["text"]) for x in out):
+                continue
+            out.append(_history_item(text, item.get("ts") or 0))
+    out.sort(key=lambda x: x["ts"])
+    if len(out) > MAX_HISTORY:
+        out = out[-MAX_HISTORY:]
+    return out
+
+
 def _make_task(source, kind, text, ts, agent, agent_id, project, status, sid="", title="", key=""):
     ts = float(ts or 0)
     return {
@@ -268,24 +311,154 @@ LIVE_RECENT_MAX_AGE = 15 * 60
 
 
 def _live_status(signal, ended: float, last_ts: float, now: float) -> str:
-    """此刻是否算「进行中」：等你回复 / 进行中 / 空（不算）。"""
+    """时间只改变活动标签。停止活动不等同于用户已经验收。"""
     if signal:
         kind, ts = signal
+        if kind == "complete" and ts >= last_ts:
+            return "review"
         if kind == "choice" and ts >= now - LIVE_WAITING_MAX_AGE:
             return "waiting"
         if kind == "running" and ts >= now - LIVE_RUNNING_MAX_AGE:
-            return "running"
+            # running 信号可能是残留（如 WorkBuddy 旧解析没认出收尾）：若 ended/last_ts
+            # 明显晚于信号且已静默超过 15 分钟，说明早停了，不能靠信号把卡片挂 2 小时。
+            last_activity = max(float(ended or 0), float(last_ts or 0))
+            if not (last_activity > ts and last_activity < now - LIVE_RECENT_MAX_AGE):
+                return "running"
     if ended and ended >= now - LIVE_RECENT_MAX_AGE:
         return "running"
     if last_ts and last_ts >= now - LIVE_RECENT_MAX_AGE:
         return "running"
-    return ""
+    return "review"
+
+
+TRAE_CN_ROOT = Path(os.environ.get("APPDATA") or str(HOME / "AppData/Roaming")) / "Trae CN"
+_TRAE_STATUS_TTL = 4.0
+_TRAE_STATUS_CACHE = {"at": 0.0, "data": {}}
+_TRAE_MEM_RE = re.compile(r"session_memory_([0-9a-f]{24})\.jsonl$")
+
+
+def _trae_statuses():
+    """Trae 摘要只在回合结束落盘，运行中会话的 ended 会停在几小时前。
+    改读客户端实时 renderer.log 事件和 state.vscdb 会话快照：
+    status=3 运行中，8 等待用户确认（waiting_confirm，卡片显示「等你回复」），
+    4/5/6 已停止、完成或失败；按日志先后覆盖，忽略无 status 的未读标记。
+    收尾 status=5 的 payload.updated_at 会退回本轮开始时间，且 state.vscdb 快照实测会残留
+    status=3，所以以日志行序和 done finalized stream 为准，快照仅在明显更新时才覆盖。"""
+    now = time.time()
+    if _TRAE_STATUS_CACHE["at"] and now - _TRAE_STATUS_CACHE["at"] < _TRAE_STATUS_TTL:
+        return _TRAE_STATUS_CACHE["data"]
+    best = {}
+
+    def valid(key, st, ms):
+        return (isinstance(key, str) and bool(re.fullmatch(r"[0-9a-f]{24}", key))
+                and isinstance(st, int) and not isinstance(st, bool)
+                and isinstance(ms, (int, float)) and ms > 0)
+
+    def line_epoch(line):
+        try:
+            return datetime.fromisoformat(line.split(" ", 1)[0]).timestamp()
+        except (ValueError, TypeError):
+            return 0.0
+
+    root = TRAE_CN_ROOT
+    try:
+        logs = []
+        for p in (root / "logs").glob("*/window*/renderer*.log"):
+            try:
+                logs.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+        marker = "Handle event: session_updated "
+        done_marker = "done finalized stream "
+        # 旧日志在前、新日志在后，同文件按行序：后出现的状态事件直接覆盖先出现的。
+        for _, path in sorted(logs, key=lambda x: x[0])[-4:]:
+            try:
+                with path.open("rb") as fp:
+                    fp.seek(max(0, path.stat().st_size - 3_000_000))
+                    data = fp.read(3_000_000).decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in data.splitlines():
+                pos = line.find(marker)
+                if pos >= 0 and '"chat_session_id"' in line:
+                    try:
+                        ev = json.loads(line[pos + len(marker):])
+                    except ValueError:
+                        ev = None
+                    if isinstance(ev, dict):
+                        key, st, ms = ev.get("chat_session_id"), ev.get("status"), ev.get("updated_at")
+                        if valid(key, st, ms):
+                            best[key] = (st, max(float(ms) / 1000.0, line_epoch(line)))
+                    continue
+                pos = line.find(done_marker)
+                if pos >= 0:
+                    try:
+                        ev = json.loads(line[pos + len(done_marker):])
+                    except ValueError:
+                        continue
+                    key = ev.get("sessionId") if isinstance(ev, dict) else None
+                    # 流式回合结束（完成/失败/停止）即不再运行；之后若开新回合，后续 status=3 会再覆盖。
+                    if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{24}", key):
+                        best[key] = (5, max(line_epoch(line), 1.0))
+    except OSError:
+        pass
+    db_path = root / "User/globalStorage/state.vscdb"
+    try:
+        if db_path.is_file():
+            con = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=.3)
+            try:
+                for (raw,) in con.execute("select value from ItemTable where key like 'solo-lite-mode-state-map-%'"):
+                    try:
+                        for mode in json.loads(raw).values():
+                            s = (mode or {}).get("session") or {}
+                            key, st, ms = s.get("sessionId"), s.get("status"), s.get("updateAt")
+                            # 快照可能滞后（实测已结束后仍残留 status=3），仅当比日志事件新 1 秒以上才采信。
+                            if valid(key, st, ms) and (key not in best or ms / 1000.0 > best[key][1] + 1.0):
+                                best[key] = (st, float(ms) / 1000.0)
+                    except (ValueError, AttributeError):
+                        continue
+            finally:
+                con.close()
+    except (OSError, sqlite3.Error):
+        pass
+    _TRAE_STATUS_CACHE["at"] = now
+    _TRAE_STATUS_CACHE["data"] = best
+    return best
+
+
+def _codex_internal():
+    """只用显式的子会话关系判断，不按相同标题或文本猜测。"""
+    ids = set()
+    for path in CODEX_HOME.glob("state_[0-9]*.sqlite"):
+        try:
+            con = sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25)
+        except (sqlite3.Error, ValueError):
+            continue
+        try:
+            for sql in (
+                "select child_thread_id from thread_spawn_edges where parent_thread_id <> ''",
+                "select id from threads where thread_source in ('subagent','guardian_review')",
+                "select id from threads where attached_thread_parent_id <> ''",
+                "select id from threads where json_valid(source) and json_type(source,'$.subagent')='object'",
+            ):
+                try:
+                    ids.update("codex|"+row[0] for row in con.execute(sql) if isinstance(row[0],str))
+                except sqlite3.Error:
+                    continue  # 不同版本的表结构可能缺少某一列
+        finally:
+            con.close()
+    return ids
+
+
+def _boundary(text):
+    return (text or "").strip().lower().startswith("side conversation boundary.")
 
 
 def _extract_agentfind(cutoff: float, now: float):
     tasks = []
     live = []
     info = {"id": "agentfind", "label": "AgentFind 会话索引", "ok": False, "count": 0, "note": ""}
+    internal = info["_internal"] = _codex_internal()
     if not AGENTFIND_DB.exists():
         info["note"] = f"未找到索引文件 {AGENTFIND_DB}"
         return tasks, info, live
@@ -301,7 +474,10 @@ def _extract_agentfind(cutoff: float, now: float):
             "where auto=0 and coalesce(ended, started) >= ? order by coalesce(ended, started) desc",
             (cutoff,),
         ):
-            sessions[r["sid"]] = r
+            if r["source"] == "codex" and _boundary(r["title"]):
+                internal.add(r["sid"])
+            if r["sid"] not in internal:
+                sessions[r["sid"]] = r
         signals = {}
         try:
             for r in con.execute("select sid, ts, kind from desktop_signal"):
@@ -318,14 +494,24 @@ def _extract_agentfind(cutoff: float, now: float):
             if sid not in sessions:
                 continue
             t = clean_text((r["body"] or "")[:4000])
+            if sessions[sid]["source"] == "codex" and _boundary(t):
+                internal.add(sid)
+                sessions.pop(sid)
+                buckets.pop(sid, None)
+                continue
             if is_noise(t):
                 continue
             ts = float(r["ts"] or 0)
-            bucket = buckets.setdefault(sid, {"first": None, "followups": [], "last": None, "live": None})
+            # 索引里偶发未来时间（时区错乱或脏数据），不拿它当最新指令污染卡片 ts/active_ts
+            if ts > now + 60:
+                continue
+            bucket = buckets.setdefault(sid, {"first": None, "followups": [], "last": None,
+                                              "live": None, "history": []})
             bucket["last"] = (t, ts)  # 按 seq 顺序扫描，最后一次赋值即该会话最新指令
             if bucket["first"] is None:
                 bucket["first"] = (t, ts)
                 bucket["live"] = (t, ts)
+                bucket["history"].append((t, ts))
             elif looks_like_followup(t):
                 # 「正在进行」行取最近一条像任务的指令；短回复/追问不顶掉任务描述
                 bucket["live"] = (t, ts)
@@ -334,9 +520,16 @@ def _extract_agentfind(cutoff: float, now: float):
                         similar(t, f[0]) for f in bucket["followups"]
                     ):
                         bucket["followups"].append((t, ts))
+            # 先后提过的每一条提问都留痕，展开后按时间列出；与已有条目近似则不重复收。
+            if not any(similar(t, h[0]) for h in bucket["history"]):
+                bucket["history"].append((t, ts))
+                if len(bucket["history"]) > MAX_HISTORY:
+                    bucket["history"] = bucket["history"][-MAX_HISTORY:]
 
+        trae_states = _trae_statuses()
+        trae_keys = {}
         for sid, s in sessions.items():
-            label = s["label"] or s["source"] or "Agent"
+            label = session_label(s["sid"], s["label"] or s["source"] or "Agent")
             project = s["project_name"] or ""
             ended = float(s["ended"] or 0)
             signal = signals.get(sid)
@@ -366,7 +559,7 @@ def _extract_agentfind(cutoff: float, now: float):
                     project, status, sid=sid, title=title, key=sid,
                 ))
 
-            # 「此刻正在进行」：每个会话只出一行，取最近一条像任务的用户指令（没有就用会话标题）
+            # 每次扫描每个会话提取一项，取最近一条像任务的用户指令（没有就用会话标题）
             if bucket:
                 last = bucket.get("live") or bucket.get("last")
             else:
@@ -374,14 +567,35 @@ def _extract_agentfind(cutoff: float, now: float):
             last_text, last_ts = last if last else ("", 0.0)
             if not last_text:
                 last_text, last_ts = title, started
+            extra_active_ts = 0.0
+            trae_key = ""
             live_state = _live_status(signal, ended, last_ts, now)
-            if live_state and last_text and not is_noise(last_text):
+            if s["source"] == "trae-cn":
+                m = _TRAE_MEM_RE.search(Path(str(s["src_file"] or "")).name)
+                trae_key = m[1] if m else ""
+                if trae_key:
+                    trae_keys[sid] = trae_key
+                st = trae_states.get(trae_key) if trae_key else None
+                if st and st[0] in (3, 4, 5, 6, 8):
+                    extra_active_ts = st[1]
+                    live_state = ("running" if st[0] == 3 else
+                                  "waiting" if st[0] == 8 else "review")
+            if live_state and last_text and not is_noise(last_text) and (bucket or not GENERIC_TITLE_RE.match(last_text)):
                 src_file = str(s["src_file"] or "")
                 base_name = Path(src_file).name if src_file else ""
-                # TraeWork 每个回合记成一条 session，但同一场对话共用同一个 session_memory 文件
-                group = src_file if base_name.startswith("session_memory_") else sid
+                # 同一场 Trae 对话会按日期拆到多个 session_memory_<chatid>.jsonl 并各记一条 session；
+                # 必须按对话 chatid 合并，否则跨天会裂成多张卡、标签在新旧名字（TraeCN/TraeWork CN）间跳。
+                if s["source"] == "trae-cn" and trae_key:
+                    group = "trae:" + trae_key
+                else:
+                    group = src_file if base_name.startswith("session_memory_") else sid
+                if bucket and bucket.get("history"):
+                    history = [_history_item(t, ts) for t, ts in bucket["history"]]
+                else:
+                    # 没有任何用户消息、只靠会话标题入选的，展开时至少列出标题这一条。
+                    history = [_history_item(last_text, last_ts or started)]
                 live.append({
-                    "id": _make_id("session", sid, last_text),
+                    "id": _card_id(group),
                     "sid": sid,
                     "group": group,
                     "text": last_text,
@@ -390,28 +604,26 @@ def _extract_agentfind(cutoff: float, now: float):
                     "session_title": title,
                     "status": live_state,
                     "ts": last_ts or started,
-                    "active_ts": max(last_ts or 0.0, ended, signal[1] if signal else 0.0),
+                    "active_ts": max(last_ts or 0.0, ended, signal[1] if signal else 0.0, extra_active_ts),
+                    "history": history,
                 })
 
-        # 同一场对话只留最新一条；不同会话但任务文本相同（重复开的会话）也只留最新一条
+        # 合并同一会话的多条索引。不同会话即使指令相同，也分别由用户验收。
         by_group = {}
         for row in live:
             g = row.pop("group", row["sid"])
             cur = by_group.get(g)
-            if cur is None or (row["active_ts"], row["ts"]) > (cur["active_ts"], cur["ts"]):
+            if cur is None:
                 by_group[g] = row
-        merged_live = []
-        seen_text = set()
-        for row in sorted(by_group.values(), key=lambda r: (-r["active_ts"], -r["ts"])):
-            key = norm_key(row["text"])
-            if key and key in seen_text:
-                continue
-            if key:
-                seen_text.add(key)
-            merged_live.append(row)
-        live = merged_live
+            elif (row["active_ts"], row["ts"]) > (cur["active_ts"], cur["ts"]):
+                row["history"] = _merge_history(cur.get("history"), row.get("history"))
+                by_group[g] = row
+            else:
+                cur["history"] = _merge_history(cur.get("history"), row.get("history"))
+        live = list(by_group.values())
         info["ok"] = True
         info["note"] = f"{len(sessions)} 个会话"
+        info["_trae_keys"] = trae_keys
     except sqlite3.Error as e:
         info["note"] = f"读取索引失败：{e}"
     finally:
@@ -493,10 +705,46 @@ _CACHE_LOCK = threading.Lock()
 _CACHE = {"at": 0.0, "tasks": [], "sources": [], "live": []}
 
 
-def extract_all(now: float):
+def _refresh_live_statuses(live_rows, sources, now: float):
+    """缓存有效期内不重新全量扫会话索引，只轻量重读桌面信号与 Trae 实时状态刷新标签。"""
+    if not live_rows:
+        return live_rows
+    ended_map, signals = {}, {}
+    try:
+        if AGENTFIND_DB.exists():
+            con = _connect_ro(AGENTFIND_DB)
+            try:
+                for r in con.execute("select sid, ended from session"):
+                    ended_map[r["sid"]] = float(r["ended"] or 0)
+                for r in con.execute("select sid, ts, kind from desktop_signal"):
+                    signals[r["sid"]] = (r["kind"], float(r["ts"] or 0))
+            finally:
+                con.close()
+    except sqlite3.Error:
+        return live_rows
+    trae_keys = next((s.get("_trae_keys") or {} for s in sources if s["id"] == "agentfind"), {})
+    trae_states = _trae_statuses() if trae_keys else {}
+    out = []
+    for row in live_rows:
+        nr = dict(row)
+        sid = row.get("sid") or ""
+        signal = signals.get(sid)
+        ended = ended_map.get(sid, 0.0)
+        key = trae_keys.get(sid)
+        st = trae_states.get(key) if key else None
+        if st and st[0] in (3, 4, 5, 6, 8):
+            nr["status"] = "running" if st[0] == 3 else "waiting" if st[0] == 8 else "review"
+            nr["active_ts"] = max(float(row.get("active_ts") or 0), float(st[1] or 0))
+        elif signal or sid:
+            nr["status"] = _live_status(signal, ended, float(row.get("ts") or 0), now)
+        out.append(nr)
+    return out
+
+
+def extract_all(now: float, *, force=False):
     with _CACHE_LOCK:
-        if _CACHE["tasks"] and now - _CACHE["at"] < CACHE_TTL:
-            return _CACHE["tasks"], _CACHE["sources"], _CACHE["live"]
+        if not force and _CACHE["tasks"] and now - _CACHE["at"] < CACHE_TTL:
+            return _CACHE["tasks"], _CACHE["sources"], _refresh_live_statuses(_CACHE["live"], _CACHE["sources"], now)
     cutoff = now - MAX_WINDOW_DAYS * 86400
     session_tasks, af_info, live_rows = _extract_agentfind(cutoff, now)
     dispatch_tasks, memory_tasks, d_info, m_info = _extract_agenthub(cutoff)
@@ -505,7 +753,8 @@ def extract_all(now: float):
     seen = {}
     merged = []
     for t in session_tasks + dispatch_tasks + memory_tasks:
-        key = norm_key(t["text"])
+        text = norm_key(t["text"])
+        key = (t["project"], t["agent"], text) if text else None
         if key and key in seen:
             continue
         if key:
@@ -527,14 +776,14 @@ def load_state():
     data = {}
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    if not isinstance(data.get("overrides"), dict):
-        data["overrides"] = {}
-    if not isinstance(data.get("manual"), list):
-        data["manual"] = []
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        raise ValueError("无法读取本地任务记录，已保留原文件") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("cards", {}), dict):
+        raise ValueError("本地任务记录格式异常，已保留原文件")
+    if not isinstance(data.setdefault("overrides", {}), dict) or not isinstance(data.setdefault("manual", []), list):
+        raise ValueError("本地任务状态格式异常，已保留原文件")
     data["version"] = 1
     return data
 
@@ -544,6 +793,35 @@ def save_state(state):
     tmp = STATE_FILE.with_name(f"state.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, STATE_FILE)
+
+
+def snooze_deadline(choice, now):
+    if choice in ("30m", "2h"):
+        return now + (1800 if choice == "30m" else 7200)
+    if choice == "tomorrow":
+        return (datetime.fromtimestamp(now) + timedelta(days=1)).replace(
+            hour=9, minute=0, second=0, microsecond=0).timestamp()
+    return 0
+
+
+def apply_order(items, overrides, now, *, desktop=False):
+    """稍后只改变队列位置。到期自动恢复星标和活动排序，不修改任务状态。"""
+    priority = {"waiting": 0, "running": 1, "review": 2}
+    for item in items:
+        rec = overrides.get(item["id"], {})
+        item["pinned"] = bool(rec.get("pinned"))
+        item["parked"] = bool(rec.get("parked") and not item["done"] and not item["ignored"])
+        until = rec.get("snooze_until", 0)
+        item["snooze_until"] = until if (isinstance(until, (float, int)) and now < until
+                                        and not item["done"] and not item["ignored"]) else 0
+
+    def key(item):
+        until = item["snooze_until"]
+        group = 3 if item["parked"] else 2 if until else 0 if item["pinned"] else 1
+        status = priority.get(item["status"], 2) if desktop else 0
+        return group, until, status, -item.get("active_ts", item["ts"]), -item["ts"]
+
+    items.sort(key=key)
 
 
 def apply_action(payload):
@@ -569,19 +847,35 @@ def apply_action(payload):
             if len(state["manual"]) == before:
                 return {"ok": False, "error": "只能删除手动便签"}
             overrides.pop(tid, None)
-        elif op in ("done", "undone", "ignore", "unignore", "pin", "unpin"):
+        elif op in ("park", "snooze"):
+            until = snooze_deadline(payload.get("when"), time.time())
+            if not tid or (op == "snooze" and not until):
+                return {"ok": False, "error": "请选择任务和稍后时间"}
+            rec = overrides.setdefault(tid, {})
+            if rec.get("done") or rec.get("ignored"):
+                return {"ok": False, "error": "请先恢复已处理的任务"}
+            if op == "park":
+                rec.pop("snooze_until", None)
+                rec["parked"] = True
+            else:
+                rec.pop("parked", None)
+                rec["snooze_until"] = until
+        elif op in ("done", "undone", "ignore", "unignore", "pin", "unpin", "resume"):
             if not tid:
                 return {"ok": False, "error": "缺少任务 ID"}
             field = {
                 "done": "done", "undone": "done",
                 "ignore": "ignored", "unignore": "ignored",
-                "pin": "pinned", "unpin": "pinned",
+                "pin": "pinned", "unpin": "pinned", "resume": "snooze_until",
             }[op]
             rec = overrides.setdefault(tid, {})
             rec[field] = op in ("done", "ignore", "pin")
             if field == "done" and rec[field]:
                 rec["done_at"] = time.time()
-            if not any(rec.get(k) for k in ("done", "ignored", "pinned")):
+            if op in ("done", "ignore", "resume"):
+                rec.pop("parked", None)
+                rec.pop("snooze_until", None)
+            if not any(rec.get(k) for k in ("done", "ignored", "pinned", "snooze_until", "parked")):
                 overrides.pop(tid, None)
         else:
             return {"ok": False, "error": "未知操作"}
@@ -603,15 +897,179 @@ def agentfind_base() -> str:
     return f"http://127.0.0.1:{port}"
 
 
-def live_payload():
-    """此刻正在进行的任务：每个活跃会话一行（等你回复 / 进行中），加上未完成的手动便签。"""
+def migrate_cards(state) -> bool:
+    """把老版本按指令文本生成的卡片归并成「一个会话一张卡」。幂等，重复调用不再改动。"""
+    if state.get("card_schema", 1) >= CARD_SCHEMA_VERSION:
+        return False
+    cards = state.get("cards", {})
+    overrides = state.get("overrides", {})
+    merged = {}
+    for tid, row in cards.items():
+        sid = str(row.get("sid") or "")
+        if not sid:
+            merged.setdefault(tid, dict(row))
+            continue
+        new_id = _card_id(sid)
+        row = dict(row, id=new_id)
+        cur = merged.get(new_id)
+        if cur is None:
+            # 单卡也要有 history：至少把当前这条指令记进去，展开时不至于空白。
+            row["history"] = _merge_history(
+                [_history_item(row.get("text", ""), row.get("ts", 0))], row.get("history"))
+            merged[new_id] = row
+            continue
+        newer = (row.get("active_ts", 0), row.get("ts", 0)) > (cur.get("active_ts", 0), cur.get("ts", 0))
+        keep, drop = (row, cur) if newer else (cur, row)
+        keep = dict(keep)
+        keep["history"] = _merge_history(
+            [_history_item(drop.get("text", ""), drop.get("ts", 0))],
+            keep.get("history"), drop.get("history"))
+        if drop.get("internal"):
+            keep["internal"] = True
+        merged[new_id] = keep
+
+    # 处理标记跟着新 ID 走。同一会话多张卡的标记取并集，宁可多留也不丢用户操作。
+    new_over = {}
+    for tid, rec in overrides.items():
+        row = cards.get(tid)
+        if row and str(row.get("sid") or ""):
+            tid = _card_id(str(row["sid"]))
+        cur = new_over.get(tid)
+        if cur is None:
+            new_over[tid] = dict(rec)
+            continue
+        for k in ("done", "ignored", "pinned", "parked"):
+            if rec.get(k):
+                cur[k] = True
+        for k in ("snooze_until", "done_at"):
+            if float(rec.get(k) or 0) > float(cur.get(k) or 0):
+                cur[k] = rec[k]
+
+    state["cards"] = merged
+    state["overrides"] = new_over
+    state["card_schema"] = CARD_SCHEMA_VERSION
+    return True
+
+
+def card_snapshot(rows, now, index_ok, sources):
+    """首次只回填一天。此后按固定起点纳入新会话，已收录的条目不受索引窗口限制。"""
+    with _STATE_LOCK:
+        state = load_state()
+        changed = migrate_cards(state)
+        cards = state.setdefault("cards", {})
+        # 失去活动信号或上游索引暂时缺行时，保留原文和跳转目标。
+        internal = next((s.get("_internal", set()) for s in sources if s["id"]=="agentfind"), set())
+        trae_keys = next((s.get("_trae_keys") or {} for s in sources if s["id"]=="agentfind"), {})
+        # 历史遗留：同一场 Trae 对话曾按日期文件拆成多张卡（标签旧记录是 TraeWork CN、新记录是 TraeCN）。
+        # 按对话 chatid 合并，保留最新一张（active_ts、ts 最大），历史提问并入，旧卡的勾选/暂放不继承。
+        by_chat = {}
+        for tid, row in cards.items():
+            key = trae_keys.get(row.get("sid"))
+            if key and not row.get("internal"):
+                by_chat.setdefault(key, []).append(tid)
+        for tids in by_chat.values():
+            if len(tids) < 2:
+                continue
+            tids.sort(key=lambda t: (cards[t].get("active_ts", 0), cards[t].get("ts", 0)), reverse=True)
+            keep, drop = tids[0], tids[1:]
+            merged_history = cards[keep].get("history") or []
+            for t in drop:
+                merged_history = _merge_history(merged_history, cards[t].get("history") or [])
+                cards.pop(t, None)
+                state.get("overrides", {}).pop(t, None)
+            cards[keep]["history"] = merged_history
+            changed = True
+        # 升级前已保存的子会话也要隐藏。原文和处理标记均保留，索引临时离线时不回流。
+        current = {}
+        for tid, row in cards.items():
+            # 自愈：曾出现毫秒级时间戳写进 active_ts/ts，量纲错误会让
+            # previous.active_ts > row.active_ts 永远成立，卡片状态再也更新不进去。
+            for field in ("ts", "active_ts"):
+                val = row.get(field)
+                if isinstance(val, (int, float)) and val > 1e11:
+                    row[field] = val / 1000.0
+                    changed = True
+            if row.get("sid") in internal or _boundary(row.get("text")) or _boundary(row.get("session_title")):
+                if not row.get("internal"):
+                    row["internal"] = True
+                    changed = True
+            if not row.get("internal"):
+                current[tid] = dict(row, status="review")
+        if not index_ok:
+            if changed:
+                save_state(state)
+            return state, current
+        first = "review_since" not in state
+        since = state.setdefault("review_since", now - 86400)
+        changed = changed or first
+        blocked = {row["sid"] for row in cards.values() if row.get("internal")}
+        # group（Trae 的对话 chatid）跨天稳定；已有卡按 sid 或 chatid 归位，避免裂成两张。
+        sid_to_tid = {row.get("sid"): tid for tid, row in cards.items() if row.get("sid")}
+        trae_tid = {}
+        for tid, row in cards.items():
+            key = trae_keys.get(row.get("sid"))
+            if key:
+                trae_tid[key] = tid
+        for row in rows:
+            if row["sid"] in blocked or row["sid"] in internal:
+                continue
+            row_key = trae_keys.get(row["sid"])
+            tid = sid_to_tid.get(row["sid"]) or (trae_tid.get(row_key) if row_key else None) or row["id"]
+            if tid not in cards and row["active_ts"] < since and row["status"] == "review":
+                continue
+            previous = cards.get(tid)
+            # 早期版本可能只存了处理标记，没有卡片快照。等相同会话及原指令
+            # 再次出现时才能推导旧 ID，已有新卡或新操作时以新状态为准。
+            overrides = state["overrides"]
+            legacy = _make_id("session", row["sid"], row["text"])
+            if legacy != tid and legacy in overrides and legacy not in cards:
+                decision = overrides.pop(legacy)
+                if previous is None:
+                    overrides.setdefault(tid, decision)
+                changed = True
+            if previous and previous["active_ts"] > row["active_ts"]:
+                continue
+            row = dict(row, id=tid)
+            row["history"] = _merge_history(previous.get("history") if previous else [],
+                                            row.get("history"))
+            current[tid] = row
+            sid_to_tid[row["sid"]] = tid
+            if row_key:
+                trae_tid[row_key] = tid
+            # 只存清洗过的展示字段和跳转标识。瞬时运行状态不能跨重启充当验收结果。
+            record = {k: row[k] for k in ("id", "sid", "text", "agent", "project",
+                                           "session_title", "ts", "active_ts", "history")}
+            if previous != record:
+                cards[tid] = record
+                changed = True
+        # 验收之后来了真正的新用户指令才重开同一张卡：按用户提问时间（不是运行信号时间），
+        # 忽略未来时间戳与验收前的旧提问；已忽略会话不自动重开；done_at 留档便于审计。
+        overrides = state["overrides"]
+        for tid, card in current.items():
+            rec = overrides.get(tid)
+            if not rec or not rec.get("done") or rec.get("ignored"):
+                continue
+            done_at = float(rec.get("done_at") or 0)
+            user_ts = float(card.get("ts") or 0)
+            if done_at > 0 and done_at < user_ts <= now:
+                rec["done"] = False
+                rec["parked"] = False
+                changed = True
+        if changed:
+            save_state(state)
+        return state, current
+
+
+def live_payload(*, force=False):
+    """已收录任务由用户验收或忽略，手动便签也沿用同一套处理记录。"""
     now = time.time()
-    _, _, live_rows = extract_all(now)
-    state = load_state()
+    _, sources, live_rows = extract_all(now, force=force)
+    failure = next((x for x in sources if x["id"] == "agentfind" and not x["ok"]), None)
+    state, cards = card_snapshot(live_rows, now, failure is None, sources)
     overrides = state["overrides"]
     base = agentfind_base()
     out = []
-    for r in live_rows:
+    for r in cards.values():
         rec = overrides.get(r["id"]) or {}
         if rec.get("done") or rec.get("ignored"):
             continue
@@ -619,6 +1077,7 @@ def live_payload():
         item["done"] = False
         item["ignored"] = False
         item["manual"] = False
+        item["agent"] = session_label(r.get("sid"), item.get("agent"))
         item["jumpable"] = bool(r.get("sid"))
         item["url"] = base + "/?q=" + quote(r["text"][:28])
         out.append(item)
@@ -633,16 +1092,76 @@ def live_payload():
             "status": "running", "ts": ts, "active_ts": ts,
             "done": False, "ignored": False, "manual": True, "jumpable": False, "url": "",
         })
-    out.sort(key=lambda x: (0 if x["status"] == "waiting" else 1, -x["active_ts"], -x["ts"]))
+    apply_order(out, overrides, now, desktop=True)
     return {
         "ok": True,
         "tasks": out,
         "count": len(out),
         "waiting": sum(1 for x in out if x["status"] == "waiting"),
         "running": sum(1 for x in out if x["status"] == "running"),
+        "review": sum(1 for x in out if x["status"] == "review"),
         "generated_at": now,
+        "index_error": failure["note"] if failure else "",
         "agentfind_url": base,
     }
+
+
+_AF_AUTOSTART_LOCK = threading.Lock()
+
+
+def _agentfind_script_path() -> Path | None:
+    # task-card-runtime 与 agentfind-runtime 同为驾驶舱运行时目录下的子目录。
+    candidates = [
+        HERE.parent / "agentfind-runtime" / "agentfind.py",
+        HOME / ".agent-cockpit" / "agentfind-runtime" / "agentfind.py",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def _agentfind_alive() -> bool:
+    try:
+        with urllib.request.urlopen(agentfind_base() + "/api/agentfind", timeout=2) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        return isinstance(data, dict) and data.get("service") == "AgentFind"
+    except Exception:
+        return False
+
+
+def _ensure_agentfind_service(timeout: float = 18.0) -> bool:
+    """跳转时 AgentFind 没在跑（例如只重启了驾驶舱没打开会话看板）就自动拉起并等它就绪。"""
+    if _agentfind_alive():
+        return True
+    with _AF_AUTOSTART_LOCK:
+        if _agentfind_alive():
+            return True
+        script = _agentfind_script_path()
+        if not script:
+            return False
+        py = sys.executable or "python.exe"
+        log_path = HOME / ".agentfind" / "agentfind.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = 0
+        if os.name == "nt":
+            # CREATE_NO_WINDOW | DETACHED_PROCESS：服务脱离卡片进程常驻，不被驾驶舱重启带走。
+            flags = 0x08000000 | 0x00000008
+        try:
+            with log_path.open("ab") as logf:
+                subprocess.Popen(
+                    [py, "-I", "-B", "-u", "-X", "utf8", str(script), "--no-open"],
+                    cwd=str(script.parent), stdin=subprocess.DEVNULL,
+                    stdout=logf, stderr=logf, creationflags=flags, close_fds=True,
+                )
+        except OSError:
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            if _agentfind_alive():
+                return True
+        return False
 
 
 def jump_to_agent(sid: str):
@@ -650,35 +1169,64 @@ def jump_to_agent(sid: str):
     sid = (sid or "").strip()
     if not sid:
         return {"ok": False, "error": "这条任务没有可跳转的会话"}
-    req = urllib.request.Request(
-        agentfind_base() + "/api/open",
-        data=json.dumps({"sid": sid}).encode("utf-8"),
-        headers={"Content-Type": "application/json", "X-Requested-With": "agentfind"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8) as r:
-            data = json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        return {"ok": False, "error": f"AgentFind 返回 HTTP {e.code}"}
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        return {"ok": False, "error": f"AgentFind 服务未响应：{e}"}
-    if isinstance(data, dict) and data.get("error"):
-        return {"ok": False, "error": str(data["error"])}
-    return {
-        "ok": True,
-        "level": data.get("level", ""),
-        "text": data.get("text", "已跳到 Agent"),
-        "copy": data.get("copy", ""),
-    }
+    def post_open(payload):
+        req = urllib.request.Request(
+            agentfind_base() + "/api/open",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Requested-With": "agentfind"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=45) as r:
+                return json.loads(r.read().decode("utf-8")), None
+        except urllib.error.HTTPError as e:
+            return None, f"AgentFind 返回 HTTP {e.code}"
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            reason = getattr(e, "reason", e)
+            if isinstance(reason, ConnectionRefusedError) or getattr(reason, "errno", None) in (10061, 111, 61):
+                return None, "refused"
+            # A timeout or broken response may follow a successful click. Never send it twice.
+            return None, "未收到定位结果，已停止重试"
+
+    body = {"sid": sid}
+    if sid.startswith("trae-cn|"):
+        body["level"] = "locate"  # Also works with the previous local service.
+    data, err = post_open(body)
+    if err == "refused" and _ensure_agentfind_service():
+        data, err = post_open(body)
+    if err:
+        return {"ok": False, "error": "AgentFind 服务未响应" if err == "refused" else err}
+    if not isinstance(data, dict):
+        return {"ok": False, "error": "会话服务返回了无效结果"}
+    if data.get("error") or not data.get("ok"):
+        return {"ok": False, "error": data.get("error") or "未确认目标会话", "unverified": True}
+    level = data.get("level")
+    if data.get("unverified") or level in ("focus", "app") or (level == "locate" and not data.get("verified")):
+        return {"ok": False, "unverified": True, "level": level,
+                "error": data.get("text") if level == "focus" and data.get("unverified") else "仅打开应用，未确认目标会话"}
+    return {"ok": True, "level": level, "verified": data.get("verified") is True,
+            "text": data.get("text") or "已发送会话请求", "copy": ""}
 
 
-def build_payload(days: int):
+def build_payload(days: int, *, force=False):
     now = time.time()
-    days = max(1, min(int(days or 7), MAX_WINDOW_DAYS))
-    cutoff = now - days * 86400
-    tasks, sources, _ = extract_all(now)
-    state = load_state()
+    # 0 表示仅查看全部卡片记录，包含超出源索引时间范围的历史条目。
+    cards_only = days == 0
+    days = 0 if cards_only else max(1, min(int(days or 7), MAX_WINDOW_DAYS))
+    cutoff = 0 if cards_only else now - days * 86400
+    tasks, sources, live = extract_all(now, force=force)
+    index_ok = not any(x["id"] == "agentfind" and not x["ok"] for x in sources)
+    state, cards = card_snapshot(live, now, index_ok, sources)
+    # 卡片与便签墙复用同一个 ID 和状态。按最后活动时间找回旧会话里的新任务。
+    blocked = {row["sid"] for row in state.get("cards", {}).values() if row.get("internal")}
+    by_id = {} if cards_only else {t["id"]: t for t in tasks if t.get("session_sid") not in blocked}
+    for tid, row in cards.items():
+        item = _make_task("session", "card", row["text"], row["active_ts"], row["agent"], "",
+                          row["project"], row["status"], row["sid"], row["session_title"])
+        item["id"] = tid
+        item["history"] = row.get("history") or []
+        by_id[tid] = item
+    tasks = by_id.values()
     overrides = state["overrides"]
     base = agentfind_base()
     out = []
@@ -687,6 +1235,7 @@ def build_payload(days: int):
             continue
         rec = overrides.get(t["id"]) or {}
         item = dict(t)
+        item["agent"] = session_label(item.get("session_sid"), item.get("agent"))
         item["done"] = bool(rec.get("done"))
         item["ignored"] = bool(rec.get("ignored"))
         item["pinned"] = bool(rec.get("pinned"))
@@ -719,7 +1268,7 @@ def build_payload(days: int):
             "pinned": bool(rec.get("pinned")),
             "manual": True,
         })
-    out.sort(key=lambda x: (-(1 if x["pinned"] else 0), -x["ts"]))
+    apply_order(out, overrides, now)
 
     counts = {}
     for item in out:
@@ -727,6 +1276,7 @@ def build_payload(days: int):
     src_out = []
     for s in sources:
         row = dict(s)
+        row.pop("_internal", None)
         row["count"] = counts.get({"agentfind": "session"}.get(s["id"], s["id"]), 0)
         src_out.append(row)
     src_out.append({
@@ -737,9 +1287,13 @@ def build_payload(days: int):
     today = _day_of(now)
     stats = {
         "total": len(out),
+        "starred": sum(1 for x in out if x["pinned"] and not x["done"] and not x["ignored"]),
+        "parked": sum(1 for x in out if x["parked"]),
+        "later": sum(1 for x in out if x["snooze_until"]),
         "pending": sum(1 for x in out if not x["done"] and not x["ignored"]),
         "waiting": sum(1 for x in out if x["status"] == "waiting" and not x["done"] and not x["ignored"]),
-        "active": sum(1 for x in out if x["status"] == "active" and not x["done"] and not x["ignored"]),
+        "review": sum(1 for x in out if x["status"] == "review" and not x["done"] and not x["ignored"]),
+        "active": sum(1 for x in out if x["status"] in ("active", "running") and not x["done"] and not x["ignored"]),
         "done": sum(1 for x in out if x["done"]),
         "ignored": sum(1 for x in out if x["ignored"] and not x["done"]),
         "today": sum(1 for x in out if x["day"] == today),
@@ -845,81 +1399,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(result, 200 if result.get("ok") else 400)
         try:
             result = apply_action(payload)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             return self._json({"ok": False, "error": f"保存失败：{e}"}, 500)
         return self._json(result, 200 if result.get("ok") else 400)
-
-
-def _existing_service(port: int) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.4) as s:
-            s.sendall(f"GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
-            data = s.recv(512)
-            return b"task-notes" in data
-    except OSError:
-        return False
-
-
-def main():
-    ap = argparse.ArgumentParser(description="任务便签 · 本地任务清单自动生成器")
-    ap.add_argument("--port", type=int, default=int(os.environ.get("TASK_NOTES_PORT", DEFAULT_PORT)))
-    ap.add_argument("--no-open", action="store_true", help="启动后不自动打开浏览器")
-    ap.add_argument("--dump", type=int, default=0, metavar="DAYS",
-                    help="只在终端打印抽取结果摘要后退出")
-    ap.add_argument("--dump-live", action="store_true", help="只打印此刻正在进行的任务后退出")
-    args = ap.parse_args()
-
-    if args.dump_live:
-        payload = live_payload()
-        print(f"此刻正在进行 {payload['count']} 条（等你回复 {payload['waiting']} · 进行中 {payload['running']}）")
-        for t in payload["tasks"]:
-            print(f"  - [{t['status']:7s} {t['agent']} · {t['project']}] {t['text'][:90]}  (sid={t['sid']})")
-        return
-
-    if args.dump:
-        payload = build_payload(args.dump)
-        print(f"窗口 {payload['days']} 天 · 共 {payload['stats']['total']} 条任务 · "
-              f"待处理 {payload['stats']['pending']} · 等你回复 {payload['stats']['waiting']}")
-        for s in payload["sources"]:
-            print(f"  [{s['label']}] ok={s['ok']} count={s['count']} {s['note']}")
-        by_kind = {}
-        for t in payload["tasks"]:
-            by_kind[t["source"] + "/" + t["kind"]] = by_kind.get(t["source"] + "/" + t["kind"], 0) + 1
-        print("  类型分布:", json.dumps(by_kind, ensure_ascii=False))
-        for t in payload["tasks"][: int(os.environ.get("TASK_NOTES_DUMP_N", "25"))]:
-            print(f"  - [{t['day']} {t['source']}/{t['kind']} {t['agent']} {t['status']}] "
-                  f"{t['text'][:100]}")
-        return
-
-    port = args.port
-    for candidate in range(args.port, args.port + 20):
-        if _existing_service(candidate):
-            url = f"http://127.0.0.1:{candidate}/"
-            print(f"任务便签已在运行 → {url}")
-            if not args.no_open:
-                webbrowser.open(url)
-            return
-        try:
-            server = ThreadingHTTPServer(("127.0.0.1", candidate), Handler)
-            port = candidate
-            break
-        except OSError:
-            continue
-    else:
-        print("没有可用端口（%d-%d 都被占用）" % (args.port, args.port + 19))
-        raise SystemExit(1)
-
-    url = f"http://127.0.0.1:{port}/"
-    print(f"任务便签已启动 → {url}  （Ctrl+C 或关闭窗口停止）")
-    if not args.no_open:
-        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\n已停止")
-    finally:
-        server.server_close()
-
-
-if __name__ == "__main__":
-    main()

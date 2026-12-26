@@ -38,9 +38,9 @@ test('toolbar and detail script syntax',()=>{
 
 test('one click requests the desktop without a launch confirmation', async()=>{
  const calls=[];
- const sandbox=vm.createContext({jpost:async(path,body)=>{calls.push([path,body]);return {ok:true,text:'ok'}},
+ const sandbox=vm.createContext({window:{},MessageChannel:undefined,ALL:[], $:()=>({}),jpost:async(path,body)=>{calls.push([path,body]);return {ok:true,text:'ok'}},
   toast:()=>{},setTimeout:fn=>fn()});
- vm.runInContext(block('async function jump(b)','function fmt(ts)'),sandbox);
+ vm.runInContext(block('let jumpSequence=','function fmt(ts)'),sandbox);
  await sandbox.jump({dataset:{sid:'dsh|session-1',lv:'focus'}});
  assert.equal(calls.length,1);
  assert.equal(calls[0][0],'/api/open');
@@ -59,18 +59,38 @@ test('copying the client search title does not activate the window',async()=>{
  assert.deepEqual(values,['上级标题','上级标题']);
 });
 
-test('locate sends one request and opens the indexed transcript on an unverified target',async()=>{
- const calls=[],read=[];
- const sandbox=vm.createContext({jpost:async(path,body)=>{
+test('failed jump persists above either board view without navigating or copying',async()=>{
+ const calls=[],read=[],panel={hidden:true},message={};
+ const sandbox=vm.createContext({window:{},MessageChannel:undefined,ALL:[],jpost:async(path,body)=>{
   assert.equal(button.textContent,'定位中…');
   calls.push([path,body.sid,body.level,body.start]);
   return {error:'未确认目标会话',unverified:true};
- },$:()=>({classList:{contains:()=>false}}),openS:async sid=>read.push(sid),toast:()=>{},setTimeout:fn=>fn()});
- vm.runInContext(block('async function jump(b)','function fmt(ts)'),sandbox);
+ },$:id=>id==='jump-status'?panel:message,openS:async sid=>read.push(sid),toast:()=>{},setTimeout:fn=>fn()});
+ vm.runInContext(block('let jumpSequence=','function fmt(ts)'),sandbox);
  const button={textContent:'定位会话',dataset:{sid:'trae-cn|history',lv:'locate'}};
  await sandbox.jump(button);
  assert.deepEqual(calls,[['/api/open','trae-cn|history','locate',false]]);
- assert.deepEqual(read,['trae-cn|history']);
+ assert.deepEqual(read,[]);
+ assert.equal(panel.hidden,false);
+ assert.equal(message.textContent,'未确认目标会话');
+ assert.doesNotMatch(block('async function jump(b)','function fmt(ts)'),/prompt\(|clipboard|openS\(/);
+ assert.ok(page.includes('id="jump-status" role="status"'));
  assert.equal(button.disabled,false);
  assert.equal(button.textContent,'定位会话');
+});
+
+test('only a visible, trusted board can request a foreground grant and it cannot choose the PID',async()=>{
+ const listeners={},calls=[],replies=[],frame={src:'http://127.0.0.1:8790/',hidden:false,contentWindow:{}};
+ const sandbox=vm.createContext({window:{addEventListener:(key,fn)=>listeners[key]=fn},URL,$:()=>frame,
+   S:{view:'sessions'},invoke:async(cmd,args)=>{calls.push([cmd,args.port,args.pid]);return true}});
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'../ui/client-connect.js'),'utf8'),sandbox);
+ const req={origin:'http://127.0.0.1:8790',source:frame.contentWindow,data:{type:'agentfind-focus',pid:123,port:21},
+   ports:[{postMessage:r=>replies.push(r)}]};
+ listeners.message({...req,origin:'http://127.0.0.1:9999'});
+ listeners.message({...req,source:{}});
+ frame.hidden=true;listeners.message(req);frame.hidden=false;
+ listeners.message(req);
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(calls,[['agentfind_foreground',8790,undefined]]);
+ assert.deepEqual(replies,[true]);
 });
