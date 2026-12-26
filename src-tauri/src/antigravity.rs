@@ -565,11 +565,51 @@ fn stop(force: bool) -> Result<bool, Value> {
     Err(json!({ "ok": false, "msg": "Antigravity 尚未退出，凭据未修改" }))
 }
 
+/// 判断是否需要为 Obsidian Prism 附带 `--remote-debugging-port=0`：
+/// 插件已安装，且全局 config.json 未显式将其设为 `enabled: false`。
+fn prism_requires_cdp(home: &Path) -> bool {
+    let gemini_config = home.join(".gemini").join("config");
+    let plugin_manifest = gemini_config
+        .join("plugins")
+        .join("obsidian-prism")
+        .join("plugin.json");
+    if !plugin_manifest.is_file() {
+        return false;
+    }
+    let global_cfg = gemini_config.join("config.json");
+    if let Ok(raw) = fs::read_to_string(&global_cfg) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if val
+                .pointer("/plugins/obsidian-prism/enabled")
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// 打开客户端本体。Antigravity 共用一份档案，不给子进程加独立目录；
 /// 已经在跑时由客户端自己的 single-instance 激活已有窗口。
 pub fn launch_app() -> Result<Value, String> {
-    let exe = reg::resolve_exe(&reg::app_def(APP).ok_or("未登记 Antigravity")?).ok_or("未找到 Antigravity 客户端")?;
-    procs::launch_plain(&exe)?;
+    let app = reg::app_def(APP).ok_or("未登记 Antigravity")?;
+    let exe = reg::resolve_exe(&app).ok_or("未找到 Antigravity 客户端")?;
+    // 优先复用已收录的原始快捷方式（保留用户或 Obsidian Prism 维护的启动参数）
+    if let Ok(Some(entry)) = crate::inventory::launch_entry(&app.id) {
+        if entry.is_file() {
+            procs::launch_default_app(&app, &exe)?;
+            return Ok(json!({ "msg": "已打开 Antigravity" }));
+        }
+    }
+    // 未收录快捷方式时，若已安装并启用 Obsidian Prism，则显式附带光学桥接调试端口参数，
+    // 避免每次从驾驶舱打开都触发「无参启动，请重启」弹窗。
+    if prism_requires_cdp(&home()) {
+        procs::launch_plain_with_args(&exe, &["--remote-debugging-port=0"])?;
+    } else {
+        procs::launch_plain(&exe)?;
+    }
     Ok(json!({ "msg": "已打开 Antigravity" }))
 }
 
@@ -913,20 +953,19 @@ fn read_quota_on(host: &str, access_token: &str, version: &str) -> Result<(Strin
     collect_buckets(&summary, &mut buckets);
     let mut portions = Vec::new();
     for (id, label) in QUOTA_BUCKETS {
-        let found = buckets.iter().find(|b| b["bucketId"].as_str() == Some(id));
-        let (left, reset) = match found {
-            Some(b) => (
-                fraction_percent(&b["remainingFraction"]),
-                format_reset_time(&b["resetTime"]),
-            ),
-            None => (None, String::new()),
+        let Some(b) = buckets.iter().find(|b| b["bucketId"].as_str() == Some(id)) else {
+            continue;
         };
+        let Some(left) = fraction_percent(&b["remainingFraction"]) else {
+            continue;
+        };
+        let reset = format_reset_time(&b["resetTime"]);
         portions.push(json!({
             "label": label,
             "pool": label,
             "left": left,
             "total": 100.0,
-            "used": left.map(|l| 100.0 - l),
+            "used": 100.0 - left,
             "unit": "%",
             "expires_on": reset,
         }));
@@ -1008,6 +1047,7 @@ fn aggregate_model_buckets(buckets: &[Value]) -> Option<Vec<Value>> {
 /// 逐个 host 试新结构聚合，返回第一个能聚出四档的 (tier, portions)。
 /// 各 host 的原始 bucket 已由 read_quota_on 带出，这里不重打请求。
 /// prod 无 window 会聚不出（None）→ 自动轮到 daily；哪个 host 带 window 就用哪个。
+#[cfg(test)]
 fn pick_aggregated(candidates: &[(String, Vec<Value>)]) -> Option<(String, Vec<Value>)> {
     candidates.iter().find_map(|(tier, buckets)| {
         aggregate_model_buckets(buckets).map(|portions| (tier.clone(), portions))
@@ -1019,7 +1059,9 @@ fn pick_aggregated(candidates: &[(String, Vec<Value>)]) -> Option<(String, Vec<V
 /// 旧四档 id 匹配不上时全是 null——不能把这种「成功但全空」当结果返回，
 /// 要降级去试沙箱端点（daily 仍保留旧四档）。两边都没有旧四档时，再用各 host
 /// 已拿到的原始 bucket 试新结构聚合兜底（复用，不重打请求）。
-fn read_quota(payload: &Payload) -> Result<(String, Vec<Value>), String> {
+/// 返回 (tier, portions, from_sandbox)。当 prod 不可用或四档全空而降级到 daily
+/// 沙箱端点时，from_sandbox 为 true，界面据此标明来源是沙箱回退而非正式实时值。
+fn read_quota(payload: &Payload) -> Result<(String, Vec<Value>, bool), String> {
     let rt = payload.clean_refresh_token();
     if rt.is_empty() {
         return Err("凭据里没有 refresh_token".into());
@@ -1029,25 +1071,28 @@ fn read_quota(payload: &Payload) -> Result<(String, Vec<Value>), String> {
     // 收集各 host 的诊断与「200 但旧四档全空」时留下的原始 bucket+tier，
     // 报错时全部拼上（不再被后一个 host 的错误覆盖掉降级线索）。
     let mut notes: Vec<String> = Vec::new();
-    let mut candidates: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut candidates: Vec<(String, Vec<Value>, bool)> = Vec::new();
     for host in CODE_ASSIST_HOSTS {
+        let is_sandbox = host.contains("daily-cloudcode-pa");
         match read_quota_on(host, &access, &version) {
             Ok((tier, portions, buckets)) => {
                 // 旧口径有数：直接用（daily 或未来恢复的 prod 都走这条）
                 if portions.iter().any(|p| p["left"].as_f64().is_some()) {
-                    return Ok((tier, portions));
+                    return Ok((tier, portions, is_sandbox));
                 }
                 notes.push(format!(
                     "{host} 返回 200 但四档额度全空（疑似新版按模型 bucket），已降级重试"
                 ));
-                candidates.push((tier, buckets));
+                candidates.push((tier, buckets, is_sandbox));
             }
             Err(e) => notes.push(e),
         }
     }
     // 旧四档都没拿到：逐 host 试新结构聚合（prod 无 window 跳过，轮到 daily）
-    if let Some((tier, portions)) = pick_aggregated(&candidates) {
-        return Ok((tier, portions));
+    if let Some((tier, portions, is_sandbox)) = candidates.iter().find_map(|(tier, buckets, is_sandbox)| {
+        aggregate_model_buckets(buckets).map(|portions| (tier.clone(), portions, *is_sandbox))
+    }) {
+        return Ok((tier, portions, is_sandbox));
     }
     Err(if notes.is_empty() {
         "两个端点都没有返回可用的额度数据".into()
@@ -1057,7 +1102,7 @@ fn read_quota(payload: &Payload) -> Result<(String, Vec<Value>), String> {
 }
 
 /// 命令入口：读某张卡的额度并写回。
-fn refresh_quota(name: &str) -> Result<Value, String> {
+pub(crate) fn refresh_quota(name: &str) -> Result<Value, String> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let meta = card(name)?;
     let email = meta["quota_user_id"].as_str().unwrap_or("").trim().to_string();
@@ -1065,7 +1110,7 @@ fn refresh_quota(name: &str) -> Result<Value, String> {
         return Err("该账号尚未登记登录凭据".into());
     }
     let payload = snapshot_for_email(&email)?;
-    let (tier, portions) = read_quota(&payload)?;
+    let (tier, portions, from_sandbox) = read_quota(&payload)?;
     // 最紧一档 = 剩余百分比最低的那档（作概览数字）
     let tightest = portions
         .iter()
@@ -1106,9 +1151,9 @@ fn refresh_quota(name: &str) -> Result<Value, String> {
         used: 0.0,
         sessions: 0,
         last_active: String::new(),
-        source: "server".into(),
+        source: if from_sandbox { "partial" } else { "server" }.into(),
         live_error: String::new(),
-        auth_from: "凭据管理器".into(),
+        auth_from: if from_sandbox { "凭据管理器 · 沙箱端点回退" } else { "凭据管理器" }.into(),
         granted_total: None,
         trend: Value::Null,
     };
@@ -1119,7 +1164,11 @@ fn refresh_quota(name: &str) -> Result<Value, String> {
     let next = crate::local_quota::apply(&latest, &q);
     reg::save_instance_checked(APP, &next)?;
     Ok(json!({
-        "msg": format!("额度已更新：最紧一档剩 {}%", tightest.map(|t| t as i64).unwrap_or(0)),
+        "msg": format!(
+            "额度已更新：最紧一档剩 {}%{}",
+            tightest.map(|t| t as i64).unwrap_or(0),
+            if from_sandbox { "（来自 daily 沙箱端点回退）" } else { "" }
+        ),
         "quota_state": "ready",
     }))
 }
@@ -1722,6 +1771,25 @@ mod tests {
         std.trim_end_matches('=').replace('+', "-").replace('/', "_")
     }
 
+    #[test]
+    fn prism_requires_cdp_respects_installation_and_enabled_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert!(!prism_requires_cdp(home), "未安装 Obsidian Prism 时不应加参数");
+
+        let plugin_dir = home.join(".gemini").join("config").join("plugins").join("obsidian-prism");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("plugin.json"), r#"{"name":"obsidian-prism"}"#).unwrap();
+        assert!(prism_requires_cdp(home), "已安装且未配置禁用时应加参数");
+
+        let cfg = home.join(".gemini").join("config").join("config.json");
+        fs::write(&cfg, r#"{"plugins":{"obsidian-prism":{"enabled":true}}}"#).unwrap();
+        assert!(prism_requires_cdp(home), "显式启用时应加参数");
+
+        fs::write(&cfg, r#"{"plugins":{"obsidian-prism":{"enabled":false}}}"#).unwrap();
+        assert!(!prism_requires_cdp(home), "显式禁用时不应加参数");
+    }
+
     /// 真机端到端：拿保管箱里的真实凭据跑一遍 read_quota。
     /// 需要网络 + 已解锁的保管箱，默认忽略；改了降级/聚合逻辑后手动跑一次验收：
     /// `cargo test --bin agent-cockpit antigravity::tests::live_read_quota -- --ignored --nocapture`
@@ -1732,8 +1800,8 @@ mod tests {
         let email = std::env::var("AG_LIVE_EMAIL")
             .expect("需设置 AG_LIVE_EMAIL 指向保管箱里已有凭据的账号");
         let payload = snapshot_for_email(&email).expect("保管箱里应有该账号凭据");
-        let (tier, portions) = read_quota(&payload).expect("应能读到额度");
-        println!("tier = {tier}");
+        let (tier, portions, from_sandbox) = read_quota(&payload).expect("应能读到额度");
+        println!("tier = {tier}, from_sandbox = {from_sandbox}");
         for p in &portions {
             println!(
                 "  {} | left={:?} | expires={}",

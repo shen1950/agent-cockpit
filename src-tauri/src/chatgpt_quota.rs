@@ -145,12 +145,76 @@ fn parse_usage(body:&Value,expected_id:&str)->Result<Value,ProbeError>{
     let mut windows=Vec::new();
     for (key,id,label) in [("primary_window","5h","5 小时"),("secondary_window","weekly","每周")]{
         let item=&body["rate_limit"][key];if item.is_null(){continue;}
+        let (id,label)=match number(&item["limit_window_seconds"]){
+            Some(604800.0)=>("weekly","每周"),
+            Some(18000.0)=>("5h","5 小时"),
+            _=>(id,label),
+        };
         let used=number(&item["used_percent"]).filter(|v|(0.0..=100.0).contains(v)).ok_or_else(||ProbeError::local("额度窗口缺少有效的使用百分比"))?;
         let reset=number(&item["reset_at"]).map(|n|n as i64).or_else(||number(&item["reset_after_seconds"]).map(|n|now() as i64+n.max(0.0) as i64));
         windows.push(json!({"id":id,"label":label,"used_percent":used,"remaining_percent":100.0-used,"reset_at":reset,"limit_window_seconds":item["limit_window_seconds"]}));
     }
     if windows.is_empty(){return Err(ProbeError::local("官方接口未返回这个账号的额度窗口"));}
-    Ok(json!({"state":"live","mode":"chatgpt","fetched_at":now(),"windows":windows,"balance":null,"plan":body["plan_type"],"provider":"chatgpt.com","message":"已从官方服务读取实时额度"}))
+    let mut value=json!({"state":"live","mode":"chatgpt","fetched_at":now(),"windows":windows,"balance":null,"plan":body["plan_type"],"provider":"chatgpt.com","message":"已从官方服务读取实时额度"});
+    let credits=&body["rate_limit_reset_credits"];
+    if let Some(available)=number(&credits["available_count"]){
+        value["reset_credits"]=json!({"available":available.max(0.0) as i64,"applicable":number(&credits["applicable_available_count"]).map(|n|n.max(0.0) as i64).unwrap_or(available.max(0.0) as i64)});
+    }
+    Ok(value)
+}
+// The expiry ledger handles short windows. Only record weekly quota resets here.
+fn history_events(old:&Value,new:&Value,at:i64)->Vec<Value>{
+    let mut events=Vec::new();
+    let old_windows=old["windows"].as_array().filter(|w|!w.is_empty());
+    let new_windows=new["windows"].as_array();
+    let (Some(old_windows),Some(new_windows))=(old_windows,new_windows) else{return events};
+    let old_cards=old["reset_credits"]["available"].as_i64();
+    let new_cards=new["reset_credits"]["available"].as_i64();
+    let mut early_idx=None;
+    for w in new_windows{
+        let id=w["id"].as_str().unwrap_or("");
+        if id!="weekly"||!events.is_empty(){continue;}
+        let Some(o)=old_windows.iter().find(|o|o["id"].as_str()==Some(id)) else{continue};
+        let (Some(or),Some(nr))=(o["reset_at"].as_i64(),w["reset_at"].as_i64()) else{continue};
+        if nr<=or+60{continue;}
+        let window_secs=w["limit_window_seconds"].as_i64().or_else(||o["limit_window_seconds"].as_i64()).unwrap_or(604800);
+        let from_used=o["used_percent"].as_f64().unwrap_or(0.0);
+        let to_used=w["used_percent"].as_f64().unwrap_or(0.0);
+        // 空闲窗口的 reset_at 会随刷新小幅后推（每次几百秒、用量仍是 0），不是真重置。
+        if from_used-to_used<1.0&&nr-or<window_secs/2{continue;}
+        let due=or<=at+60;
+        if !due{early_idx=Some(events.len());}
+        events.push(json!({"at":at,"window":id,"kind":if due{"due"}else{"early"},
+            "from_used":from_used,"to_used":to_used,
+            "from_reset_at":or,"to_reset_at":nr}));
+    }
+    if let (Some(before),Some(after))=(old_cards,new_cards){
+        if after<before{
+            match early_idx{
+                Some(i)=>{events[i]["kind"]=json!("card");events[i]["cards_used"]=json!(before-after);},
+                None=>events.push(json!({"at":at,"kind":"card_used","count":before-after})),
+            }
+        }else if after>before{
+            events.push(json!({"at":at,"kind":"card_added","count":after-before}));
+        }
+    }
+    events
+}
+fn merge_history(old:&Value,new:&Value,at:i64,same_account:bool)->(Vec<Value>,Vec<Value>){
+    if !same_account{return (Vec::new(),Vec::new());}
+    let mut weekly=Vec::new();
+    let mut cards=old["card_history"].as_array().cloned().unwrap_or_default();
+    let mut events=old["history"].as_array().cloned().unwrap_or_default();
+    if new["state"]=="live"{events.extend(history_events(old,new,at));}
+    // Upgrade legacy mixed histories without relabelling 5h resets as weekly.
+    for event in events{
+        if event["window"]=="5h"&&event["kind"]=="card"{
+            // Preserve card use when retiring legacy short-window events.
+            cards.push(json!({"kind":"card_used","at":event["at"],"count":event["cards_used"].as_u64().unwrap_or(1)}));
+        }else if event["window"]=="weekly"{weekly.push(event);}
+        else if matches!(event["kind"].as_str(),Some("card_added"|"card_used")){cards.push(event);}
+    }
+    (weekly,cards)
 }
 fn refresh_auth(m:&Value,old:&Value,agent:&ureq::Agent)->Result<Value,ProbeError>{
     // Let an active official client own token rotation. A manager rotating its
@@ -173,12 +237,18 @@ fn refresh_auth(m:&Value,old:&Value,agent:&ureq::Agent)->Result<Value,ProbeError
     atomic_write(&h.join("auth.json"),&serde_json::to_vec_pretty(&updated).map_err(|_|ProbeError::local("续期凭据序列化失败"))?).map_err(|s|ProbeError::local(&s))?;
     Ok(updated)
 }
+fn token_expired(token:&str,current_time:u64)->bool{
+    number(&claims(token)["exp"]).is_some_and(|exp|exp<=current_time as f64)
+}
+fn should_refresh_after_error(status:Option<u16>,token:&str,current_time:u64)->bool{
+    status==Some(401)||(status==Some(403)&&token_expired(token,current_time))
+}
 fn fetch_oauth(m:&Value,auth:&Value,agent:&ureq::Agent)->Result<Value,ProbeError>{
     let access=auth["tokens"]["access_token"].as_str().unwrap_or("");let id=account_id(auth);
     let reply=get_json(agent,USAGE_URL,access,true,&id);
     match reply{
         Ok(body)=>parse_usage(&body,&id),
-        Err(e) if e.status==Some(401)=>{let updated=refresh_auth(m,auth,agent)?;let id=account_id(&updated);let body=get_json(agent,USAGE_URL,updated["tokens"]["access_token"].as_str().unwrap_or(""),true,&id)?;parse_usage(&body,&id)},
+        Err(e) if should_refresh_after_error(e.status,access,now())=>{let updated=refresh_auth(m,auth,agent)?;let id=account_id(&updated);let body=get_json(agent,USAGE_URL,updated["tokens"]["access_token"].as_str().unwrap_or(""),true,&id)?;parse_usage(&body,&id)},
         Err(e)=>Err(e),
     }
 }
@@ -294,13 +364,23 @@ fn perform_refresh(m:&Value)->Result<Value,String>{
             v["message"]=json!(e.message);v["http_status"]=json!(e.status);v["attempted_at"]=json!(now());v
         }
     };
+    // A temporary authentication read failure is not an account change.
+    if expected.is_empty() && current["chatgpt_quota"]["identity"].as_str().is_some_and(|id|!id.is_empty()){
+        return Ok(json!({"quota":value,"msg":"暂时无法确认账号，已保留上次记录"}));
+    }
     let _guard=IO_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut latest=meta(current["name"].as_str().unwrap_or(""))?;
     if latest["chatgpt_home"]!=current["chatgpt_home"]{return Err("账号目录已变化，请重新读取额度".into());}
     if !expected.is_empty()&&current_identity(&latest).is_ok_and(|id|id!=expected){return Err("账号凭据已变化，请重新读取额度".into());}
     // Successful token rotation keeps the same account identity; derive again
     // after probing so the new snapshot belongs to the current auth generation.
-    value["identity"]=json!(current_identity(&latest).unwrap_or(expected));
+    let identity=current_identity(&latest).unwrap_or(expected);
+    let old_quota=latest["chatgpt_quota"].clone();
+    let same=!identity.is_empty()&&old_quota["identity"].as_str()==Some(identity.as_str());
+    let (weekly,cards)=merge_history(&old_quota,&value,now() as i64,same);
+    value["history"]=Value::Array(weekly);
+    value["card_history"]=Value::Array(cards);
+    value["identity"]=json!(identity);
     latest["chatgpt_quota"]=value.clone();reg::save_instance_checked(APP,&latest)?;
     value.as_object_mut().map(|v|v.remove("identity"));
     Ok(json!({"quota":value,"msg":"额度读取已完成"}))
@@ -310,6 +390,75 @@ fn perform_refresh(m:&Value)->Result<Value,String>{
     use super::*;
     #[test]fn official_windows_keep_real_zero_and_reset(){let body=json!({"account_id":"a","plan_type":"plus","rate_limit":{"primary_window":{"used_percent":100,"reset_after_seconds":120},"secondary_window":{"used_percent":0,"reset_at":1900000000}}});let v=parse_usage(&body,"a").unwrap();assert_eq!(v["windows"][0]["remaining_percent"],0.0);assert_eq!(v["windows"][1]["remaining_percent"],100.0);assert_eq!(v["windows"][1]["reset_at"],1900000000);assert!(parse_usage(&body,"b").is_err());}
     #[test]fn missing_windows_are_not_fabricated(){assert!(parse_usage(&json!({"rate_limit":{}}),"").is_err());assert!(parse_usage(&json!({"rate_limit":{"primary_window":{"used_percent":101}}}),"").is_err());}
+    #[test]fn weekly_primary_and_legacy_short_card_are_not_lost(){
+        let snap=|end|parse_usage(&json!({"rate_limit":{"primary_window":{
+            "limit_window_seconds":604800,"used_percent":20,"reset_at":end
+        }}}),"").unwrap();
+        let mut old=snap(1000);
+        old["history"]=json!([{"at":1,"kind":"card","window":"5h","cards_used":2}]);
+        let (weekly,cards)=merge_history(&old,&snap(605800),1300,true);
+        assert_eq!(weekly.len(),1);
+        assert_eq!(weekly[0]["window"],"weekly");
+        assert_eq!(cards,vec![json!({"at":1,"kind":"card_used","count":2})]);
+    }
+    #[test]fn parse_usage_keeps_reset_credit_counts(){
+        let body=json!({"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":0,"reset_at":100}},"rate_limit_reset_credits":{"available_count":2,"applicable_available_count":1}});
+        let v=parse_usage(&body,"").unwrap();assert_eq!(v["reset_credits"]["available"],2);assert_eq!(v["reset_credits"]["applicable"],1);
+        let v=parse_usage(&json!({"rate_limit":{"primary_window":{"used_percent":0,"reset_at":100}}}),"").unwrap();assert!(v["reset_credits"].is_null());
+    }
+    #[test]fn history_distinguishes_due_early_card_and_card_changes(){
+        let win=|used:f64,rst:i64|json!({"id":"weekly","used_percent":used,"reset_at":rst});
+        let old=json!({"windows":[win(27.0,4000)],"reset_credits":{"available":1}});
+        let new=json!({"state":"live","windows":[win(0.0,4000+604800)],"reset_credits":{"available":1}});
+        let h=history_events(&old,&new,5000);assert_eq!(h.len(),1);assert_eq!(h[0]["kind"],"due");
+        let old=json!({"windows":[win(27.0,9000)],"reset_credits":{"available":0}});
+        let new=json!({"state":"live","windows":[win(0.0,15000)],"reset_credits":{"available":0}});
+        let h=history_events(&old,&new,5000);assert_eq!(h.len(),1);assert_eq!(h[0]["kind"],"early");
+        let new=json!({"state":"live","windows":[win(0.0,15000)],"reset_credits":{"available":0}});
+        let old=json!({"windows":[win(27.0,9000)],"reset_credits":{"available":1}});
+        let h=history_events(&old,&new,5000);assert_eq!(h.len(),1);assert_eq!(h[0]["kind"],"card");assert_eq!(h[0]["cards_used"],1);
+        let old=json!({"windows":[win(27.0,9000)],"reset_credits":{"available":0}});
+        let new=json!({"state":"live","windows":[win(27.0,9000)],"reset_credits":{"available":2}});
+        let h=history_events(&old,&new,5000);assert_eq!(h.len(),1);assert_eq!(h[0]["kind"],"card_added");assert_eq!(h[0]["count"],2);
+        let new=json!({"state":"live","windows":[win(27.0,9001)],"reset_credits":{"available":0}});
+        let old=json!({"windows":[win(27.0,9000)],"reset_credits":{"available":0}});
+        assert!(history_events(&old,&new,5000).is_empty());
+    }
+    #[test]fn only_weekly_resets_are_logged_even_when_both_windows_change(){
+        let snap=|short,week|json!({"state":"live","windows":[
+            {"id":"5h","used_percent":short,"reset_at":if short==100{4000}else{22000}},
+            {"id":"weekly","used_percent":week,"reset_at":if week==76{4000}else{608800}}
+        ]});
+        let old=snap(100,76);
+        assert!(history_events(&old,&snap(0,76),5000).is_empty());
+        let h=history_events(&old,&snap(0,0),5000);
+        assert_eq!(h.len(),1);
+        assert_eq!(h[0]["window"],"weekly");
+        assert_eq!(h[0]["from_reset_at"],4000);
+        assert_eq!(h[0]["at"],5000);
+        assert_eq!(h[0]["kind"],"due");
+        let idle=|end|json!({"windows":[{"id":"weekly","used_percent":0,"reset_at":end}]});
+        assert!(history_events(&idle(9000),&idle(9310),5000).is_empty());
+    }
+    #[test]fn weekly_history_keeps_all_cycles_and_separates_cards_and_accounts(){
+        let mut history:Vec<_>=(0..52).map(|n|json!({"window":"weekly","kind":"due","at":n})).collect();
+        history.push(json!({"window":"5h","kind":"due"}));
+        history.push(json!({"kind":"card_added","count":1}));
+        let old=json!({"history":history,"windows":[{"id":"weekly","used_percent":70,"reset_at":4000}]});
+        let mut new=json!({"state":"cached","windows":[{"id":"weekly","used_percent":0,"reset_at":608800}]});
+        let (prior,cards)=merge_history(&old,&new,5000,true);
+        assert_eq!(prior.len(),52);
+        assert_eq!(cards.len(),1);
+        assert_eq!(merge_history(&old,&new,5000,false),(vec![],vec![]));
+        new["state"]=json!("live");
+        let (all,cards)=merge_history(&old,&new,5000,true);
+        assert_eq!(all.len(),53);
+        assert_eq!(all[0]["at"],0);
+        assert_eq!(all[52]["kind"],"due");
+        new["history"]=json!(all);
+        new["card_history"]=json!(cards);
+        assert_eq!(merge_history(&new,&new,5010,true),(all,cards));
+    }
     #[test]fn display_currency_does_not_use_raw_quota_multiplier(){let b=token_balance(&json!({"data":{"total_granted":900000000,"display":{"remaining":0,"total":180,"unit":"CNY"}}})).unwrap();assert_eq!(b["remaining"],0.0);assert_eq!(b["used"],180.0);assert_eq!(b["currency"],"CNY");}
     #[test]fn legacy_billing_divides_hundredths_and_does_not_guess_currency(){let b=billing_balance(&json!({"hard_limit_usd":90}),&json!({"total_usage":2000})).unwrap();assert_eq!(b["remaining"],70.0);assert_eq!(b["used"],20.0);assert_eq!(b["unit"],"");assert!(b["currency"].is_null());}
     #[test]fn provider_urls_reject_credentials_and_remote_plain_http(){for bad in ["https://user:secret@site.example/v1","https://site.example/v1?token=secret","http://site.example/v1","https://site.example/a/../v1"]{assert!(provider(bad).is_err());}let p=provider("https://api.aiwelink.cc/v1/").unwrap();assert_eq!(p.root,"https://api.aiwelink.cc");assert!(provider("http://127.0.0.1:8788/v1").is_ok());}
@@ -317,6 +466,19 @@ fn perform_refresh(m:&Value)->Result<Value,String>{
     #[test]fn sub2api_balance_preserves_explicit_currency_and_zero(){let b=sub2api_balance(&json!({"balance":0,"unit":"USD"})).unwrap();assert_eq!(b["remaining"],0.0);assert_eq!(b["currency"],"USD");let b=sub2api_balance(&json!({"quota":{"limit":20,"used":3,"unit":"CNY"}})).unwrap();assert_eq!(b["remaining"],17.0);}
     #[test]fn windows_proxy_formats_are_supported(){assert_eq!(proxy_address("https=127.0.0.1:7890;http=127.0.0.1:7890").as_deref(),Some("http://127.0.0.1:7890"));assert_eq!(proxy_address("127.0.0.1:7890").as_deref(),Some("http://127.0.0.1:7890"));}
     #[test]fn cache_identity_separates_keys_and_origins(){let a=json!({"OPENAI_API_KEY":"synthetic-one"});let b=json!({"OPENAI_API_KEY":"synthetic-two"});assert_ne!(identity(&a,"https://one.invalid"),identity(&b,"https://one.invalid"));assert_ne!(identity(&a,"https://one.invalid"),identity(&a,"https://two.invalid"));}
+    #[test]fn refresh_decision_handles_401_and_expired_403(){
+        // {"exp":1000}, {"exp":1001}, {"exp":2000}, {"sub":"u"}
+        let expired="h.eyJleHAiOjEwMDB9.s";
+        let exact="h.eyJleHAiOjEwMDF9.s";
+        let fresh="h.eyJleHAiOjIwMDB9.s";
+        let no_exp="h.eyJzdWIiOiJ1In0.s";
+        assert!(should_refresh_after_error(Some(401),fresh,1001));
+        assert!(should_refresh_after_error(Some(403),expired,1001));
+        assert!(should_refresh_after_error(Some(403),exact,1001));
+        assert!(!should_refresh_after_error(Some(403),fresh,1001));
+        assert!(!should_refresh_after_error(Some(403),no_exp,1001));
+        assert!(!should_refresh_after_error(Some(500),expired,1001));
+    }
     #[test]#[ignore="opt-in read-only requests using registered accounts; never prints secrets"]
     fn live_registered_chatgpt_quotas(){
         if std::env::var("AGENTCOCKPIT_QUOTA_SMOKE").as_deref()!=Ok("1"){return;}

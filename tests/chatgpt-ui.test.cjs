@@ -260,7 +260,7 @@ test('ChatGPT detail navigation follows use order and does not expose a generic 
   s.context.renderDetail();
   const nav = s.dom.get('im-nav');
   assert.deepEqual(descendants(nav).filter(n => n.tag === 'button').map(text),
-    ['账号概览', '登录管理', '运行管理', '额度与用量', '对话与项目', '文件位置', '移除账号']);
+    ['账号概览', '登录管理', '运行管理', '额度与用量', '对话与项目', '文件位置', '移除账号 / 实例']);
   assert.equal(s.dom.get('im-save').hidden, true);
   await button(nav, '文件位置').action();
   assert.equal(s.context.S.detail.sec, 'data');
@@ -280,6 +280,98 @@ test('quota windows show remaining values and a real zero API balance is retaine
   assert.doesNotMatch(text(api), /旧缓存|读不到服务端/);
 });
 
+test('quota panel shows the subscription type for chatgpt accounts', () => {
+  const s = setup();
+  const render = (auth, quota) => text(s.context.chatgptQuotaPanel({ app: 'codex-desktop', name: 'sample', chatgpt_auth: auth, chatgpt_quota: quota }));
+  assert.match(render({ mode: 'chatgpt', has_auth: true, plan: 'plus' }, { state: 'live', fetched_at: 1, plan: 'plus', windows: [] }), /订阅类型Plus/);
+  assert.match(render({ mode: 'chatgpt', has_auth: true, plan: 'free' }, { state: 'live', fetched_at: 1, plan: 'free', windows: [] }), /订阅类型Free/);
+  assert.match(render({ mode: 'chatgpt', has_auth: true, plan: 'plus' }, { state: 'live', fetched_at: 1, windows: [] }), /订阅类型Plus/);
+  const api = render({ mode: 'apikey', has_auth: true }, { state: 'live', fetched_at: 1, mode: 'apikey', windows: [], balance: { remaining: 1, unit: 'USD' } });
+  assert.match(api, /API 余额/); assert.doesNotMatch(api, /订阅类型/);
+  assert.match(render({}, { state: 'loading', windows: [] }), /订阅类型未提供/);
+});
+
+test('the account card quota panel drops the subscription row because the name line already carries the plan badge', () => {
+  const s = setup();
+  const instance = { app: 'codex-desktop', name: 'sample',
+    chatgpt_auth: { mode: 'chatgpt', has_auth: true, plan: 'plus', subscription_active_until: '2027-01-12' },
+    chatgpt_quota: { state: 'live', fetched_at: 1700000000, plan: 'plus',
+      windows: [{ id: '5h', remaining_percent: 100 }, { id: 'weekly', remaining_percent: 100 }] } };
+  const cardPanel = s.context.chatgptQuotaPanel(instance, { compact: true, planBadge: true });
+  assert.doesNotMatch(text(cardPanel), /订阅类型/);
+  assert.match(text(cardPanel), /本期订阅截至2027年1月12日/); assert.match(text(cardPanel), /5 小时限额剩余 100%/);
+  // 没带 planBadge 的调用方（账号设置的概览 / 额度页）没有徽章，这一行仍是唯一来源
+  assert.match(text(s.context.chatgptQuotaPanel(instance, { compact: true })), /订阅类型Plus/);
+  assert.match(text(s.context.chatgptQuotaPanel(instance)), /订阅类型Plus/);
+  // 账号卡必须真的带 planBadge，并且名字旁带徽章，否则套餐信息两头落空
+  const app = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
+  assert.match(app, /chatgptQuotaPanel\(i, \{ compact: true, planBadge: true \}\)/);
+  const nameLine = /el\('div', \{ class: 'nm' \}[^;]*planMark\(i\),/.exec(app);
+  assert.ok(nameLine, 'card name line should carry planMark');
+});
+
+test('reset credits and reset history stay on the quota panel', () => {
+  const s = setup();
+  const instance = { app: 'codex-desktop', name: 'plus', chatgpt_auth: { mode: 'chatgpt' }, chatgpt_quota: {
+    state: 'live', fetched_at: 1797500000, windows: [{ id: 'weekly', used_percent: 2, reset_at: 1798091161 }],
+    reset_credits: { available: 2, applicable: 2 },
+    history: [
+      { at: 1796900000, window: 'weekly', kind: 'due', from_used: 60, to_used: 0 },
+      { at: 1797000000, kind: 'card_added', count: 1 },
+      { at: 1797486362, window: '5h', kind: 'early', from_used: 40, to_used: 0 },
+      { at: 1797486363, window: 'weekly', kind: 'card', from_used: 27, to_used: 0 }
+    ] } };
+  const panel = s.context.chatgptQuotaPanel(instance);
+  const full = text(panel);
+  assert.match(full, /重置卡可用 2 张/);
+  assert.match(full, /周额度重置记录查看全部（2）/);
+  assert.match(full, /用重置卡重置 · 剩余 73% → 100%/);
+  assert.doesNotMatch(full, /40% →|获得重置卡|5 小时额度提前重置/);
+  const opened = [];
+  s.context.document.body.appendChild = dialog => {
+    dialog.showModal = () => opened.push(dialog);
+    dialog.close = () => dialog.events.close();
+    dialog.remove = () => opened.pop();
+  };
+  button(panel, '查看全部（2）').action();
+  assert.match(text(opened[0]), /plus.*73% → 100%.*40% → 100%/);
+  assert.doesNotMatch(text(opened[0]), /获得重置卡|提前重置/);
+  button(opened[0], '关闭').action();
+  assert.equal(opened.length, 0);
+  button(panel, '查看变动（2）').action();
+  assert.match(text(opened[0]), /使用重置卡 ×1.*获得重置卡 ×1/);
+  assert.doesNotMatch(text(opened[0]), /周额度|提前重置/);
+  const compact = text(s.context.chatgptQuotaPanel(instance, { compact: true }));
+  assert.match(compact, /每周限额|每周/);
+  assert.doesNotMatch(compact, /重置卡|重置记录|提前重置|用重置卡/);
+  const plain = text(s.context.chatgptQuotaPanel({ app: 'codex-desktop', name: 'old', chatgpt_auth: { mode: 'chatgpt' },
+    chatgpt_quota: { state: 'live', fetched_at: 1797500000, windows: [{ id: '5h', used_percent: 10, reset_at: 1797504374 }] } }));
+  assert.doesNotMatch(plain, /重置卡|重置记录/);
+  const zero = text(s.context.chatgptQuotaPanel({ app: 'codex-desktop', name: 'zero', chatgpt_auth: { mode: 'chatgpt' },
+    chatgpt_quota: { state: 'live', fetched_at: 1797500000, windows: [{ id: '5h', used_percent: 10, reset_at: 1797504374 }],
+      reset_credits: { available: 0, applicable: 0 }, history: [] } }));
+  assert.match(zero, /重置卡0 张/); assert.doesNotMatch(zero, /重置记录/);
+});
+
+test('weekly history stays compact, ignores old 5h events and uses the original deadline', () => {
+  const { context, instance } = setup('client', false, { auth: { mode: 'chatgpt' } });
+  const history = Array.from({ length: 10 }, () => ({ window: '5h', kind: 'due', at: 1797500000 }));
+  instance.chatgpt_quota = { state: 'live', windows: [{ id: '5h', used_percent: 5 }, { id: 'weekly', used_percent: 60 }], history };
+  const empty = text(context.chatgptQuotaPanel(instance));
+  assert.match(empty, /5 小时限额剩余 95%/);
+  assert.match(empty, /周额度重置记录暂无记录/);
+  assert.doesNotMatch(empty, /查看全部|到点重置/);
+  history.unshift(...Array.from({ length: 80 }, (_, i) => ({
+    window: 'weekly', kind: 'due', from_reset_at: 1700000000 + i * 604800,
+    at: 1700050000 + i * 604800, from_used: 90, to_used: 0
+  })));
+  const full = text(context.chatgptQuotaPanel(instance));
+  assert.match(full, /查看全部（80）/);
+  assert.equal(full.match(/到点重置/g).length, 1);
+  assert.ok(full.includes(context.chatgptResetTime({ kind: 'due', from_reset_at: history[79].from_reset_at })));
+  assert.doesNotMatch(full, /发现/);
+});
+
 test('a first quota failure is not described as cached data', () => {
   const s = setup();
   const panel = s.context.chatgptQuotaPanel({ app: 'codex-desktop', name: 'api', chatgpt_auth: { mode: 'apikey' },
@@ -291,7 +383,7 @@ test('a first quota failure is not described as cached data', () => {
 
 test('ChatGPT card refresh controls share one request and only disable their own account', async () => {
   const app = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
-  assert.match(app, /reap, i\.app === 'codex-desktop' \? chatgptQuotaRefreshButton\(i\) : pull, usageDetail/);
+  assert.match(app, /reap, i\.app === 'codex-desktop' \? chatgptQuotaRefreshButton\(i\) : pull,[\s\S]{0,200}?usageDetail/);
   const s = setup();
   const { context, instance } = s;
   context.S.data.instances = [instance];

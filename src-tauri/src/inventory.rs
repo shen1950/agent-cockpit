@@ -479,8 +479,118 @@ fn sync_candidates(store: &mut DiscoveryStore, candidates: &[Candidate]) -> Resu
     }
     // 先确保持久化入口，不能留下一个丢了参数的共享宿主。
     write_json(&state_file(), &store)?;
-    reg::reconcile_discovered(kept, &rejected_ids(candidates, &previous))?;
+    reg::reconcile_discovered(kept.clone(), &rejected_ids(candidates, &previous))?;
+    // 旧条目的 exe 已随自升级失效（版本目录被换掉），而同一宿主的新版本已经被盘点收成
+    // 新条目时，把账号卡、排序、隐藏、路径覆盖与到期记录整体迁到新条目，旧条目退出。
+    // 不迁的话侧栏会同时挂两张同名卡，旧卡上的账号和「打开客户端」都指向已删除的 exe。
+    let moves = successor_migrations(&previous, &kept);
+    if !moves.is_empty() { migrate_successors(&moves, store)?; }
     Ok(repaired)
+}
+
+/// 旧条目 → 新条目 的接替关系：仅当旧条目的 exe 文件已不存在、且恰有一个新条目的 exe
+/// 与它落在同一个宿主（路径去掉版本号目录后一致、文件名相同）时才迁移。
+/// 旧 exe 还在（只是快捷方式丢了）或候选不唯一时都不动，避免误把两台安装并成一张卡。
+fn successor_migrations(previous: &[AppDef], fresh: &[AppDef]) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for old in previous {
+        let Some(old_exe) = old.exes.first() else { continue };
+        if old_exe.trim().is_empty() || Path::new(old_exe).is_file() { continue; }
+        let key = classifier::stable_path(old_exe);
+        if key.is_empty() { continue; }
+        let hits: Vec<&AppDef> = fresh.iter().filter(|n| n.id != old.id
+            && n.exes.first().is_some_and(|e| Path::new(e).is_file() && classifier::stable_path(e) == key)).collect();
+        if hits.len() != 1 { continue; }
+        out.push((old.id.clone(), hits[0].id.clone(), hits[0].exes[0].clone()));
+    }
+    out
+}
+
+/// 在配置对象上做条目换名：排序原位替换并去重、隐藏同步、换号/能力覆盖键跟着搬。
+fn migrate_config_ids(cfg: &mut Value, old: &str, new: &str) -> bool {
+    if old.is_empty() || new.is_empty() || old == new { return false; }
+    let mut changed = false;
+    let swap = |list: &mut Vec<String>| -> bool {
+        let mut hit = false;
+        for x in list.iter_mut() {
+            if x == old { *x = new.to_string(); hit = true; }
+        }
+        if hit {
+            let mut seen = HashSet::new();
+            list.retain(|x| seen.insert(x.clone()));
+        }
+        hit
+    };
+    if let Some(order) = cfg["settings"]["app_order"].as_array() {
+        let mut list: Vec<String> = order.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        if swap(&mut list) { cfg["settings"]["app_order"] = json!(list); changed = true; }
+    }
+    if let Some(hidden) = cfg["hidden"].as_array() {
+        let mut list: Vec<String> = hidden.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        if swap(&mut list) { cfg["hidden"] = json!(list); changed = true; }
+    }
+    for map in ["swaps", "app_caps"] {
+        if let Some(obj) = cfg[map].as_object_mut() {
+            if let Some(v) = obj.remove(old) {
+                obj.entry(new.to_string()).or_insert(v);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// 把 base/instances/<old> 下的账号卡搬到新条目目录并改写卡片里的 app 字段。
+/// 目标已有同名卡时不覆盖（保留现状）；旧目录搬空后只删空目录本身。
+fn migrate_instances_in(base: &Path, old: &str, new: &str) -> Result<usize, String> {
+    let src = base.join("instances").join(old);
+    let dst = base.join("instances").join(new);
+    let Ok(rd) = fs::read_dir(&src) else { return Ok(0) };
+    let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path())
+        .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false)).collect();
+    files.sort();
+    let mut moved = 0usize;
+    for path in files {
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let Some(mut card) = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
+        let target = dst.join(path.file_name().unwrap());
+        if target.exists() { continue; }
+        if let Some(obj) = card.as_object_mut() { obj.insert("app".into(), json!(new)); }
+        fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
+        let body = serde_json::to_string_pretty(&card).map_err(|e| e.to_string())?;
+        let tmp = target.with_extension("json.tmp-migrate");
+        fs::write(&tmp, &body).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&path);
+        if crate::secrets::available() {
+            let from = reg::token_id(old, name);
+            if let Some(t) = crate::secrets::get(&from) {
+                crate::secrets::put(&reg::token_id(new, name), &t);
+                crate::secrets::remove(&from);
+                let _ = crate::secrets::flush();
+            }
+        }
+        moved += 1;
+    }
+    if moved > 0 && fs::read_dir(&src).map(|mut r| r.next().is_none()).unwrap_or(false) {
+        let _ = fs::remove_dir(&src);
+    }
+    Ok(moved)
+}
+
+fn migrate_successors(moves: &[(String, String, String)], store: &mut DiscoveryStore) -> Result<(), String> {
+    for (old, new, new_exe) in moves {
+        let mut cfg = reg::load_config();
+        if migrate_config_ids(&mut cfg, old, new) { reg::save_config_checked(&cfg)?; }
+        migrate_instances_in(&reg::base_dir(), old, new)?;
+        reg::clear_exe_override(old);
+        reg::set_exe_override_checked(new, new_exe)?;
+        crate::expiry_ledger::migrate_app_id(old, new)?;
+        if let Some(launch) = store.launchers.remove(old) { store.launchers.entry(new.clone()).or_insert(launch); }
+        if let Some(key) = store.launcher_keys.remove(old) { store.launcher_keys.entry(new.clone()).or_insert(key); }
+        reg::forget_discovered_checked(old)?;
+    }
+    write_json(&state_file(), store)
 }
 
 fn view_of(store: &DiscoveryStore, candidates: &[Candidate], rules_error: &str) -> Value {
@@ -1260,5 +1370,100 @@ mod tests {
         let mut store=DiscoveryStore {version:1,..Default::default()}; store.decisions.insert("sample".into(),"include".into());
         write_json(&path,&store).unwrap(); store.decisions.insert("second".into(),"exclude".into()); write_json(&path,&store).unwrap();
         let read:DiscoveryStore=serde_json::from_slice(&fs::read(path).unwrap()).unwrap(); assert_eq!(read.decisions.len(),2);
+    }
+
+    // ---- 旧条目在新版路径下自动迁移（自升级换版本目录） ----
+
+    fn app_with_exe(id: &str, name: &str, exe: &str) -> AppDef {
+        crate::agent_capabilities::new_entry(id.into(), name.into(), exe.into())
+    }
+
+    #[test]
+    fn successor_only_when_old_exe_is_gone_and_new_host_is_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_exe = dir.path().join("HyperConnect/2.0.5.610/hyperConnect.exe");
+        let new_exe = dir.path().join("HyperConnect/2.0.6.644/hyperConnect.exe");
+        fs::create_dir_all(old_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(new_exe.parent().unwrap()).unwrap();
+        fs::write(&old_exe, b"old").unwrap();
+        fs::write(&new_exe, b"new").unwrap();
+        let old = app_with_exe("auto-超级小爱", "超级小爱", old_exe.to_string_lossy().as_ref());
+        let new = app_with_exe("auto-inventory-new", "超级小爱", new_exe.to_string_lossy().as_ref());
+
+        // 旧 exe 还在：不迁移（只是快捷方式丢了之类的场景）。
+        let same = successor_migrations(&[old.clone()], &[new.clone()]);
+        assert!(same.is_empty(), "旧 exe 仍在时不能把两条并成一条");
+
+        // 旧 exe 被升级删掉：唯一的新宿主条目接替。
+        fs::remove_file(&old_exe).unwrap();
+        let moves = successor_migrations(&[old.clone()], &[new.clone()]);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].0, "auto-超级小爱");
+        assert_eq!(moves[0].1, "auto-inventory-new");
+
+        // 同一宿主出现两个新候选：歧义，不迁。
+        let twin = app_with_exe("auto-inventory-twin", "超级小爱", new_exe.to_string_lossy().as_ref());
+        assert!(successor_migrations(&[old.clone()], &[new.clone(), twin]).is_empty());
+        // 新候选 exe 本身不存在（没落地）也不迁。
+        let ghost = app_with_exe("auto-inventory-ghost", "超级小爱", dir.path().join("HyperConnect/9.9.9/hyperConnect.exe").to_string_lossy().as_ref());
+        assert!(successor_migrations(&[old], &[ghost]).is_empty());
+    }
+
+    #[test]
+    fn config_ids_follow_the_new_entry_in_place() {
+        let mut cfg = json!({
+            "settings": { "app_order": ["workbuddy", "auto-超级小爱", "coze", "auto-超级小爱"] },
+            "hidden": ["auto-超级小爱", "auto-other"],
+            "swaps": { "auto-超级小爱": { "instance": "你鸭神永远是你鸭神" }, "traework-cn": {} },
+            "app_caps": { "auto-超级小爱": false },
+        });
+        assert!(migrate_config_ids(&mut cfg, "auto-超级小爱", "auto-inventory-new"));
+        assert_eq!(cfg["settings"]["app_order"], json!(["workbuddy", "auto-inventory-new", "coze"]));
+        assert_eq!(cfg["hidden"], json!(["auto-inventory-new", "auto-other"]));
+        assert!(cfg["swaps"].get("auto-超级小爱").is_none());
+        assert_eq!(cfg["swaps"]["auto-inventory-new"]["instance"], "你鸭神永远是你鸭神");
+        assert_eq!(cfg["swaps"]["traework-cn"], json!({}));
+        assert_eq!(cfg["app_caps"]["auto-inventory-new"], json!(false));
+        // 再跑一遍是幂等的。
+        assert!(!migrate_config_ids(&mut cfg, "auto-超级小爱", "auto-inventory-new"));
+        // 没出现过的 id 不动。
+        assert!(!migrate_config_ids(&mut cfg, "auto-never", "auto-other"));
+    }
+
+    #[test]
+    fn instance_cards_move_and_rewrite_app_without_overwriting_existing() {
+        let base = tempfile::tempdir().unwrap();
+        let old_dir = base.path().join("instances/auto-超级小爱");
+        let new_dir = base.path().join("instances/auto-inventory-new");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("甲.json"), json!({"app":"auto-超级小爱","name":"甲","quota_user_id":"1"}).to_string()).unwrap();
+        fs::write(old_dir.join("乙.json"), json!({"app":"auto-超级小爱","name":"乙"}).to_string()).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::write(new_dir.join("乙.json"), json!({"app":"auto-inventory-new","name":"乙","keep":true}).to_string()).unwrap();
+
+        let moved = migrate_instances_in(base.path(), "auto-超级小爱", "auto-inventory-new").unwrap();
+        assert_eq!(moved, 1, "目标已有同名卡的乙不覆盖");
+        let card: Value = serde_json::from_str(&fs::read_to_string(new_dir.join("甲.json")).unwrap()).unwrap();
+        assert_eq!(card["app"], "auto-inventory-new");
+        assert_eq!(card["quota_user_id"], "1");
+        assert!(old_dir.join("甲.json").exists() == false, "旧卡已移走");
+        assert!(old_dir.join("乙.json").exists(), "乙因冲突留在旧目录");
+        assert!(!old_dir.exists() == false, "旧目录还有冲突卡，不能删");
+        let kept: Value = serde_json::from_str(&fs::read_to_string(new_dir.join("乙.json")).unwrap()).unwrap();
+        assert_eq!(kept["keep"], true, "目标原卡内容保留");
+        assert_eq!(kept["app"], "auto-inventory-new");
+    }
+
+    #[test]
+    fn instance_dir_is_removed_only_after_all_cards_moved() {
+        let base = tempfile::tempdir().unwrap();
+        let old_dir = base.path().join("instances/auto-old");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("甲.json"), json!({"app":"auto-old","name":"甲"}).to_string()).unwrap();
+        let moved = migrate_instances_in(base.path(), "auto-old", "auto-new").unwrap();
+        assert_eq!(moved, 1);
+        assert!(!old_dir.exists(), "搬空后旧目录移除");
+        let card: Value = serde_json::from_str(&fs::read_to_string(base.path().join("instances/auto-new/甲.json")).unwrap()).unwrap();
+        assert_eq!(card["app"], "auto-new");
     }
 }

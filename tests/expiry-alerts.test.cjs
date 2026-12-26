@@ -607,3 +607,98 @@ test('ChatGPT 5 小时 / 每周额度窗口与订阅到期进入临期提醒，�
   ]);
   assert.match(mod.countdownText(rows[0].expiresTime, now.getTime(), rows[0].resettable), /后重置$/);
 });
+
+test('全量台账快照保留过去与 30 天外的到期项，弹窗视图仍按窗口过滤', async () => {
+  const calls = [];
+  const invoke = (name, payload) => { calls.push([name, payload]); return Promise.resolve({ ok: true }); };
+  const mod = api({ __TAURI__: { core: { invoke } } });
+  const data = state([
+    item('past', '2026-11-01', { left: 0, total: 10 }),
+    item('near', '2026-11-24'),
+    item('far', '2027-02-01'),
+  ]);
+  assert.deepEqual(plain(mod.collect(data, now).map(r => r.resourceId)), ['near']);
+  const all = mod.ledgerSnapshot(data, now);
+  assert.deepEqual(plain(all.map(r => r.resource_id).sort()), ['far', 'near', 'past']);
+  const past = all.find(r => r.resource_id === 'past');
+  assert.equal(past.expired, true);
+  assert.equal(past.amount, 0);
+  assert.equal(past.expires, '2026-11-01');
+  assert.equal(typeof past.key, 'string');
+  mod.syncLedger(data);
+  assert.equal(calls.length, 0); // 第一次在微任务里发
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'expiry_ledger_sync');
+  assert.equal(calls[0][1].rows.length, 3);
+  mod.syncLedger(data);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 1); // 没变化且 60 秒内不重复写
+});
+
+test('临期提醒支持自定义起止日期，更早的过期项按天数标注状态', () => {
+  const mod = api();
+  const data = state([
+    item('old', '2026-11-01', { left: 0, total: 10 }),
+    item('near', '2026-11-24'),
+    item('far', '2026-12-25'),
+  ]);
+  assert.deepEqual(plain(mod.collect(data, now).map(r => r.resourceId)), ['near']);
+  const ranged = mod.collect(data, now, { range: { from: '2026-11-01', to: '2026-12-31' } });
+  assert.deepEqual(plain(ranged.map(r => [r.resourceId, r.status])), [
+    ['old', '21 天前已过期'], ['near', '2 天后过期'], ['far', '33 天后过期'],
+  ]);
+  const onlyPast = mod.collect(data, now, { range: { from: '2026-10-01', to: '2026-11-10' } });
+  assert.deepEqual(plain(onlyPast.map(r => r.resourceId)), ['old']);
+});
+
+test('临期提醒卡片可调显示范围并记住选择', () => {
+  const instant = new Date(2026, 10, 22, 20, 41).getTime();
+  class Clock extends Date {
+    constructor(...args) { super(...(args.length ? args : [instant])); }
+    static now() { return instant; }
+  }
+  const elements = new Map();
+  function el(tag, attrs = {}, ...children) {
+    const node = { ...attrs, children, dataset: {}, listeners: {},
+      setAttribute(k, v) { this[k] = v; }, appendChild(child) { this.children.push(child); },
+      replaceChildren(...kids) { this.children = kids; }, focus() {},
+      addEventListener(k, fn) { this.listeners[k] = fn; }, querySelectorAll() { return []; },
+    };
+    for (const cls of (attrs.class || '').split(' ')) if (cls) elements.set(cls, node);
+    return node;
+  }
+  const mod = api({ Date: Clock, document: { body: { appendChild() {} }, addEventListener() {}, activeElement: null },
+    setInterval() { return 1; }, clearInterval() {} });
+  const data = state([
+    item('old', '2026-10-01', { left: 0, total: 10 }),
+    item('near', '2026-11-24'),
+    item('far', '2027-01-20'),
+  ]);
+  const storage = new Map();
+  const store = { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) };
+  const make = () => mod.create({ el, storage: store, notify() {}, onChange() {} });
+  const alerts = make();
+  alerts.update(data);
+  alerts.open();
+  const from = elements.get('expiry-range-from'), to = elements.get('expiry-range-to');
+  assert.equal(from.value, '2026-11-21');
+  assert.equal(to.value, '2026-12-22');
+  assert.deepEqual(plain(alerts.visible().map(r => r.resourceId)), ['near']);
+  from.value = '2026-10-01'; from.listeners.change();
+  to.value = '2027-01-31'; to.listeners.change();
+  assert.deepEqual(plain(alerts.visible().map(r => r.resourceId)), ['old', 'near', 'far']);
+  assert.equal(storage.get('ac.expiry.range.v1'), JSON.stringify({ from: '2026-10-01', to: '2027-01-31' }));
+  alerts.close();
+  elements.delete('expiry-range-from'); elements.delete('expiry-range-to');
+  const again = make();
+  again.update(data);
+  again.open();
+  assert.equal(elements.get('expiry-range-from').value, '2026-10-01');
+  assert.equal(elements.get('expiry-range-to').value, '2027-01-31');
+  assert.deepEqual(plain(again.visible().map(r => r.resourceId)), ['old', 'near', 'far']);
+  elements.get('expiry-range-reset').onclick();
+  assert.equal(storage.has('ac.expiry.range.v1'), false);
+  assert.equal(elements.get('expiry-range-from').value, '2026-11-21');
+  assert.deepEqual(plain(again.visible().map(r => r.resourceId)), ['near']);
+});

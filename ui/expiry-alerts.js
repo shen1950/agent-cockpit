@@ -30,7 +30,7 @@
 
   function rowStatus(dayOffset, expired, resettable) {
     const verb = resettable ? '重置' : '过期';
-    if (expired) return dayOffset === -1 ? `昨天已${verb}` : `今天已${verb}`;
+    if (expired) return dayOffset === -1 ? `昨天已${verb}` : dayOffset === 0 ? `今天已${verb}` : `${-dayOffset} 天前已${verb}`;
     return dayOffset === 0 ? `今天将${verb}` : `${dayOffset} 天后${verb}`;
   }
 
@@ -40,11 +40,19 @@
     return dayOffset === 1 ? 'tomorrow' : 'later';
   }
 
-  function collect(data, now = new Date()) {
+  function collect(data, now = new Date(), options = {}) {
+    const includeAll = options.all === true;
     const rows = [];
     const seen = new Set();
     const today = dayNumber(now);
     const warnDays = Math.max(1, Math.min(365, number(data.settings?.quota?.warn_days) ?? 30));
+    const rangeFrom = options.range?.from ? expiry(options.range.from) : null;
+    const rangeTo = options.range?.to ? expiry(options.range.to) : null;
+    const inRange = dayOffset => {
+      if (rangeFrom && today + dayOffset < dayNumber(rangeFrom.date)) return false;
+      if (rangeTo && today + dayOffset > dayNumber(rangeTo.date)) return false;
+      return true;
+    };
     const names = new Map((data.apps || []).map(app => [app.id, app.name]));
     for (const instance of data.instances || []) {
       // 账号卡隐藏是总开关（她 2026-12-01：「实例卡片隐藏了其他都隐藏」）：藏掉一张账号卡，
@@ -63,7 +71,7 @@
         // 同刻的旧汇总由新汇总代替。逐笔按到期窗口完整展示，包括余额已用尽的包。
         if (summary && !accountSummary && useAccountSummary && end.date.getTime() === summaryEnd.date.getTime()) return;
         const dayOffset = dayNumber(end.date) - today;
-        if (dayOffset < -1 || dayOffset > warnDays) return;
+        if (!includeAll && ((rangeFrom || rangeTo) ? !inRange(dayOffset) : (dayOffset < -1 || dayOffset > warnDays))) return;
         const expired = end.date.getTime() <= now.getTime();
         const unit = item.unit || quota.unit || 'credits';
         const photon = unit === '光子';
@@ -138,7 +146,7 @@
         const end = expiry(expiresAt);
         if (!end) continue;
         const dayOffset = dayNumber(end.date) - today;
-        if (dayOffset < -1 || dayOffset > warnDays) continue;
+        if (!includeAll && ((rangeFrom || rangeTo) ? !inRange(dayOffset) : (dayOffset < -1 || dayOffset > warnDays))) continue;
         let used = number(win.used_percent);
         let remaining = number(win.remaining_percent);
         if (remaining == null && used != null) remaining = 100 - used;
@@ -173,7 +181,7 @@
         const end = expiry(subExpires);
         if (end) {
           const dayOffset = dayNumber(end.date) - today;
-          if (dayOffset >= -1 && dayOffset <= warnDays) {
+          if (includeAll || ((rangeFrom || rangeTo) ? inRange(dayOffset) : (dayOffset >= -1 && dayOffset <= warnDays))) {
             const identity = ['chatgpt-subscription', subExpires];
             const key = JSON.stringify([instance.app, chatgptAccountId || instance.name, identity]);
             const altKey = chatgptAccountId ? JSON.stringify([instance.app, instance.name, identity]) : null;
@@ -209,7 +217,7 @@
         const end = expiry(pack.expires_on);
         if (!end) continue;
         const dayOffset = dayNumber(end.date) - today;
-        if (dayOffset < -1 || dayOffset > warnDays) continue;
+        if (!includeAll && ((rangeFrom || rangeTo) ? !inRange(dayOffset) : (dayOffset < -1 || dayOffset > warnDays))) continue;
         const expired = end.date.getTime() <= now.getTime();
         const left = number(pack.left);
         let key;
@@ -245,6 +253,36 @@
     }
     return rows.sort((a, b) => a.expiresTime - b.expiresTime
       || a.app.localeCompare(b.app) || a.account.localeCompare(b.account) || a.key.localeCompare(b.key));
+  }
+
+  // 弹窗只显示 [-1, +warnDays] 窗口；全量台账把当前快照里所有到期项（更早的、30 天外的）
+  // 都交后端按 key 并在 expiry-ledger.json 里，快照刷新后消失的旧记录仍留在文件里。
+  function ledgerSnapshot(data, now = new Date()) {
+    return collect(data, now, { all: true }).map(row => ({
+      key: row.key, app_id: row.appId, app: row.app, account: row.account,
+      type: row.type, label: row.label, resource_id: row.resourceId,
+      expires: row.expires, expires_time: row.expiresTime, date: row.date, clock: row.clock, unit: row.unit,
+      total: row.total, used: row.used, amount: row.amount, amount_kind: row.amountKind,
+      fresh: row.fresh, expired: row.expired, summary: row.summary,
+      subscription: !!row.subscription, manual: row.manual, estimated: row.estimated,
+      gone: !!row.gone, resettable: !!row.resettable,
+    }));
+  }
+  const LEDGER_INTERVAL = 60000;
+  let ledgerAt = 0, ledgerSignature = '';
+  function syncLedger(data) {
+    const invoke = globalThis.__TAURI__?.core?.invoke;
+    if (typeof invoke !== 'function') return;
+    const now = Date.now();
+    if (ledgerAt && now - ledgerAt < LEDGER_INTERVAL) return;
+    let rows;
+    try { rows = ledgerSnapshot(data); } catch { return; }
+    const signature = JSON.stringify(rows.map(row => [row.key, row.amount, row.used, row.total, row.fresh, row.expired]));
+    if (signature === ledgerSignature) return;
+    ledgerAt = now; ledgerSignature = signature;
+    Promise.resolve().then(() => invoke('expiry_ledger_sync', { rows })).catch(() => {
+      ledgerSignature = ''; ledgerAt = 0;
+    });
   }
 
   function countdownText(expiresTime, now = Date.now(), resettable = false) {
@@ -297,8 +335,20 @@
     };
   }
 
+  const RANGE_KEY = 'ac.expiry.range.v1';
+  function shiftDay(now, days) { return localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + days)); }
+  function loadRange(storage) {
+    try {
+      const saved = JSON.parse(storage.getItem(RANGE_KEY) || 'null');
+      if (saved && /^\d{4}-\d{2}-\d{2}$/.test(saved.from) && /^\d{4}-\d{2}-\d{2}$/.test(saved.to)) return { from: saved.from, to: saved.to };
+    } catch { /* 读取失败按默认范围 */ }
+    return null;
+  }
+
   function create({ el, storage, notify, onChange }) {
     const hidden = createHiddenStore(storage);
+    let range = loadRange(storage);
+    const rangeOptions = () => range ? { range } : undefined;
     const isHidden = row => hidden.has(row.key) || (row.altKey != null && hidden.has(row.altKey));
     const hideRow = row => { hidden.hide(row.key); if (row.altKey != null) hidden.hide(row.altKey); };
     const restoreRow = row => { hidden.restore(row.key); if (row.altKey != null) hidden.restore(row.altKey); };
@@ -332,6 +382,44 @@
       draw(true);
     });
     hiddenButton.setAttribute('aria-pressed', 'false');
+    const fromInput = el('input', { type: 'date', class: 'expiry-range-from', aria: { label: '到期开始日期' } });
+    const toInput = el('input', { type: 'date', class: 'expiry-range-to', aria: { label: '到期结束日期' } });
+    function syncRangeInputs(force = false) {
+      const active = document.activeElement;
+      if (!force && active && (active === fromInput || active === toInput)) return;
+      const now = new Date();
+      const warnDays = Math.max(1, Math.min(365, Number(currentData?.settings?.quota?.warn_days) || 30));
+      const effective = range || { from: shiftDay(now, -1), to: shiftDay(now, warnDays) };
+      if (fromInput.value !== effective.from) fromInput.value = effective.from;
+      if (toInput.value !== effective.to) toInput.value = effective.to;
+    }
+    function applyRange() {
+      let from = String(fromInput.value || '').trim(), to = String(toInput.value || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return;
+      if (from > to) {
+        if (document.activeElement === fromInput) to = from; else from = to;
+        fromInput.value = from; toInput.value = to;
+      }
+      range = { from, to };
+      try { storage.setItem(RANGE_KEY, JSON.stringify(range)); } catch { /* 存不下只在本机本次生效 */ }
+      rows = collect(currentData, new Date(), rangeOptions());
+      renderedDay = localDay(new Date());
+      draw(true);
+      onChange();
+    }
+    fromInput.addEventListener('change', applyRange);
+    toInput.addEventListener('change', applyRange);
+    const resetRange = button('重置范围', 'expiry-range-reset', () => {
+      range = null;
+      try { if (typeof storage.removeItem === 'function') storage.removeItem(RANGE_KEY); } catch { /* ignore */ }
+      syncRangeInputs(true);
+      rows = collect(currentData, new Date(), rangeOptions());
+      renderedDay = localDay(new Date());
+      draw(true);
+      onChange();
+    }, '恢复为昨天 ~ 默认提醒天数');
+    const rangeBar = el('div', { class: 'expiry-range' },
+      el('span', {}, '显示范围'), el('label', {}, '从', fromInput), el('label', {}, '到', toInput), resetRange);
     const restoreAll = button('全部恢复', 'expiry-restore-all', () => changeHidden(() => hidden.clear(), '已恢复全部提醒'));
     restoreAll.hidden = true;
     const status = el('span', { class: 'expiry-action-status', role: 'status', aria: { live: 'polite' } });
@@ -340,7 +428,7 @@
     const dialog = el('div', { class: 'dialog expiry-dialog', role: 'dialog', aria: { modal: 'true', labelledby: 'expiry-title' } },
       el('header', { class: 'expiry-head' }, heading,
         el('div', { class: 'expiry-fold-controls' }, ...foldControls.map(({ toggle }) => toggle))),
-      body, recovery, status);
+      rangeBar, body, recovery, status);
     const modal = el('div', { class: 'modal', id: 'expiry-modal', hidden: true }, dialog);
     document.body.appendChild(modal);
     modal.addEventListener('click', event => { if (event.target === modal) close(); });
@@ -370,7 +458,7 @@
       if (modal.hidden) return;
       const now = new Date();
       if (localDay(now) !== renderedDay || rows.some(row => !row.expired && row.expiresTime <= now.getTime())) {
-        rows = collect(currentData, now);
+        rows = collect(currentData, now, rangeOptions());
         renderedDay = localDay(now);
         draw(true);
         onChange();
@@ -426,7 +514,7 @@
         body.replaceChildren(el('div', { class: 'expiry-empty' },
           el('strong', {}, showHidden ? '没有已隐藏的提醒' : allFolded ? '积分均已过期或用完' : '当前没有需要显示的到期提醒'),
           el('p', {}, showHidden ? '在明细右侧点击「隐藏」，可以把不想关注的积分移到这里。'
-            : allFolded ? '可用上方的展开按钮查看。' : concealed.length ? '你已隐藏全部提醒，可在「已隐藏」中恢复。' : '有昨天以来的过期记录或临期积分时，会显示在这里。')));
+            : allFolded ? '可用上方的展开按钮查看。' : concealed.length ? '你已隐藏全部提醒，可在「已隐藏」中恢复。' : '在所选时间范围内有到期记录时会显示在这里。')));
         return;
       }
       const list = el('div', { class: 'expiry-list', role: 'list' });
@@ -468,8 +556,10 @@
       visible() { return rows.filter(row => !isHidden(row)); },
       update(data) {
         currentData = data;
-        rows = collect(data);
+        rows = collect(data, new Date(), rangeOptions());
         renderedDay = localDay(new Date());
+        syncRangeInputs();
+        syncLedger(data);
         if (!modal.hidden) draw();
         return { visible: rows.filter(row => !isHidden(row)), hiddenCount: rows.filter(row => isHidden(row)).length };
       },
@@ -478,7 +568,8 @@
         showHidden = false;
         modal.hidden = false;
         status.textContent = hidden.error ? '隐藏设置读取失败，可重新设置。' : '';
-        rows = collect(currentData);
+        syncRangeInputs(true);
+        rows = collect(currentData, new Date(), rangeOptions());
         renderedDay = localDay(new Date());
         draw(true);
         if (countdownTimer === null) countdownTimer = setInterval(tickCountdown, 1000);
@@ -508,6 +599,6 @@
 
   globalThis.ExpiryAlerts = {
     expiry, shouldNotify, collect, countdownText, usageLine, createHiddenStore, create, localDay,
-    warnedOn, WARN_KEY,
+    warnedOn, WARN_KEY, ledgerSnapshot, syncLedger,
   };
 })();

@@ -61,3 +61,22 @@ html[data-theme="light"] .expiry-dialog {
   .expiry-row { padding: 4px 8px; }
   .expiry-row-detail { gap: 2px 6px; }
 }
+
+/* 临期提醒弹窗的时间范围（默认昨天 ~ 今天+30天） */
+.expiry-range { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 0 20px 10px; font-size: 12px; color: var(--text-muted); }
+.expiry-range label { display: inline-flex; align-items: center; gap: 5px; }
+.expiry-range input[type="date"] { font: 500 12px/1.4 var(--font-mono); color: var(--text); background: var(--bg-sunken); border: 1px solid var(--line); border-radius: 4px; padding: 2px 5px; }
+.expiry-range-reset { font-size: 11.5px; color: var(--text-muted); text-decoration: underline; }
+.expiry-range-reset:hover { color: var(--text); }
+
+/* 设置 → 额度提醒里的全量到期记录 */
+.expiry-ledger-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 6px; font-size: 12px; color: var(--text-muted); }
+.expiry-ledger-meta code { font-size: 11.5px; color: var(--text-muted); overflow-wrap: anywhere; }
+.expiry-ledger-list { display: flex; flex-direction: column; max-height: 440px; overflow: auto; overscroll-behavior: contain; margin-top: 6px; }
+.expiry-ledger-row { display: grid; grid-template-columns: 142px minmax(0, 1.2fr) minmax(0, 1fr) auto; gap: 2px 12px; align-items: baseline; padding: 4px 6px; border-bottom: 1px solid var(--line); font-size: 12px; line-height: 1.4; }
+.expiry-ledger-row.is-expired { opacity: .72; }
+.expiry-ledger-when { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--text); }
+.expiry-ledger-who, .expiry-ledger-what { min-width: 0; overflow-wrap: anywhere; color: var(--text-muted); }
+.expiry-ledger-who b { color: var(--text); font-weight: 600; }
+.expiry-ledger-amount { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-muted); text-align: right; }
+@media (max-width: 720px) { .expiry-ledger-row { grid-template-columns: 1fr; } .expiry-ledger-amount { text-align: left; } }
