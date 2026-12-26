@@ -323,6 +323,33 @@ fn envelope_error(fw: &Framework, body: &Value) -> Option<String> {
     }
 }
 
+/// 从 JSON 错误响应里取 (原因, 业务码)。
+///
+/// Sub2API 把区域限制放在**嵌套**的 `error.code` / `error.message` 里：
+/// `{"error":{"code":"region_unavailable","message":"Our services are currently unavailable in your region."}}`
+/// 原来只认顶层 `message`/`msg`/`error.as_str()`，嵌套对象取不到 → 403 的说明整段丢掉，
+/// 只剩「HTTP 403：…（登录态失效）」，把随机区域拦截误报成令牌失效（2026-12-22）。
+fn error_detail(text: &str) -> (String, String) {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return (String::new(), String::new());
+    };
+    let msg = v["message"]
+        .as_str()
+        .or_else(|| v["msg"].as_str())
+        .or_else(|| v["error"].as_str())
+        .or_else(|| v["error"]["message"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let code = v["error"]["code"]
+        .as_str()
+        .or_else(|| v["code"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    (msg, code)
+}
+
 fn parse_body(
     resp: Result<ureq::Response, ureq::Error>,
     fw: &Framework,
@@ -336,31 +363,25 @@ fn parse_body(
                 format!("{} 没返回 JSON（{url}）：{head}", fw.label)
             })
         }
-        Err(ureq::Error::Status(code, r)) => {
-            let msg = r
-                .into_string()
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| {
-                    // claim-page 把原因放在 `error`（`{"error":"请先登录"}`），
-                    // 其余框架放 `message` / `msg`。三处都取，取不到才留空。
-                    v["message"]
-                        .as_str()
-                        .or_else(|| v["msg"].as_str())
-                        .or_else(|| v["error"].as_str())
-                        .map(str::to_string)
-                })
-                .unwrap_or_default();
+        Err(ureq::Error::Status(http_code, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            let (msg, biz_code) = error_detail(&text);
             // 404 必须带 URL 和一句人话：原来只报「HTTP 404：」，
             // 冒号后面是空的，谁也看不出是哪个接口不存在（2026-12-14 用户截图）。
             // 404 就是「这个站没有这套接口」，和令牌失效完全是两回事。
-            Err(match code {
-                401 | 403 => format!("HTTP {code}：{msg}（登录态失效，重新粘一次 token）"),
+            Err(match http_code {
+                // Cloudflare 偶尔把请求甩到限制区域的边缘节点（实测 10% 请求落在
+                // PDX 回 region_unavailable，SEA 同令牌 200）。这是站点边缘抽风，
+                // **不是令牌问题**：文案里不能写「登录态失效」，否则上层会清令牌、踢重登。
+                401 | 403 if biz_code == "region_unavailable" => format!(
+                    "HTTP {http_code} region_unavailable（边缘节点区域受限，可稍后重试）：{msg}"
+                ),
+                401 | 403 => format!("HTTP {http_code}：{msg}（登录态失效，重新粘一次 token）"),
                 404 => format!(
                     "HTTP 404：{url} 这个接口不存在（{}）——该站可能没开签到，或签到在站内自建页面里",
                     if msg.is_empty() { "服务端没给原因" } else { &msg }
                 ),
-                _ => format!("HTTP {code}：{msg}（{url}）"),
+                _ => format!("HTTP {http_code}：{msg}（{url}）"),
             })
         }
         Err(e) => Err(format!("连不上 {url}：{e}")),
@@ -415,11 +436,25 @@ pub fn status(fw: &Framework, base: &str, token: &str, user_id: &str, month: &st
     if fw.status_path.is_empty() {
         return status_without_checkin_endpoint(fw, base, token, user_id, month);
     }
-    let body = match request(fw, (fw.status_method, fw.status_path), base, token, user_id, month) {
-        Ok(b) => b,
-        Err(e) => return json!({ "ok": false, "error": e }),
-    };
-    normalized(fw, &body, base, month)
+    // 签到状态查询是幂等 GET：撞上边缘节点 region_unavailable（实测约 1/10 请求
+    // 落在被限制的 CF 边缘）就换一次连接重试。同一秒里重试大概率落到正常节点；
+    // 不重试的话偶发 403 会直接把「今天能不能签到」整条判死。
+    const EDGE_TRIES: u32 = 4;
+    let mut last_err = String::new();
+    for attempt in 0..EDGE_TRIES {
+        match request(fw, (fw.status_method, fw.status_path), base, token, user_id, month) {
+            Ok(body) => return normalized(fw, &body, base, month),
+            Err(e) if e.contains("region_unavailable") && attempt + 1 < EDGE_TRIES => {
+                last_err = e;
+                std::thread::sleep(Duration::from_millis(300 * u64::from(attempt + 1)));
+            }
+            Err(e) => return json!({ "ok": false, "error": e }),
+        }
+    }
+    json!({
+        "ok": false,
+        "error": format!("{last_err}（边缘受限重试 {EDGE_TRIES} 次仍未通过）"),
+    })
 }
 
 /// 没有独立签到状态接口时的退路：读用户信息，能推出状态就推，推不出就如实说。
@@ -1242,6 +1277,26 @@ mod tests {
         assert_eq!(v["unit"], "usd");
     }
 
+    /// 站方暂停签到（OmniAi 2026-12-24 00:59 实测）：接口仍回 ok，但
+    /// `data.enabled=false`、`can_checkin=false`、`checked_in=false`，
+    /// 页面当天格写「签到暂时关闭」。不能当成「今日未签 → 可领」。
+    #[test]
+    fn omniai_paused_status_is_not_claimable() {
+        let body = json!({"code": 0, "message": "success", "data": {
+            "month": "2026-12", "checked_in": false, "can_checkin": false,
+            "enabled": false, "amount": "418.00000000", "balance": "7285.98140600",
+            "base_amount": "288.00000000", "streak": 13, "month_count": 16,
+            "month_total": "5398.00000000", "tomorrow_amount": "428.00000000"
+        }});
+        let v = normalized(fw("sub2api-plugin"), &body, "https://sub.omniai.cc", "2026-12");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["enabled"], false, "站方关闭签到要如实带出，不能回落成 true");
+        assert_eq!(v["signed_today"], false);
+        assert_eq!(v["claimable"], false, "暂停时不可领，动作层才不去 POST");
+        assert_eq!(v["streak"], 13.0);
+        assert_eq!(v["total"], 5398.0);
+    }
+
     #[test]
     fn xingchi_user_route_status_normalizes() {
         // DashboardView 的 UserDashboardCheckin：claimed_today / amount / total_count / total_amount
@@ -1562,5 +1617,25 @@ mod tests {
         let p = presets();
         assert_eq!(p.as_array().unwrap().len(), FRAMEWORKS.len());
         assert!(p[0]["status"].as_str().unwrap().starts_with("GET "));
+    }
+
+    /// Sub2API 的区域限制错误是嵌套对象，必须把 error.code 和 error.message 抠出来，
+    /// 否则 403 会被当成登录失效（2026-12-22 实测 PDX 边缘 403 region_unavailable）。
+    #[test]
+    fn error_detail_reads_nested_sub2api_error() {
+        let text = r#"{"error":{"code":"region_unavailable","message":"Our services are currently unavailable in your region."}}"#;
+        let (msg, code) = error_detail(text);
+        assert_eq!(code, "region_unavailable");
+        assert!(msg.contains("currently unavailable in your region"));
+        // 顶层结构保持原样
+        let (msg2, code2) = error_detail(r#"{"code":"INVALID_TOKEN","message":"Invalid token"}"#);
+        assert_eq!(code2, "INVALID_TOKEN");
+        assert_eq!(msg2, "Invalid token");
+        // claim-page 的字符串 error
+        let (msg3, code3) = error_detail(r#"{"error":"请先登录"}"#);
+        assert_eq!(msg3, "请先登录");
+        assert_eq!(code3, "");
+        // 非 JSON 不 panic
+        assert_eq!(error_detail("<html>403</html>"), (String::new(), String::new()));
     }
 }

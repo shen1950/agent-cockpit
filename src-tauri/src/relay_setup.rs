@@ -81,6 +81,19 @@ impl Progress {
 }
 
 fn state_path() -> PathBuf {
+    #[cfg(test)]
+    {
+        // 单测不许写真实的 ~/.agent-cockpit/relay-setup.json：cargo test 与运行中的
+        // 驾驶舱并发时会把用户刚写进去的登录进度整份覆盖回去（2026-12-22）。
+        static P: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        return P
+            .get_or_init(|| {
+                std::env::temp_dir()
+                    .join(format!("cockpit-relay-setup-test-{}.json", std::process::id()))
+            })
+            .clone();
+    }
+    #[cfg(not(test))]
     crate::registry::base_dir().join("relay-setup.json")
 }
 
@@ -254,6 +267,50 @@ pub fn advance(plan_id: &str, base: &str, manual: bool) -> Value {
         Some(f) => f,
         None => return json!({ "ok": false, "error": format!("框架「{}」不认识", p.framework) }),
     };
+
+    // ── 用户亲手点「登录 / 重新登录」= 必须真的把窗口打开 ──────────────
+    //
+    // ⚠ 这是 2026-12-20 老师报「登录和刷新额度都没什么反应」的直接原因。
+    //
+    // 下面 step 2/3 的条件是 `p.token_ref.is_empty()`：令牌**已有**就整段跳过登录，
+    // 直接去读额度。于是点「登录」「重新登录」时窗口根本不动一下——
+    // 界面上看起来就是"点了没反应"。更糟的是读额度若失败（网络抖动），
+    // 用户只会看到一句错误，而那个本该让他重新登录的窗口从未出现，
+    // 于是反复点、反复没反应。
+    //
+    // 规则：`manual=true` 是**明确意图**，令牌在不在都要把该站页面摆出来；
+    // `manual=false`（后台轮询）照旧绝不抢窗口，避免三个站互相踢。
+    if manual {
+        if let Ok(app) = crate::plans_session::handle() {
+            let host = crate::plans_session::current_host(app);
+            let already_here =
+                !host.is_empty() && host == crate::plans_session::domain_of(&base);
+            // 没令牌 → 登录页；有令牌 → 该框架登记的站内页（多半是仪表盘/签到页），
+            // 让她能自己看一眼到底是登录掉了还是别的问题。
+            let target = if p.token_ref.is_empty() {
+                format!("{base}/login")
+            } else if fw.page.is_empty() {
+                format!("{base}/")
+            } else {
+                format!("{base}{}", fw.page)
+            };
+            if !already_here {
+                if let Err(e) = crate::plans_session::open_login(app, &target) {
+                    p.error = e.clone();
+                    put(&base, p.clone());
+                    return json!({ "ok": false, "error": e, "progress": p.to_json() });
+                }
+            }
+            p.message = if p.token_ref.is_empty() {
+                "登录窗口已打开，请在该窗口完成登录，之后将自动继续".to_string()
+            } else if already_here {
+                "窗口已停在站点页面；如登录已失效，请在窗口里重新登录".to_string()
+            } else {
+                "已为你打开站点页面；如登录已失效，请在窗口里重新登录".to_string()
+            };
+            put(&base, p.clone());
+        }
+    }
 
     // ── step 2/3：开登录窗 + 等登录完成 ─────────────────────────
     // 令牌已经有了就跳过登录，直接往下走。
@@ -476,6 +533,40 @@ pub fn advance(plan_id: &str, base: &str, manual: bool) -> Value {
     // ④ 三条路都不通 → 清掉失效令牌，回到「需要登录」，并当场把登录窗打开。
     //    这是这次返工的关键：**失效不是终点，是回到登录的开关**。
     if st["ok"] == false && is_auth_failure(&st) {
+        // 清令牌之前先确认「是不是真的登录态失效」。
+        // 2026-12-22 老师已登录却一直「等待重新登录该站点」：签到接口回 HTTP 403，
+        // 但同一把令牌打 /api/v1/auth/me 是 200（余额也读得到）。这时清令牌 = 误判：
+        // 她明明登着，卡片却一直等重登，轮询每 4 秒又把刚读到的新令牌再清一次。
+        // 和 fetch_relay 同一条口径：余额能读 = 登录有效；签到读不到只当附注，不动令牌。
+        let bal = if p.token_ref.is_empty() {
+            None
+        } else {
+            let token = crate::secrets::get(&p.token_ref).unwrap_or_default();
+            if token.trim().is_empty() {
+                None
+            } else {
+                crate::relay::account_balance(&base, &token)
+            }
+        };
+        if let Some((amount, _from)) = bal {
+            p.error.clear();
+            p.step = 5;
+            p.done = true;
+            p.message = format!(
+                "登录态有效，但签到状态暂时读不到（{}）；余额可读：${:.2}",
+                st["error"].as_str().unwrap_or("未知原因"),
+                amount
+            );
+            put(&base, p.clone());
+            if !plan_id.is_empty() {
+                let _ = crate::plans::fetch(plan_id);
+            }
+            return json!({
+                "ok": true, "progress": p.to_json(),
+                "balance": json!({ "amount": amount }),
+                "msg": p.message,
+            });
+        }
         // 台账里那份也要清，否则套餐卡还显示「已登录」，刷新额度继续报错
         if !plan_id.is_empty() {
             let _ = crate::plans::clear_relay_token(plan_id);
@@ -558,16 +649,21 @@ pub fn advance(plan_id: &str, base: &str, manual: bool) -> Value {
         });
     }
 
+    // 站方暂停签到（OmniAi 2026-12-24 实测 enabled=false、页面写「签到暂时关闭」）：
+    // 这不是「今天还没签」——文案照站内说法写「签到暂时关闭」，下面也不走自动领取。
+    let paused = st["enabled"].as_bool() == Some(false);
     p.signed = st["signed_today"].as_bool().unwrap_or(false);
     p.amount = st["amount"].as_f64();
     p.step = 5;
     p.message = format!(
         "读到了：{}",
-        if p.signed { "今天已签" } else { "今天还没签" }
+        if p.signed { "今天已签" } else if paused { "签到暂时关闭（站方已暂停）" } else { "今天还没签" }
     );
 
     // ── step 6：今天还没签就领一次 ────────────────────────────────
-    if !p.signed && st["claimable"].as_bool().unwrap_or(false) {
+    // paused 时 claimable 已经为 false，这里再挡一道：以后谁改了 claimable 的算法，
+    // 也不能在站方关闭签到时把 POST 发出去。
+    if !p.signed && !paused && st["claimable"].as_bool().unwrap_or(false) {
         let token = crate::secrets::get(&p.token_ref).unwrap_or_default();
         let c = crate::relay::claim(fw, &base, &token, &p.user_id);
         if c["ok"] == true {
@@ -599,6 +695,11 @@ pub fn advance(plan_id: &str, base: &str, manual: bool) -> Value {
 /// 否则用户按提示重登一次还是连不上，真问题被埋掉。
 fn is_auth_failure(st: &Value) -> bool {
     let e = st["error"].as_str().unwrap_or("");
+    // Cloudflare 边缘偶尔甩到区域受限节点回 403 region_unavailable（不是令牌问题，
+    // 实测同一令牌换条连接就 200）。绝不能认成鉴权失败去清令牌/踢重登。
+    if e.contains("region_unavailable") {
+        return false;
+    }
     e.contains("401")
         || e.contains("403")
         || e.contains("登录")
@@ -756,6 +857,7 @@ mod tests {
             "HTTP 500：服务器内部错误",
             "响应不是 JSON：<html>",
             "接口里没找到资源包列表",
+            "HTTP 403 region_unavailable（边缘节点区域受限，可稍后重试）：Our services are currently unavailable in your region.",
         ] {
             assert!(!is_auth_failure(&json!({ "ok": false, "error": e })), "不该认成令牌问题：{e}");
         }

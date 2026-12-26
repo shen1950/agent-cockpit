@@ -61,6 +61,32 @@ fn token() -> String {
         .unwrap_or_default()
 }
 
+/// 妙手的订阅套餐名（桌面令牌接口的 userPlan.planName，如「体验版」）。
+/// 网页会话那条 /api/credit/balance 不返回 userPlan，只有桌面令牌接口有；
+/// 读不到就返回空串，不编。
+pub fn plan_name() -> String {
+    let tok = token();
+    if tok.is_empty() {
+        return String::new();
+    }
+    let reply = crate::httpclient::get(
+        &format!("{CREDIT_HOST}/api/gateway/credit/balance"),
+        Duration::from_secs(8),
+    )
+    .set("X-Auth-Token", &tok)
+    .set("Accept", "application/json")
+    .set("User-Agent", "agenthub")
+    .call();
+    match reply {
+        Ok(r) => r
+            .into_json::<Value>()
+            .ok()
+            .and_then(|j| j.pointer("/data/userPlan/planName").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    }
+}
+
 /// 登录账户（面板账号表用）：文件在就报"登的是谁"，令牌有没有效另说
 fn auth_account() -> Option<Value> {
     let txt = std::fs::read_to_string(auth_path()).ok()?;

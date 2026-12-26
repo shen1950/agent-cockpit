@@ -38,6 +38,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 mod antdigital;
+mod longcat;
 mod uplan;
 
 // 所有台账写操作共用这把锁，HTTP 在锁外执行。
@@ -121,7 +122,7 @@ fn presets() -> Value {
         // ③ expireTime 是北京时间字符串，不是毫秒。
         json!({ "id": "longcat", "product": "LongCat 龙猫", "name": "Token 资源包", "unit": "tokens",
           "homepage": "https://longcat.chat/platform/usage",
-          "hint": "Cookie 要含 passport_token_key；过期后重新从浏览器抄一次。",
+          "hint": "Cookie 要含 passport_token_key；过期后重新从浏览器抄一次。同一份登录态还会读「免费模型每日额度」（LongCat-2.6-Flash-Preview 每天 500 万，0 点重置）。",
           "source": {
             "kind": "web", "method": "post",
             "url": "https://longcat.chat/api/pay/quota/metering/token-packs/summary",
@@ -483,6 +484,8 @@ fn stats(plan: &Value) -> Value {
             "checkin_user_id": src["checkin"]["user_id"],
             "checkin_note": src["checkin_note"],
             "checkin_signed_today": src["checkin_signed_today"],
+            // 站方签到功能开没开（false = 暂时关闭）。null/缺省按未知处理，不当成关闭。
+            "checkin_enabled": src["checkin_enabled"],
             "checkin_times": src["checkin_times"],
             "checkin_awarded": src["checkin_awarded"],
             "checkin_error": src["checkin_error"],
@@ -492,6 +495,9 @@ fn stats(plan: &Value) -> Value {
             "topup": src["topup"],
         },
         "uplan": plan.get("uplan"),
+        // 龙猫的第二块账：免费模型每日额度。**不参与** left/total/pct 合计，
+        // 也不算临期——它每天 0 点清零，没有「到期日」这回事。
+        "free_model": plan.get("free_model"),
         "stale": stale,
         "created": plan["created"],
         "updated": plan["updated"],
@@ -916,6 +922,7 @@ pub fn save(item: &Value) -> (bool, String, String) {
             // 编辑/改名保存时不能把上一次读到的签到状态清空（来源没变才保留）
             "checkin_note": if same_relay { before["checkin_note"].clone() } else { Value::Null },
             "checkin_signed_today": if same_relay { before["checkin_signed_today"].clone() } else { Value::Null },
+            "checkin_enabled": if same_relay { before["checkin_enabled"].clone() } else { Value::Null },
             "checkin_times": if same_relay { before["checkin_times"].clone() } else { Value::Null },
             "checkin_awarded": if same_relay { before["checkin_awarded"].clone() } else { Value::Null },
             "checkin_error": if same_relay { before["checkin_error"].clone() } else { Value::Null },
@@ -996,9 +1003,22 @@ pub fn save_relay_setup(
     }
     list[idx]["source"]["last_error"] = json!("");
     // ⚠ **不伪造 last_ok**：这个字段的含义是「上一次读数成功的时间」。
-    // 这里清回 0 而不是写当前时间——只有真正读到数据（fetch_relay 里写）才算读过；
     // 曾经无条件写当前时间，卡片立刻显示"已登录"但其实一次都没读通过（2026-12-14）。
-    list[idx]["source"]["last_ok"] = json!(0.0);
+    //
+    // 但也**不能无条件清零**（2026-12-20 老师报「登录和刷新额度都没什么反应」）。
+    // 原来这里一律写 0.0，而 `advance` 每次推进（包括用户点「登录」、轮询那一拍）
+    // 都会经过本函数 → 一次网络抖动就把「上次成功时间」抹掉 →
+    // 前端 `relayReady = has_token && !last_error && last_ok > 0` 判成"未登录" →
+    // 按钮从「签到」变回「登录」→ 点它又走一遍 advance → 又清零 → 永远回不到「签到」。
+    // 实测台账：packs 里余额 6534.03 是读到的，last_ok 却是 0.0，就是这个。
+    //
+    // 正确口径与 `save()` 里的 `same_source` 一致：**换了凭据才清零**。
+    // 令牌没变 = 还是同一个登录会话，之前读到过的成功时间依然成立；
+    // 令牌变了 = 之前那次成功是旧凭据的成绩，不能拿它冒充新凭据可用。
+    let token_changed = old_token != token_ref;
+    if token_changed {
+        list[idx]["source"]["last_ok"] = json!(0.0);
+    }
     list[idx]["updated"] = json!(now_ts());
     if let Err(e) = write(&list) {
         return (false, e, plan_id.to_string());
@@ -1293,6 +1313,10 @@ fn relay_refresh_failed(checkin_ok: bool, balance_found: bool) -> bool {
 /// 这次失败是不是「令牌不管用」这一类。只有这一类才值得换 refresh 重试。
 fn is_auth_error(st: &Value) -> bool {
     let e = st["error"].as_str().unwrap_or("");
+    // 边缘节点区域受限的 403 不是令牌失效：不要拿它触发 refresh/清令牌。
+    if e.contains("region_unavailable") {
+        return false;
+    }
     e.contains("401")
         || e.contains("403")
         || e.contains("登录态失效")
@@ -1313,6 +1337,48 @@ fn claim_block_reason(before: &Value) -> Option<&'static str> {
     } else {
         "这个站当前不可领取（余额已满或暂未开放）"
     })
+}
+
+/// 站方暂时关闭了签到吗？
+///
+/// OmniAi（sub.omniai.cc）2026-12-24 实测：暂停时状态接口仍回 ok，只是
+/// `data.enabled=false`、`can_checkin=false`、`checked_in=false`，页面当天格写
+/// 「签到暂时关闭」。这不是错误、也不是「今日未签」——照后者说会让人以为还能领，
+/// 还会去 POST 一个注定失败的请求。
+fn relay_paused(st: &Value) -> bool {
+    st["ok"] == true && st["enabled"].as_bool() == Some(false)
+}
+
+/// 站方暂停签到时 `relay_claim` 的返回：不是失败（不弹红字），也没有发 POST。
+fn paused_claim_result(before: Value) -> Value {
+    json!({
+        "ok": true, "claimed": false, "already": false, "paused": true,
+        "message": "这个站暂时关闭了签到（站内显示「签到暂时关闭」），恢复后再签；这次没有发领取请求",
+        "before": before,
+    })
+}
+
+/// 签到附注那一行：已签到 / 未签 / 站方暂停，后面拼累计次数与发放额。
+fn relay_checkin_note(st: &Value, times: i64, awarded: Option<f64>, is_claim_page: bool) -> String {
+    format!(
+        "{}{}{}",
+        if st["signed_today"] == true {
+            "今日已签到"
+        } else if relay_paused(st) {
+            "签到暂时关闭"
+        } else {
+            "今日未签"
+        },
+        if times > 0 { format!(" · 累计 {times} 次") } else { String::new() },
+        match awarded {
+            Some(t) if t > 0.0 => format!(
+                " · {} {}",
+                if is_claim_page { "今日实领" } else { "签到累计发放" },
+                round4(t)
+            ),
+            _ => String::new(),
+        }
+    )
 }
 
 /// 中转站签到。领完**必须回读**：厂商的领取响应各家不同、失败也常回 200，
@@ -1340,6 +1406,10 @@ pub fn relay_claim(plan: &Value) -> Value {
             "ok": true, "claimed": false, "already": true,
             "message": "今天这份已经领过了", "before": before,
         });
+    }
+    // 站方暂停签到（enabled=false）：不报错、不发 POST，直接把暂停告诉调用方。
+    if relay_paused(&before) {
+        return paused_claim_result(before);
     }
     // 状态接口已经算好了，动作层必须照它办，否则满额时还会 POST 一次。
     if let Some(why) = claim_block_reason(&before) {
@@ -1494,19 +1564,8 @@ fn fetch_relay(id: &str, plan: &Value) -> Value {
         st["total"].as_f64()
     };
     let checkin_note = if checkin_ok {
-        format!(
-            "{}{}{}",
-            if st["signed_today"] == true { "今日已签到" } else { "今日未签" },
-            if times > 0 { format!(" · 累计 {times} 次") } else { String::new() },
-            match awarded {
-                Some(t) if t > 0.0 => format!(
-                    " · {} {}",
-                    if is_claim_page { "今日实领" } else { "签到累计发放" },
-                    round4(t)
-                ),
-                _ => String::new(),
-            }
-        )
+        // 站方暂停签到（enabled=false）要说「签到暂时关闭」，不能说「今日未签」
+        relay_checkin_note(&st, times, awarded, is_claim_page)
     } else {
         // ⚠ 签到没读到就说「没读到」，**不能**写「今日未签」——
         // 那是把"不知道"说成"没签"，会让人以为今天还能领（和 missing_signed_flag 同一条规矩）。
@@ -1572,6 +1631,12 @@ fn fetch_relay(id: &str, plan: &Value) -> Value {
         // 签到状态单独存：它和"余额"是两件事，界面上分开说。
         // 没读到时写 null（未知），**不写 false**——false 会被当成「今天还没签」去重复领。
         entry["source"]["checkin_signed_today"] = if checkin_ok { json!(signed_today) } else { Value::Null };
+        // 站方签到功能开没开（false = 暂停）。读不到写 null（未知），不沿用上一轮。
+        entry["source"]["checkin_enabled"] = if checkin_ok {
+            json!(st["enabled"].as_bool().unwrap_or(true))
+        } else {
+            Value::Null
+        };
         entry["source"]["checkin_times"] = json!(st["streak"].as_f64().unwrap_or(0.0) as i64);
         entry["source"]["checkin_awarded"] = json!(awarded);
         entry["source"]["checkin_note"] = json!(checkin_note);
@@ -1586,7 +1651,13 @@ fn fetch_relay(id: &str, plan: &Value) -> Value {
                 None => "没读到余额".to_string(),
             };
             let ci_txt = if checkin_ok {
-                if st["signed_today"] == true { "今日已签" } else { "今日未签" }
+                if st["signed_today"] == true {
+                    "今日已签"
+                } else if relay_paused(&st) {
+                    "签到暂时关闭"
+                } else {
+                    "今日未签"
+                }
             } else {
                 "签到状态未读到"
             };
@@ -1662,9 +1733,10 @@ pub fn fetch(id: &str) -> Value {
         .timeout(std::time::Duration::from_secs(20))
         .set("User-Agent", "agent-cockpit/2.0")
         .set("Accept", "application/json");
-    for (name, value) in headers { req = req.set(&name, &value); }
-    if let Some(cookie) = cookie {
-        req = req.set("Cookie", &cookie);
+    for (name, value) in &headers { req = req.set(name, value); }
+    // 借用而非移动：下面免费模型那支要用同一份 Cookie 与请求头
+    if let Some(cookie) = &cookie {
+        req = req.set("Cookie", cookie);
     }
     // 状态码 + 响应体里的 msg 一起带出来：龙猫未登录时 HTTP 401 且 body 里有中文原因。
     // 用 into_string 再自己 parse，不看响应头声明——出错时服务端常把 JSON 标成 text/html，
@@ -1888,6 +1960,15 @@ pub fn fetch(id: &str) -> Value {
         }
     }
     archive_missing(&mut packs, &old_packs, &dropped_ids(&plan), now);
+    // 龙猫还有**第二块账**：免费模型每日额度（LongCat-2.6-Flash-Preview 每天 500 万，
+    // 北京时间 0 点重置）。它按模型给、不结转、没有到期日，塞进 packs 会污染归档流程，
+    // 所以单存一份 `free_model`。这一支读失败**不影响**上面已读到的资源包。
+    let free_model = if url == longcat::SUMMARY_URL {
+        let reading = longcat::read_free(&agent, &headers, cookie.as_deref());
+        Some(longcat::merge_free(plan.get("free_model"), reading))
+    } else {
+        None
+    };
     match commit_snapshot(&plan, |entry| {
         let mut list = normalize_packs(&packs, &unit);
         // 回填「最后一次从厂商读到」的时刻
@@ -1898,6 +1979,9 @@ pub fn fetch(id: &str) -> Value {
             }
         }
         entry["packs"] = json!(list);
+        if let Some(fm) = &free_model {
+            entry["free_model"] = fm.clone();
+        }
         entry["source"]["cookie_source"] = json!(cookie_src);
         entry["source"]["last_ok"] = json!(now_ts());
         entry["source"]["last_error"] = json!("");
@@ -1905,7 +1989,14 @@ pub fn fetch(id: &str) -> Value {
     }) {
         Ok(saved) => {
             park_shared_jar(cookie_src);
-            json!({ "ok": true, "msg": format!("读到 {} 笔资源包", packs.len()), "plan": stats(&saved) })
+            // 免费额度单独失败时，成功提示里要带一句，否则用户以为那一块也是刚读的
+            let free_note = free_model
+                .as_ref()
+                .and_then(|f| f["error"].as_str())
+                .filter(|e| !e.is_empty())
+                .map(|e| format!("（免费模型额度没读到：{e}）"))
+                .unwrap_or_default();
+            json!({ "ok": true, "msg": format!("读到 {} 笔资源包{free_note}", packs.len()), "plan": stats(&saved) })
         }
         Err(e) => json!({ "ok": false, "msg": e }),
     }
@@ -2671,6 +2762,7 @@ mod tests {
             "响应不是 JSON：<html>",
             "还没填访问令牌",
             "接口里没找到资源包列表",
+            "HTTP 403 region_unavailable（边缘节点区域受限，可稍后重试）：Our services are currently unavailable in your region.",
         ];
         for e in other {
             assert!(!is_auth_error(&json!({ "ok": false, "error": e })), "不该认成鉴权失败：{e}");
@@ -2745,6 +2837,37 @@ mod tests {
         assert!(claim_block_reason(&ok).is_none());
     }
 
+    /// 站方暂停签到（OmniAi 2026-12-24 实测 `enabled=false`、页面写「签到暂时关闭」）：
+    /// - 动作层不报错、不发 POST，返回 paused 说明；
+    /// - 附注写「签到暂时关闭」，绝不能还是「今日未签」（那是把暂停说成自己没签）。
+    #[test]
+    fn paused_relay_claim_is_not_an_error_and_note_says_paused() {
+        let before = json!({
+            "ok": true, "signed_today": false, "enabled": false,
+            "claimable": false, "streak": 13.0, "total": 5398.0
+        });
+        let r = paused_claim_result(before.clone());
+        assert_eq!(r["ok"], json!(true), "暂停不是失败，不能弹红字");
+        assert_eq!(r["paused"], json!(true));
+        assert_eq!(r["claimed"], json!(false));
+        assert!(r["error"].is_null());
+        assert!(r["message"].as_str().unwrap().contains("暂时关闭"));
+
+        let note = relay_checkin_note(&before, 13, Some(5398.0), false);
+        assert_eq!(note, "签到暂时关闭 · 累计 13 次 · 签到累计发放 5398");
+        assert!(!note.contains("未签"), "暂停不能写成「今日未签」");
+
+        // 正常未签 / 已签的旧文案不变；已签后站方再暂停仍按已签说
+        let open = json!({"ok": true, "signed_today": false, "enabled": true});
+        assert_eq!(
+            relay_checkin_note(&open, 13, Some(5398.0), false),
+            "今日未签 · 累计 13 次 · 签到累计发放 5398"
+        );
+        assert_eq!(relay_checkin_note(&open, 0, None, false), "今日未签");
+        let signed = json!({"ok": true, "signed_today": true, "enabled": false});
+        assert!(relay_checkin_note(&signed, 3, Some(100.0), false).starts_with("今日已签到"));
+    }
+
     /// fetch_relay 用它判断「状态请求期间配置有没有被改」：
     /// url / 框架 / 令牌指针 / 刷新指针 / user_id 变了算冲突；
     /// 改名、改备注、改资源包等不影响读数的不算。
@@ -2789,7 +2912,7 @@ mod tests {
                           "framework": "claim-page",
                           "checkin": { "enabled": true, "framework": "claim-page", "user_id": "42" },
                           "checkin_note": "今日已签到 · 今日实领 3.03",
-                          "checkin_signed_today": true, "checkin_times": 2,
+                          "checkin_signed_today": true, "checkin_enabled": true, "checkin_times": 2,
                           "checkin_awarded": 3.03, "checkin_error": "",
                           "last_ok": 123.0, "last_error": "", "token_ref": "relay-token:x" },
               "created": 1.0, "updated": 1.0 }
@@ -2809,8 +2932,58 @@ mod tests {
         assert_eq!(src["checkin"]["user_id"], json!("42"), "表单没带 user_id 时必须保留旧值");
         assert_eq!(src["checkin_note"], json!("今日已签到 · 今日实领 3.03"));
         assert_eq!(src["checkin_signed_today"], json!(true));
+        assert_eq!(src["checkin_enabled"], json!(true));
         assert_eq!(src["checkin_times"], json!(2));
         assert_eq!(src["checkin_awarded"], json!(3.03));
         assert_eq!(src["last_ok"], json!(123.0), "来源没变时 last_ok 不能被清掉");
+    }
+
+    /// **`save_relay_setup` 不能把没换过的令牌的 last_ok 清零**（2026-12-20）。
+    ///
+    /// 老师报「登录和刷新额度都没什么反应」的根因：`advance` 每推进一次
+    /// （点「登录」、轮询每一拍）都会经过 save_relay_setup，而它原来无条件写
+    /// `last_ok = 0.0`。前端 `relayReady` 要求 `last_ok > 0` 才把按钮画成「签到」，
+    /// 于是一次网络抖动就把按钮永久打回「登录」，点它又清零 → 死循环。
+    /// 实测台账：余额 6534.03 读到了，last_ok 却是 0.0。
+    #[test]
+    fn save_relay_setup_keeps_last_ok_when_token_unchanged() {
+        let (p, _g) = temp_store("relay-lastok-keep");
+        let body = json!({ "version": 1, "plans": [
+            { "id": "p-r", "product": "星驰", "unit": "usd", "packs": [],
+              "source": { "kind": "relay", "url": "https://xingchiapi.com",
+                          "framework": "sub2api-user", "token_ref": "relay-token:a",
+                          "checkin": { "enabled": true, "framework": "sub2api-user", "user_id": "" },
+                          "last_ok": 1000.0, "last_error": "" } }
+        ]});
+        fs::write(&p, body.to_string()).unwrap();
+        // 同一个令牌再写一次（轮询/点登录都会这样）
+        let (ok, msg, _) = save_relay_setup(
+            "p-r", "https://xingchiapi.com", "sub2api-user", "relay-token:a", "", "");
+        assert!(ok, "{msg}");
+        assert_eq!(
+            get("p-r").unwrap()["source"]["last_ok"], json!(1000.0),
+            "令牌没换 = 还是同一个会话，上次读到的时间依然成立，不能清零"
+        );
+    }
+
+    /// 但**换了令牌就必须清零**：上次那次成功是旧凭据的成绩，不能冒充新凭据可用。
+    #[test]
+    fn save_relay_setup_resets_last_ok_when_token_changed() {
+        let (p, _g) = temp_store("relay-lastok-reset");
+        let body = json!({ "version": 1, "plans": [
+            { "id": "p-r2", "product": "星驰", "unit": "usd", "packs": [],
+              "source": { "kind": "relay", "url": "https://xingchiapi.com",
+                          "framework": "sub2api-user", "token_ref": "relay-token:old",
+                          "checkin": { "enabled": true, "framework": "sub2api-user", "user_id": "" },
+                          "last_ok": 1000.0, "last_error": "" } }
+        ]});
+        fs::write(&p, body.to_string()).unwrap();
+        let (ok, msg, _) = save_relay_setup(
+            "p-r2", "https://xingchiapi.com", "sub2api-user", "relay-token:new", "", "");
+        assert!(ok, "{msg}");
+        assert_eq!(
+            get("p-r2").unwrap()["source"]["last_ok"], json!(0.0),
+            "换了令牌就得重新证明能读通，不能继承旧令牌的成功时间"
+        );
     }
 }

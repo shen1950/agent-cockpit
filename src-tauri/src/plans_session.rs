@@ -190,7 +190,6 @@ pub fn read_jar_cookie(app: &tauri::AppHandle, url: &str) -> Result<String, Stri
         save_archive_domain(url, &merged);
         return Ok(merged);
     }
-
     // 罐是空的＝没登录：不傻等，回落存档
     Ok(load_archive_domain(url))
 }
@@ -200,9 +199,24 @@ pub fn open_login(app: &tauri::AppHandle, url: &str) -> Result<String, String> {
     ensure_jar(app)?;
     let win = app.get_webview_window(JAR_LABEL).ok_or("共享会话罐窗口不在")?;
     let target: tauri::Url = url.parse().map_err(|_| "登录地址解析失败".to_string())?;
-    win.navigate(target).map_err(|e| format!("导航到登录页失败：{e}"))?;
+    // ⚠ **先 show 再 navigate**（2026-12-20 老师报「打开窗口是白色」）。
+    //
+    // 原来顺序是 navigate → show。而 `park()` 会把窗口导航到 about:blank 再 hide，
+    // 隐藏中的 WebView2 渲染进程会被 Chromium 降频/冻结；此时下发的 navigate
+    // 常常停在"已受理但未渲染"的状态，`show()` 上来就是一整片白 ——
+    // 标题栏对（窗口在）、内容空（没画），正是老师截图那样。
+    // 反过来先 show 让渲染进程先活过来，再导航，页面才有机会真正画出来。
     let _ = win.show();
     let _ = win.set_focus();
+    // 窗口本来就停在这个地址（比如刚从 blank 恢复失败、或者用户重复点）时，
+    // navigate 到同一 URL 在 WebView2 上是**空操作**，白屏会一直留着 → 强制重载。
+    let here = win.url().ok();
+    let same = here.as_ref().map(|u| u.as_str() == target.as_str()).unwrap_or(false);
+    if same {
+        let _ = win.eval("location.reload()");
+    } else {
+        win.navigate(target).map_err(|e| format!("导航到登录页失败：{e}"))?;
+    }
     Ok("已打开共享会话登录窗：在里面登录一次，回驾驶舱点刷新即可；取数成功后窗口会自动停回空白。".into())
 }
 
@@ -479,6 +493,7 @@ mod tests {
         assert_eq!(cookie_header(&pairs), "a=1; b=2");
         assert_eq!(cookie_header(&[]), "");
     }
+
     /// **残缺的罐不许冲掉存档里的好会话**（2026-12-23 蚂蚁 MaaS 实测踩到）。
     ///
     /// 控制台的会话 cookie 过期后会被清掉，罐里却还留着 `jsh_t_c_e` 这类统计 cookie——
@@ -502,8 +517,6 @@ mod tests {
         assert!(merged.contains("keep=1"), "{merged}");
         assert!(!merged.contains("OLD"), "{merged}");
     }
-
-
 
     #[test]
     fn domain_of_uses_host_not_path() {
