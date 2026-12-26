@@ -130,6 +130,13 @@ mod win {
         fn IsWindowVisible(hwnd: isize) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn GetWindowTextLengthW(hwnd: isize) -> i32;
+        fn GetWindowTextW(hwnd: isize, text: *mut u16, count: i32) -> i32;
+        fn GetWindow(hwnd: isize, command: u32) -> isize;
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, command: i32) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
     }
 
     unsafe extern "system" fn collect(hwnd: isize, lparam: isize) -> i32 {
@@ -151,6 +158,64 @@ mod win {
         }
         set
     }
+
+    struct FocusSearch<'a> {
+        pids: &'a [u32],
+        best: Option<(u32, isize)>,
+        fallback: Option<(u32, isize)>,
+    }
+
+    unsafe extern "system" fn find_focus(hwnd: isize, lparam: isize) -> i32 {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let s = &mut *(lparam as *mut FocusSearch<'_>);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || !s.pids.contains(&pid) {
+            return 1;
+        }
+        if GetWindowTextLengthW(hwnd) <= 0 {
+            return 1;
+        }
+        let owner = GetWindow(hwnd, 4); // GW_OWNER
+        let ex_style = GetWindowLongW(hwnd, -20) as u32; // GWL_EXSTYLE
+        let is_tool = (ex_style & 0x0000_0080) != 0; // WS_EX_TOOLWINDOW
+        let mut buf = [0u16; 64];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+        let title = String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase();
+        let is_devtools = title.starts_with("devtools");
+        if owner == 0 && !is_tool && !is_devtools {
+            s.best = Some((pid, hwnd));
+            return 0;
+        }
+        if s.fallback.is_none() {
+            s.fallback = Some((pid, hwnd));
+        }
+        1
+    }
+
+    pub fn focus_visible(pids: &[u32]) -> bool {
+        if pids.is_empty() {
+            return false;
+        }
+        let mut search = FocusSearch { pids, best: None, fallback: None };
+        unsafe {
+            EnumWindows(find_focus, &mut search as *mut FocusSearch<'_> as isize);
+            let Some((expected_pid, hwnd)) = search.best.or(search.fallback) else {
+                return false;
+            };
+            let mut actual_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut actual_pid);
+            if actual_pid != expected_pid || !pids.contains(&actual_pid) {
+                return false;
+            }
+            ShowWindow(hwnd, if IsIconic(hwnd) != 0 { 9 } else { 5 });
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+        true
+    }
 }
 
 #[cfg(not(windows))]
@@ -159,6 +224,14 @@ mod win {
     pub fn pids_with_window() -> HashSet<u32> {
         HashSet::new()
     }
+    pub fn focus_visible(_pids: &[u32]) -> bool {
+        false
+    }
+}
+
+/// 将指定进程集合中已有的可见顶层窗口还原并唤到前台（兼容 Electron、WebView2/Tauri 及原生窗口）。
+pub fn focus_visible_window(pids: &[u32]) -> bool {
+    win::focus_visible(pids)
 }
 
 /// 有可见窗口的 pid 集合。调用很轻（一次 EnumWindows），但同一轮状态里多个程序
@@ -1046,7 +1119,7 @@ pub fn launch_plain(exe: &Path) -> Result<u32, String> {
     launch_plain_with_args(exe, &[])
 }
 
-fn launch_plain_with_args(exe: &Path, args: &[&str]) -> Result<u32, String> {
+pub(crate) fn launch_plain_with_args(exe: &Path, args: &[&str]) -> Result<u32, String> {
     plain_command(exe, args)
         .spawn()
         .map(|ch| ch.id())

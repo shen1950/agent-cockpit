@@ -261,7 +261,7 @@ fn ai_semantics(trace: &ProgramTrace) -> bool {
         || text.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| matches!(t, "ai" | "llm" | "agent" | "copilot"))
 }
 
-fn stable_path(path: &str) -> String {
+pub(super) fn stable_path(path: &str) -> String {
     let normalized = path.trim().replace('\\', "/").to_lowercase();
     let parts: Vec<&str> = normalized.split('/').collect();
     let last = parts.len().saturating_sub(1);

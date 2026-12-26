@@ -218,6 +218,130 @@ pub fn home_state(proxy: &Proxy) -> Value { home_state_with(proxy, true) }
 
 /// `with_icons=false` —— 轮询用的那份：不带图标。
 /// 图标是几十 KB 的 base64 PNG，每 4 秒随 state 发一遍纯属浪费（实测占整份负载的一半）。
+/// 与卡片「运行中」判定完全同一套口径的进程归属结果：
+/// - 返回 `(pids, program_level)`：`program_level == true` 表示整棵程序进程树。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn owned_pids_for(
+    app: &crate::registry::AppDef,
+    meta: &Value,
+    cands: &[String],
+    prog_pids: &[u32],
+    snap: &std::collections::HashMap<u32, crate::procs::ProcInfo>,
+    identity_only: bool,
+    shared: bool,
+    can_isolate: bool,
+    login_known: bool,
+    logged_in: bool,
+    swapped_here: bool,
+) -> (Vec<u32>, bool) {
+    if identity_only {
+        return (Vec::new(), false);
+    }
+    match app.kind.as_str() {
+        "pwa" if app.id == crate::chatgpt::APP => {
+            (crate::chatgpt::instance_pids(meta, snap), false)
+        }
+        // 共用一份档案的产品：每个账号的 data_dir 都是同一个目录，按目录匹配会把
+        // 整棵进程树算到每张卡头上。谁在跑只有登录态知道，所以按"现在登着的那个号"归属；
+        // 读不到登录态才退回换号记录。
+        "electron" if shared => {
+            let claims = if login_known { logged_in } else { swapped_here };
+            if claims {
+                (prog_pids.to_vec(), true)
+            } else {
+                (Vec::new(), false)
+            }
+        }
+        "electron" => {
+            let p = instance_pids(app, cands, snap);
+            if !p.is_empty() {
+                (p, false)
+            } else if swapped_here && !can_isolate {
+                (prog_pids.to_vec(), true)
+            } else {
+                (Vec::new(), false)
+            }
+        }
+        "plain" => (prog_pids.to_vec(), true),
+        _ => (Vec::new(), false),
+    }
+}
+
+/// 供 `kill` / `focus_window` 等命令复用，保证与卡片「运行中」口径完全一致。
+pub(crate) fn resolve_instance_pids(
+    app: &crate::registry::AppDef,
+    name: &str,
+    meta: &Value,
+    snap: &std::collections::HashMap<u32, crate::procs::ProcInfo>,
+) -> (Vec<u32>, bool) {
+    let cfg = load_config();
+    let swaps = swaps_of(&cfg);
+    let caps = crate::agent_capabilities::resolve(&cfg, app);
+    if caps.identity_only {
+        return (Vec::new(), false);
+    }
+    let can_isolate = caps.isolatable;
+    let shared = crate::registry::shares_one_profile(&app.id);
+    let swapped = match profile_dir(&app.id) {
+        Some(_) => bound_instance_name(&app.id).unwrap_or_default(),
+        None => swaps
+            .get(&app.id)
+            .and_then(|v| v["instance"].as_str())
+            .unwrap_or("")
+            .to_string(),
+    };
+    let swapped_here = swapped == name;
+    let prog_pids = if app.kind == "electron" || app.kind == "plain" || app.kind == "pwa" {
+        program_pids_app(app, snap)
+    } else {
+        Vec::new()
+    };
+    let (login_known, logged_in) = if shared && app.kind == "electron" {
+        let insts = load_instances(&app.id);
+        let machine = if app.id == crate::zcode::APP {
+            crate::zcode::machine_state(crate::machine::current(&app.id))
+        } else {
+            crate::machine::current(&app.id)
+        };
+        let m_ok = machine["value"]["ok"].as_bool().unwrap_or(false);
+        let m_uid = machine["value"]["user_id"].as_str().unwrap_or("");
+        let known = m_ok
+            && !m_uid.is_empty()
+            && insts.iter().any(|m| {
+                let n = m["name"].as_str().unwrap_or("");
+                let pu = crate::authpack::pack_uid(&app.id, n);
+                if pu.is_empty() {
+                    m["quota_user_id"].as_str() == Some(m_uid)
+                } else {
+                    pu == m_uid
+                }
+            });
+        let pu = crate::authpack::pack_uid(&app.id, name);
+        let card_uid = if pu.is_empty() {
+            meta["quota_user_id"].as_str().unwrap_or("")
+        } else {
+            pu.as_str()
+        };
+        (known, known && card_uid == m_uid)
+    } else {
+        (false, false)
+    };
+    let cands = account_candidates(&app.id, meta, &swaps);
+    owned_pids_for(
+        app,
+        meta,
+        &cands,
+        &prog_pids,
+        snap,
+        false,
+        shared,
+        can_isolate,
+        login_known,
+        logged_in,
+        swapped_here,
+    )
+}
+
 pub fn home_state_with(proxy: &Proxy, with_icons: bool) -> Value {
     let ledger = std::cell::OnceCell::new();
     crate::checkin::reconcile_card_hidden_once();
@@ -389,34 +513,20 @@ pub fn home_state_with(proxy: &Proxy, with_icons: bool) -> Value {
                 && pack_account != inst_name
                 && inst_names.iter().any(|n| *n == pack_account);
 
-            // 这个账号名下的进程：先按实例目录精确匹配；匹配不到而它又是当前换号账号，
-            // 才按程序级算（换号产品的进程命令行里只有默认档案路径）
-            let owned: Vec<u32> = if identity_only { Vec::new() } else { match app.kind.as_str() {
-                "pwa" if app.id == crate::chatgpt::APP => crate::chatgpt::instance_pids(&m, &snap),
-                // 共用一份档案的产品：每个账号的 data_dir 都是同一个目录，按目录匹配会把
-                // 整棵进程树算到每张卡头上（两张卡同时显示"运行中"）。谁在跑只有登录态知道，
-                // 所以按"现在登着的那个号"归属；读不到登录态才退回换号记录。
-                "electron" if shared => {
-                    let claims = if login_known { logged_in } else { swapped_here };
-                    if claims {
-                        prog_pids.clone()
-                    } else {
-                        Vec::new()
-                    }
-                }
-                "electron" => {
-                    let p = instance_pids(&app, &cands, &snap);
-                    if !p.is_empty() {
-                        p
-                    } else if swapped_here && !can_isolate {
-                        prog_pids.clone()
-                    } else {
-                        Vec::new()
-                    }
-                }
-                "plain" => prog_pids.clone(),
-                _ => Vec::new(),
-            }};
+            // 这个账号名下的进程：与 commands.rs 的结束运行 / 打开窗口共用同一套口径
+            let (owned, _program_level) = owned_pids_for(
+                &app,
+                &m,
+                &cands,
+                &prog_pids,
+                &snap,
+                identity_only,
+                shared,
+                can_isolate,
+                login_known,
+                logged_in,
+                swapped_here,
+            );
             // 「运行中」= 有可见窗口。只有进程没有窗口是后台驻留，不算用户开着
             let (running, procs) = if app.kind == "cli" {
                 let on = crate::procs::cli_running(&m, &snap);
@@ -540,6 +650,15 @@ pub fn home_state_with(proxy: &Proxy, with_icons: bool) -> Value {
             // 过期与否在这里现算，不用 agenthub 抓取那一刻留下的计数——
             // 一笔"今天 15:31 作废"的积分，15:32 打开界面就该已经在「已过期」里。
             let mut groups_out: Vec<Value> = Vec::new();
+            // 逐笔明细是**冻结的旧快照**、且这一轮明确报了「明细没读成」（小浣熊流水接口停用）：
+            // 各档余额必须用 apply 按同名组刷进来的 g["left"]（= 这次 balance 的实时值），
+            // 不许拿冻结逐笔求和冒充现在的余额——2026-12-26 老师截图「每日积分 剩 1,800」
+            // 而 balance 是 2,017、总剩余与各档对不上，就是这么来的。
+            // ⚠ 判据必须**同时**要 live_error 含「明细没读成」：别的产品（Qoder/WorkBuddy）
+            //   只是明细比汇总旧，档位汇总本身也是旧的，那时拿 g["left"] 会让过期笔的额度
+            //   留在余额里不扣——那是回退。只有「汇总是这次读的、逐笔是旧快照」才该用汇总。
+            let frozen_detail = m["quota_detail_stale"].as_bool().unwrap_or(false)
+                && m["quota_live_error"].as_str().unwrap_or("").contains("明细没读成");
             // 自填的改名/日期/手工包先铺进原始 groups，再照原算法算最近到期——
             // 这样"这一档叫什么""什么时候作废""到点作废多少""临期提醒"四处自动跟手填值一致
             let mut src_groups = m.get("quota_groups").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -689,7 +808,10 @@ pub fn home_state_with(proxy: &Proxy, with_icons: bool) -> Value {
                     // 卡片那层只放 short note（一行）。
                     "detail": g["detail"].as_str().unwrap_or("").to_string(),
                     "official_pool": official_pool,
-                    "left": if !official_pool && dead_n > 0 && items.iter().filter(|it| it["expired"] != true).all(|it| it["left"].is_number()) {
+                    // 明细冻结时各档余额一律用 balance 的实时值（apply 写进来的 g["left"]），
+                    // 不许拿冻结逐笔求和——2026-12-26「每日积分 剩 1,800」而 balance 是 2,017，
+                    // 总剩余与各档因此对不上。
+                    "left": if !official_pool && !frozen_detail && dead_n > 0 && items.iter().filter(|it| it["expired"] != true).all(|it| it["left"].is_number()) {
                         Some(live_left)
                     } else { g["left"].as_f64() },
                     "all_expired": dead_n > 0 && live_n == 0 && (!official_pool || g["left"].as_f64() == Some(0.0)),
@@ -698,7 +820,7 @@ pub fn home_state_with(proxy: &Proxy, with_icons: bool) -> Value {
                     "live_count": live_n,
                     "expired_count": dead_n,
                     "usable_count": usable_n,
-                    "live_left": if official_pool { g["left"].as_f64() } else { Some(live_left) },
+                    "live_left": if official_pool || frozen_detail { g["left"].as_f64() } else { Some(live_left) },
                     "expires": nearest.clone(),
                     "manual_expires_on": group_manual_date,
                     "expires_left": nearest_left,
@@ -940,6 +1062,8 @@ pub fn home_state_with(proxy: &Proxy, with_icons: bool) -> Value {
                     "groups": json!(groups_out),
                     // 官方用量弹窗顶部的套餐名（体验版 / 专业版），没有就空着不编
                     "plan_name": m["quota_plan_name"].as_str().unwrap_or(""),
+                    // 原始套餐标识（PLAN_TIER_FREE / Free / credits 等），前端按产品口径挑可读的
+                    "plan": m["quota_plan"].as_str().unwrap_or(""),
                     // token 在保管箱里：锁定期间补不出原文，但「有没有配过」要照常显示
                     "has_token": !m["token"].as_str().unwrap_or("").trim().is_empty()
                         || m["token_held"].as_bool().unwrap_or(false),
@@ -1321,5 +1445,40 @@ mod tests {
                 "逐笔重建漏了字段 {k}：取数层给了、这一层没搬，界面上就少这一列"
             );
         }
+    }
+
+    #[test]
+    fn owned_pids_matches_shared_profile_and_plain_apps() {
+        let snap = std::collections::HashMap::new();
+        let meta = serde_json::json!({"name": "acc1"});
+        let prog = vec![101u32, 102u32];
+        let wb = crate::registry::app_def("workbuddy").expect("workbuddy curated");
+        let bohrium = crate::registry::app_def("bohrium").expect("bohrium curated");
+
+        // Shared profile: logged_in wins even when swaps record is empty (WorkBuddy / WorkBuddy AI)
+        assert_eq!(
+            super::owned_pids_for(&wb, &meta, &[], &prog, &snap, false, true, false, true, true, false),
+            (prog.clone(), true)
+        );
+        // Shared profile: when login is known and does NOT match, do not claim process even if swap is stale
+        assert_eq!(
+            super::owned_pids_for(&wb, &meta, &[], &prog, &snap, false, true, false, true, false, true),
+            (Vec::new(), false)
+        );
+        // Shared profile: fallback to swap record when login identity is unknown
+        assert_eq!(
+            super::owned_pids_for(&wb, &meta, &[], &prog, &snap, false, true, false, false, false, true),
+            (prog.clone(), true)
+        );
+        // Plain app (玻尔·科学空间): always owns program-level pids
+        assert_eq!(
+            super::owned_pids_for(&bohrium, &meta, &[], &prog, &snap, false, false, false, false, false, false),
+            (prog.clone(), true)
+        );
+        // Identity-only apps never claim processes
+        assert_eq!(
+            super::owned_pids_for(&bohrium, &meta, &[], &prog, &snap, true, false, false, false, false, false),
+            (Vec::new(), false)
+        );
     }
 }

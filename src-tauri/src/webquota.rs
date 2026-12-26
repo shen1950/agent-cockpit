@@ -1302,6 +1302,12 @@ fn fetch_catpaw(host: &str, hdr: &str, referer: &str, slot: &str) -> Value {
 
     let mut o = packs_to_shape(&packs, identity, &bal, referer, "妙手", "积分");
     if let Some(m) = o.as_object_mut() {
+        // 妙手订阅套餐名在 balance 的 userPlan.planName（如「体验版」）；
+        // 之前只写了产品名「妙手」，卡片上的订阅类型就成了未提供。
+        let plan_name = bal.pointer("/data/userPlan/planName").and_then(Value::as_str).unwrap_or("").trim();
+        if !plan_name.is_empty() {
+            m.insert("plan_name".into(), json!(plan_name));
+        }
         // 权威余额来自 balance 接口，不是从不完整逐笔重新求和
         m.insert("left".into(), available.map(|v| json!(v)).unwrap_or(Value::Null));
         // 当前有效包的已用和 total 同口径；历史累计仅用于趋势。
@@ -2202,7 +2208,15 @@ pub fn apply(meta: &Value, w: &Value) -> Value {
         "quota_groups".into(),
         crate::quota_ledger::merge(app, acct, &w["groups"]),
     );
-    obj.insert("quota_plan_name".into(), json!(w["plan_name"]));
+    let plan_name = w["plan_name"].as_str().unwrap_or("").trim().to_string();
+    // 妙手官网会话的 balance 不返回 userPlan；套餐名只有桌面令牌接口有，读一次补上。
+    let mut plan_name = if plan_name.is_empty() && app == "catpaw" {
+        crate::pawbridge::plan_name()
+    } else { plan_name };
+    if plan_name.is_empty() {
+        plan_name = meta["quota_plan_name"].as_str().unwrap_or("").trim().to_string();
+    }
+    obj.insert("quota_plan_name".into(), json!(plan_name));
     obj.insert("quota_user_id".into(), json!(w["user_id"]));
     // 这份会话存在哪一格，就在卡片上钉死哪一格：第一次读还没有 userId，
     // 目录是按账号名开的，读完就有了——不钉住的话下次刷新会去找一个空目录，

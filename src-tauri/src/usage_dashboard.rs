@@ -443,6 +443,21 @@ fn deduplicate_sources(sources: &mut [Value]) {
     }
 }
 
+/// 过滤掉已被旧版 `.qwenworkcn/projects/*.jsonl` 覆盖的会话，防止 `agents.db` 重复计入估算 token。
+/// 返回 `(保留记录数, 跳过记录数)`。
+fn filter_qwenwork_db_overlap(trend: &mut Value, covered_sessions: &HashSet<String>) -> (usize, usize) {
+    let Some(records) = trend.get_mut("_records").and_then(Value::as_array_mut) else {
+        return (0, 0);
+    };
+    let before = records.len();
+    records.retain(|row| {
+        let session = row["session"].as_str().unwrap_or("");
+        session.is_empty() || !covered_sessions.contains(session)
+    });
+    let kept = records.len();
+    (kept, before.saturating_sub(kept))
+}
+
 fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, String>, Value) {
     let mut sources = Vec::new();
     let mut profiles = HashMap::new();
@@ -596,6 +611,43 @@ fn collect_sources() -> (Vec<Value>, HashMap<String, Value>, HashMap<String, Str
             },
             Err(reason)=>sources.push(json!({"id":format!("{app}|runtime-unavailable"),"app_id":app,"app_name":name,
                 "instance_name":"本机运行时","status":"unavailable","count_in_total":false,"days":[],"reason":reason})),
+        }
+    }
+    // 千问办公新版桌面端（QwenWorkCN 2.7+）将新会话写入 Electron 档案目录下的 `data/agents.db`，
+    // 不再写入 `~/.qwenworkcn/projects/*.jsonl`。仅补充旧日志尚未覆盖的会话，避免历史重叠重复计算。
+    if let Some(profile) = crate::registry::profile_dir("qwenwork").filter(|p| p.join("data").join("agents.db").is_file()) {
+        let already_scanned = sources.iter().any(|s| {
+            s["app_id"] == "qwenwork"
+                && s["source_key"].as_str().is_some_and(|p| path_key(Path::new(p)) == path_key(&profile))
+        });
+        if !already_scanned {
+            let covered_sessions: HashSet<String> = sources.iter()
+                .filter(|s| s["app_id"] == "qwenwork")
+                .filter_map(|s| s["_records"].as_array())
+                .flatten()
+                .filter_map(|r| r["session"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if let Ok(Some(mut trend)) = crate::usage::collect_with_records("qwenwork", &profile.to_string_lossy()) {
+                let (kept, skipped) = filter_qwenwork_db_overlap(&mut trend, &covered_sessions);
+                if kept > 0 {
+                    let id = format!("qwenwork|agents-db|{}", trend["source_key"].as_str().unwrap_or("qwenworkcn"));
+                    sources.retain(|s| !(s["app_id"] == "qwenwork" && s["status"] == "unavailable" && s["instance_id"] == ""));
+                    let mut s = decorate(trend, "qwenwork", "千问办公", "本机新版会话库 (agents.db)", &id);
+                    s["scope"] = json!("device");
+                    s["source"] = json!("本机千问办公 agents.db（仅估算可见文本）");
+                    let suffix = if skipped > 0 {
+                        format!("已跳过 {skipped} 条与旧版 projects/*.jsonl 重叠的会话记录。")
+                    } else {
+                        String::new()
+                    };
+                    s["coverage"] = json!(format!(
+                        "新版桌面端 SQLite 会话库未保存精确 token usage，仅按可见输入输出文本估算，不含隐藏提示、工具大载荷和缓存。{suffix}"
+                    ));
+                    sources.push(s);
+                }
+            }
         }
     }
     // 反代账本作为补充来源：客户端自己没留 token 记录的 Agent，这里能给出
@@ -916,5 +968,15 @@ mod tests {
         assert_eq!(restored.len(),1);
         assert_eq!(restored[0]["tokens_per_minute"],15.0);
         assert!(unpack_samples(&json!([[1,-1,2],[1,2],["bad",2,3]])).is_empty());
+    }
+    #[test] fn qwenwork_agents_db_skips_sessions_covered_by_jsonl() {
+        let covered = HashSet::from(["old-session".to_string()]);
+        let mut trend = json!({"_records":[
+            {"session":"old-session","id":"1","tokens":100,"estimated_tokens":100},
+            {"session":"new-session","id":"2","tokens":250,"estimated_tokens":250}
+        ]});
+        let (kept, skipped) = filter_qwenwork_db_overlap(&mut trend, &covered);
+        assert_eq!((kept, skipped), (1, 1));
+        assert_eq!(trend["_records"][0]["session"], "new-session");
     }
 }

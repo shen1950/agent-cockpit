@@ -481,6 +481,79 @@ def astudio_db(path):
     return records
 
 
+def qwenwork_agents_db(path):
+    """千问办公新版桌面端（QwenWorkCN 2.7+）将对话写入 AppData/Roaming/QwenWorkCN/data/agents.db。
+
+    该库 `messages` 表不记录精确 token usage（metadata 中仅有 modelId/providerName/durationMs/status，
+    `agent_trajectory_log.payload` 为 QWTLM1 二进制载荷），因此只能基于 `parts` 中的可见文本做估算。
+    仅提取可见文本长度并立即丢弃原文，不把对话内容写出进程。
+    """
+    records = []
+    pending_input = {}
+    with closing(connect(path)) as con:
+        query = (
+            'SELECT id, message_id, chat_id, sub_chat_id, sequence, role, parts, metadata, created_at '
+            'FROM "messages" ORDER BY sub_chat_id, sequence, created_at, rowid'
+        )
+        try:
+            rows = con.execute(query)
+        except sqlite3.OperationalError as exc:
+            if str(exc) == "no such table: messages":
+                return records
+            raise
+        for raw in rows:
+            row = dict(raw)
+            role = str(row.get("role") or "").lower()
+            meta = {}
+            raw_meta = row.get("metadata")
+            if raw_meta:
+                try:
+                    parsed = json.loads(raw_meta)
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except (TypeError, ValueError):
+                    pass
+            chat_key = str(row.get("sub_chat_id") or row.get("chat_id") or "unknown-session")
+            session = str(meta.get("sessionId") or chat_key)
+            raw_parts = row.get("parts")
+            parts = []
+            if raw_parts:
+                try:
+                    parsed = json.loads(raw_parts)
+                    if isinstance(parsed, list):
+                        parts = parsed
+                except (TypeError, ValueError):
+                    parts = []
+            text_est = estimate(visible_text(parts))
+            if role == "user":
+                pending_input[chat_key] = pending_input.get(chat_key, 0) + text_est
+                continue
+            if role not in ("assistant", "model"):
+                continue
+            inp = pending_input.pop(chat_key, 0)
+            out = text_est
+            if inp <= 0 and out <= 0:
+                continue
+            identity = "qwenwork-db:%s:%s" % (session, row.get("message_id") or row.get("id"))
+            status = meta.get("status") or meta.get("taskStatus")
+            records.append(event(
+                identity,
+                session,
+                row.get("created_at"),
+                meta.get("modelId") or "",
+                meta.get("providerName") or "",
+                usage=None,
+                estimated=inp + out,
+                input_estimate=inp,
+                output_estimate=out,
+                duration=meta.get("durationMs"),
+                status=status,
+                failure=str(status or "").lower() in ("failed", "error"),
+                record_basis="assistant_message",
+            ))
+    return records
+
+
 def dsh_bytes(path):
     limit = 128 * 1024 * 1024
     with path.open("rb") as handle:
@@ -638,7 +711,12 @@ def paths_for(app, root):
         return [(p, "codex") for folder in ("sessions", "archived_sessions") for p in (root / folder).glob("**/*.jsonl")]
     if app in ("claude", "claude-code", "qoder", "qoder-cn", "qoderwork", "qwenwork", "qwenworkcn",
                "workbuddy", "workbuddy-intl", "codebuddy", "codebuddy-cn", "traework-cn", "trae-cn"):
-        return [(p, "messages") for p in (root / "projects").glob("**/*.jsonl")]
+        files = [(p, "messages") for p in (root / "projects").glob("**/*.jsonl")]
+        if app in ("qwenwork", "qwenworkcn"):
+            agents_db = root / "data" / "agents.db"
+            if agents_db.is_file():
+                files.append((agents_db, "qwenwork_db"))
+        return files
     if app == "minimax":
         return [(p, "messages") for p in (root / "v2" / "sessions").glob("**/messages.jsonl")]
     if app == "zcode":
@@ -810,6 +888,9 @@ def collect(app, root, cache_dir=None):
             elif kind == "astudio":
                 changed = True
                 rows = astudio_db(path)
+            elif kind == "qwenwork_db":
+                changed = True
+                rows = qwenwork_agents_db(path)
             elif kind == "dsh":
                 changed = True
                 rows = dsh_file(path)

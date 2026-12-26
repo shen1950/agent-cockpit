@@ -226,6 +226,49 @@ class UsageAccounting(unittest.TestCase):
         self.jsonl("projects/session.jsonl", [{"type": "assistant", "message": {"content": "not a full conversation"}}])
         self.assertIsNone(usage.collect("traework-cn", self.root))
 
+    def test_qwenwork_agents_db_estimates_visible_text_only(self):
+        db = self.root / "data" / "agents.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(db)) as con:
+            con.execute(
+                "CREATE TABLE messages (id TEXT, message_id TEXT, chat_id TEXT, sub_chat_id TEXT, "
+                "sequence INTEGER, role TEXT, parts TEXT, metadata TEXT, created_at INTEGER)"
+            )
+            user_parts = json.dumps([
+                {"type": "text", "text": "你好世界"},
+                {"type": "data-image", "data": "base64" * 200},
+            ], ensure_ascii=False)
+            asst_parts = json.dumps([
+                {"type": "text", "text": "abcd1234"},
+                {"type": "tool-Read", "input": {"file_path": "a.txt"}, "output": "x" * 2000},
+            ], ensure_ascii=False)
+            meta = json.dumps({
+                "sessionId": "qw-sess-1",
+                "modelId": "deepseek-flash",
+                "providerName": "opencode",
+                "durationMs": 1200,
+                "status": "completed",
+            })
+            con.execute(
+                "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?)",
+                ("u1", "mu1", "c1", "sc1", 0, "user", user_parts, "{}", 1797868768),
+            )
+            con.execute(
+                "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?)",
+                ("a1", "ma1", "c1", "sc1", 1, "assistant", asst_parts, meta, 1797868769),
+            )
+            con.commit()
+        result = usage.collect("qwenwork", self.root)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["exact_tokens"], 0)
+        # "你好世界" = 4 CJK -> 4; "abcd1234" = 8 ASCII -> 2; total = 6
+        self.assertEqual(result["estimated_tokens"], 6)
+        self.assertEqual(result["requests"], 1)
+        self.assertEqual(result["days"][0]["models"][0]["model"], "deepseek-flash")
+        self.assertEqual(result["days"][0]["models"][0]["provider"], "opencode")
+        self.assertEqual(result["_records"][0]["session"], "qw-sess-1")
+        self.assertEqual(result["_records"][0]["request_duration_ms"], 1200)
+
 
 if __name__ == "__main__":
     unittest.main()
