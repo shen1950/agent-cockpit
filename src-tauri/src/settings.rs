@@ -30,8 +30,8 @@ pub fn defaults() -> Value {
                         "side_menu": ["collab", "keys", "proxy", "checkin"],
                         "gear_menu": ["settings", "appearance", "logs", "help"] },
         "quota": { "warn_days": 30, "danger_days": 7, "auto_fetch_min": 30 },
-        // 任务卡片（独立置顶窗口）：默认关，不在启动时自己弹出来；托盘菜单里勾选即开启并立即显示。
-        "task_card": { "enabled": false },
+        // 任务卡片（独立置顶窗口）：启动与贴边显示偏好独立于实际窗口状态。
+        "task_card": { "enabled": false, "edge_hint": false },
         "proxy": { "port": 8788, "upstream": "https://api.openai.com", "log_keep": 100 },
         // 每日签到：领取是写操作，总开关默认关，开了还要逐家勾（auto 里没写到的就是关）。
         // 提醒是只读的，默认开着——到点把"今天还有几家没领"报一次，一天只报一次，不催第二遍。
@@ -175,6 +175,10 @@ pub fn update(patch: &Value) -> Value {
     let clearing = key_submitted(patch);
     merge(&mut s, patch);
     prune_flags(&mut s);
+    if patch["quota"]["warn_days"].is_number() || patch["quota"]["danger_days"].is_number() {
+        let limit = danger_days(&s).min(warn_days(&s));
+        s["quota"]["danger_days"] = json!(limit);
+    }
     // 内存里那份带原文，回给界面继续显示；写进 config.json 的那份收进保管箱
     let key = s["ai"]["key"].as_str().unwrap_or("").trim().to_string();
     let mut disk = s.clone();
@@ -190,7 +194,10 @@ pub fn update(patch: &Value) -> Value {
         let _ = crate::secrets::flush();
     }
     cfg["settings"] = disk;
-    save_config(&cfg);
+    // 卡片偏好保存失败时，控件回到磁盘上的有效值。
+    if crate::registry::save_config_checked(&cfg).is_err() && patch["task_card"].is_object() {
+        return get();
+    }
     let mut full = defaults();
     merge(&mut full, &s);
     full

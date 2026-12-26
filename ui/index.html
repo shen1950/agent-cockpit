@@ -15,6 +15,7 @@
 <link rel="stylesheet" href="gateway-suppliers.css">
 <link rel="stylesheet" href="gateway-routes.css">
 <link rel="stylesheet" href="extensions.css">
+<link rel="stylesheet" href="wb-free-quota.css">
 </head>
 <body>
 <header class="topbar" data-tauri-drag-region>
@@ -86,8 +87,10 @@
         <h1>驾驶舱首页</h1>
         <span class="count" id="home-sub"></span>
         <span class="sp"></span>
+        <div class="tb-actions">
         <button class="btn" id="btn-home-usage">用量统计</button>
         <button class="btn" id="btn-home-reload" title="立刻刷新状态（只读，不改动任何账号）">刷新</button>
+        </div>
       </div>
       <div class="pagebody">
         <div id="home-body" class="homepad"></div>
@@ -145,11 +148,15 @@
           </section>
         </div>
         <span class="sp"></span>
-        <button class="btn" id="btn-agent-sessions">查看会话</button>
-        <button class="btn primary" id="btn-new">＋ 添加账号</button>
-        <button class="btn" id="btn-hide" title="把误收的程序从列表里隐藏（不会卸载，可在设置里恢复）">隐藏程序</button>
-        <button class="btn" id="btn-forget" title="移除这条未找到程序的记录（账号目录原样保留）" hidden>清理记录</button>
-        <button class="btn" id="btn-reload" title="立即刷新账号与进程状态">刷新</button>
+        <!-- 右侧动作按钮整组不拆行：容器一窄是整组换到下一行靠右，
+             不是「四颗在第一行 + 刷新孤零零挂第二行」。见 styles.css 的 .tb-actions -->
+        <div class="tb-actions">
+          <button class="btn" id="btn-agent-sessions">查看会话</button>
+          <button class="btn primary" id="btn-new">＋ 添加账号</button>
+          <button class="btn" id="btn-hide" title="把误收的程序从列表里隐藏（不会卸载，可在设置里恢复）">隐藏程序</button>
+          <button class="btn" id="btn-forget" title="移除这条未找到程序的记录（账号目录原样保留）" hidden>清理记录</button>
+          <button class="btn" id="btn-reload" title="立即刷新账号与进程状态">刷新</button>
+        </div>
       </div>
       <div class="pagebody">
       <section class="panel" id="claude-runtime" aria-label="Claude 运行环境" hidden></section>
@@ -168,7 +175,9 @@
       <div class="toolbar">
         <button class="btn sm" id="sessions-back">← 返回</button>
         <h1>会话看板</h1><span class="count">AgentFind</span><span class="sp"></span>
+        <div class="tb-actions">
         <button class="btn" id="sessions-retry">重新连接</button>
+        </div>
       </div>
       <div id="sessions-notice" role="status" class="hintline"></div>
       <iframe id="sessions-frame" title="AgentFind 本机会话" sandbox="allow-scripts allow-same-origin allow-modals" allow="clipboard-write" hidden></iframe>
@@ -190,7 +199,9 @@
         <h1>协作</h1>
         <span class="count" id="collab-status">探测 AgentHub 看板…</span>
         <span class="sp"></span>
+        <div class="tb-actions">
         <button class="btn" id="btn-collab-retry" title="重新探测本机看板服务（127.0.0.1:8766）">重新连接</button>
+        </div>
       </div>
       <div class="pagebody">
         <div class="setlayout">
@@ -226,11 +237,13 @@
         <h1>密钥管理<span class="ihelp" data-tip="按站点管理：接入点与模型挂在站点上，一处的设置对站内所有密钥生效。">?</span></h1>
         <span class="count" id="keys-count"></span>
         <span class="sp"></span>
+        <div class="tb-actions">
         <button class="btn primary" id="btn-key-new">＋ 添加站点</button>
         <button class="btn" id="btn-keys-expiring" title="只看 30 天内过期的">只看临期</button>
         <button class="btn" id="btn-keys-dedup" title="按密钥原文找出重复登记的条目，保留一条删其余">查重</button>
         <button class="btn" id="btn-keys-edit" title="勾选任意多条密钥，一次统一改名称、来源、截止日期、备注、接入点与是否进反代">批量编辑</button>
         <button class="btn" id="btn-keys-batch" title="勾选任意多条密钥一次删除">批量删除</button>
+        </div>
       </div>
       <div class="pagebody">
         <div class="setlayout">
@@ -277,7 +290,9 @@
         <h1>模型反代</h1>
         <span class="count" id="proxy-count"></span>
         <span class="sp"></span>
+        <div class="tb-actions">
         <button class="btn" id="btn-proxy-refresh" title="刷新上游组、接入密钥与请求日志">刷新</button>
+        </div>
       </div>
       <div class="pagebody">
         <div class="setlayout">
@@ -342,7 +357,9 @@
         <h1>远程控制</h1>
         <span class="count" id="remote-hint">手机扫码远程查看额度、刷新和签到</span>
         <span class="sp"></span>
+        <div class="tb-actions">
         <button class="btn" id="btn-remote-refresh" title="重新读一次开关、配对码与设备列表">刷新</button>
+        </div>
       </div>
       <div class="pagebody">
         <div class="setbody" id="remote-body"></div>
@@ -355,8 +372,10 @@
         <h1>每日签到</h1>
         <span class="count" id="checkin-count"></span>
         <span class="sp"></span>
+        <div class="tb-actions">
         <button class="btn" id="btn-checkin-refresh" title="重新问一遍各家今天的状态（只读，不领取）">刷新状态</button>
         <button class="btn primary" id="btn-checkin-all" title="把今天可领的一次领掉——会先让你确认">一键领取</button>
+        </div>
       </div>
       <div class="pagebody">
         <div id="checkin-body" class="cipad"></div>
@@ -371,6 +390,7 @@
         <span class="count" id="plans-count"></span>
         <span class="plan-sync-pill" id="plans-sync-state" hidden></span>
         <span class="sp"></span>
+        <div class="tb-actions">
         <button class="btn" id="btn-plans-fetch-all" title="立即刷新所有联网套餐的剩余额度">
           <svg class="btn-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
           <span>全部刷新</span>
@@ -379,6 +399,7 @@
           <svg class="btn-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
           <span>登记套餐</span>
         </button>
+        </div>
       </div>
       <div class="pagebody">
         <div class="setlayout">
@@ -406,7 +427,9 @@
         <h1>扩展管理<span class="ihelp" data-tip="公共扩展的集中视图：插件 / 连接器 / MCP / 技能。这里只放不属于任何单个 Agent 的共享扩展（跨工具共享技能在 ~/.agents/skills）；每个 Agent 自己装的扩展，在左边选中该 Agent 后的账号库页顶部看。">?</span></h1>
         <span class="count" id="ext-count"></span>
         <span class="sp"></span>
+        <div class="tb-actions">
         <button class="btn" id="btn-ext-rescan" title="重新扫一遍各宿主的扩展目录与启用配置">重新扫描</button>
+        </div>
       </div>
       <div class="pagebody">
         <div id="ext-bar"></div>
@@ -415,8 +438,8 @@
     </div>
 
     <div id="view-settings" class="view" hidden>
-      <div class="toolbar"><button class="btn sm back-agents" title="返回账号列表">← 返回</button><h1>设置</h1><span class="sp"></span>
-        <span class="count" id="set-hint">改动即时生效并保存在本机</span></div>
+      <div class="toolbar"><button class="btn sm back-agents" title="返回账号列表">← 返回</button><h1>设置</h1>
+        <span class="count" id="set-hint">改动即时生效并保存在本机</span><span class="sp"></span></div>
       <div class="pagebody">
         <div class="setlayout">
           <ul class="setnav" id="set-nav" aria-label="设置分类"></ul>
@@ -900,6 +923,7 @@
 <script src="expiry-alerts.js"></script>
 <script src="extensions.js"></script>
 <script src="app.js"></script>
+<script src="wb-free-quota.js"></script>
 <script src="growth-tasks.js"></script>
 <script src="home-agent-sort.js"></script>
 <script src="remote-online.js"></script>

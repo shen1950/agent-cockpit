@@ -601,10 +601,58 @@ html.rail .layout.full { grid-template-columns: minmax(0, 1fr) }
   overflow-anchor: none;
 }
 
-.toolbar { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; row-gap: var(--sp-2) }
+/* 任何带 hidden 属性的元素一律不参与布局。
+   2026-12-19 老师报「账号库顶栏按钮在最大化窗口下写不满一行」：真因不是宽度不够，
+   而是 .toolbar .btn / .key-model-group.btn / .planacts .btn / #view-settings a.btn
+   这几条 display 规则把 UA 的 [hidden]{display:none} 盖掉了（作者样式永远胜过 UA 样式，
+   与特异性无关）。于是 btn-forget「清理记录」在正常安装的 Agent 上也照常显示，
+   把它挤下去一颗到第二行；tool 类 Agent 上 btn-hide/btn-reload/btn-agent-sessions
+   本该隐藏却全在。companion.css 早就是 !important 写法，这里对齐。 */
+[hidden] { display: none !important }
+
+/* 顶栏：永远单行。空间不够时按优先级「挤」——先丢次要信息，最后才省略标题；
+   按钮永远完整、永远不换行。
+   2026-12-20 老师两次反馈（先「好几个页面按钮掉到第二行」，再「正常窗口这样也不好看」）：
+   截图实测 2560 物理 / 200% 缩放 → 1280 CSS，内容区 930px，账号库页内容需要 935.5px，
+   只差 5.5px 整行就拆；正常窗口（~1063 CSS）更窄，连整组折行都发生。
+   根因是 flex-wrap：它按「理想宽度」判断，超 1px 就换行，标题根本来不及省略。
+   一劳永逸的解法是 nowrap + 让次要内容让位（老师说的「挤一挤」）：
+     · 按钮组 .tb-actions 是 flex:none，永远完整显示、永远不换行
+     · 间距 gap 12 → 8，按钮内边距 16 → 12，整体更紧凑
+     · 容器变窄时按优先级丢次要信息：先「N 个账号」计数，再能力徽章
+       （两者在「本机状态」浮层/卡片里都有），标题保持完整、最后才省略号
+   窗口最小 940 CSS（tauri minWidth），该宽度下实测各页仍不溢出。 */
+.toolbar { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: nowrap; min-width: 0 }
 .toolbar h1 { font: 700 20px/1.25 var(--font-heading) }
 .toolbar .count { font-size: 12px; color: var(--text-faint); padding-top: 4px; white-space: nowrap }
-.toolbar .sp { flex: 1 }
+.toolbar > * { flex: none; min-width: 0 }
+.toolbar > h1,
+.toolbar > .count { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.toolbar > .sp { flex: 1 1 0; min-width: 0 }
+/* 徽章组（客户端内换号 / 支持多开）：不换行；放不下时整个收起，不留半截字 */
+.toolbar > #cur-cap,
+.toolbar > .capabilities { flex: 0 1 auto; flex-wrap: nowrap; overflow: hidden }
+/* 右侧动作按钮整组不拆行：flex:none 保证永远完整、永远单行。 */
+.toolbar > .tb-actions {
+  display: flex; align-items: center; gap: var(--sp-2);
+  flex: none; flex-wrap: nowrap; margin-left: auto;
+}
+.toolbar > .tb-actions .btn { padding-inline: var(--sp-3) }
+
+/* 按容器宽度（不是视口）逐级丢次要信息，阈值全部来自实测满宽需求：
+   · WorkBuddy + 1 徽章 + 本机状态 + 4 按钮 = 684px
+   · MiniMax Code + 2 徽章           = 803px（1063 窗口内容区只有 735，装不下）
+   · 超长 Agent 名 + 2 徽章          = 953px
+   所以：< 700 先收「N 个账号」；< 820 连徽章一起收（徽章不能截成半截字）；
+   标题和按钮永远完整。 */
+.view { container-type: inline-size }
+@container (max-width: 700px) {
+  .toolbar > .count { display: none }
+}
+@container (max-width: 820px) {
+  .toolbar > #cur-cap,
+  .toolbar > .capabilities { display: none }
+}
 
 /* ============================ 按钮 ============================ */
 .btn {
@@ -1776,7 +1824,9 @@ html.rail .layout { grid-template-columns: var(--nav-w) minmax(0, 1fr) }
   .content { padding-left: 0 }
   .applist { flex-direction: row; overflow-x: auto }
   .cards { grid-template-columns: minmax(0, 1fr) }
-  .toolbar { flex-wrap: wrap }
+  /* 真窄到手机宽度（<640px）：窗口已小于应用最小宽度，允许整组折行兜底 */
+  .toolbar { flex-wrap: wrap; row-gap: var(--sp-2) }
+  .toolbar > .tb-actions { flex-wrap: wrap; justify-content: flex-end }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2935,6 +2985,13 @@ table.tbl td.acts > *:last-child { margin-right: 0 }
 .cpt-quota-window progress::-webkit-progress-bar { background: var(--line); border-radius: 8px }
 .cpt-quota-window progress::-webkit-progress-value { background: var(--ok, #16845f); border-radius: 8px }
 .cpt-quota-window small, .cpt-quota-time { font: 400 11.5px/1.5 var(--font-sans); color: var(--text-faint) }
+.cpt-record-dialog { width: min(520px, calc(100vw - 40px)); max-height: min(540px, 80vh); box-sizing: border-box; margin: auto; padding: 18px 20px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 12px; overflow: hidden }
+.cpt-record-dialog[open] { display: flex; flex-direction: column; gap: 8px }
+.cpt-record-dialog::backdrop { background: rgba(12, 16, 22, .4) }
+.cpt-record-account { color: var(--text-muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none }
+.cpt-record-list { margin: 4px 0 0; padding: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; font: 12.5px/1.6 var(--font-sans); font-variant-numeric: tabular-nums }
+.cpt-record-list li { display: flex; gap: 4px 12px; flex-wrap: wrap; justify-content: space-between; border-top: 1px solid var(--line); padding: 12px 6px 12px 0; color: var(--text-muted) }
+.cpt-record-list b { color: var(--text); font-weight: 500 }
 .cpt-quota-message { margin: 0; font: 400 12.5px/1.65 var(--font-sans); color: var(--text-muted); overflow-wrap: anywhere }
 .cpt-quota-message.warning { padding-left: 10px; border-left: 2px solid #b78727; color: #9b7019 }
 .cpt-quota-message.error { color: var(--danger, #b94337) }
@@ -3285,12 +3342,64 @@ table.tbl td.acts > *:last-child { margin-right: 0 }
 .tp-seg.done { border-left-color: var(--ok, #2f7a4d) }
 .tp-seg.done .tp-value { color: var(--ok, #2f7a4d) }
 
+/* 补满式面板的进度条**直接复用** .bar（同一份 CSS、同样的分档色），不另立组件。
+   2026-12-20 老师要求对齐龙猫那条：两条并存时必须是同一条进度条，不是"长得像的另一条"。 */
+
 .tp-bar-wrap { display: flex; flex-direction: column; gap: 5px }
-.tp-bar {
-  height: 6px; border-radius: 99px; background: var(--bg-sunken); overflow: hidden;
-}
-.tp-bar i { display: block; height: 100%; background: var(--accent); border-radius: 99px }
 .tp-bar-txt { font: 11.5px/1.4 var(--font-sans); color: var(--text-faint); font-variant-numeric: tabular-nums }
+.tp-bar-txt .planbig-pct { margin-right: 8px }
+
+/* ── 免费模型每日额度（龙猫 LongCat-2.6-Flash-Preview 活动）──────────
+   官网「用量管理」页上和 Token 资源包并排的另一块账。它按模型给、每天 0 点重置，
+   没有到期日，所以单列一块、不混进资源包明细；进度条复用 .bar（同一条组件）。 */
+.fm-list { display: flex; flex-direction: column; gap: 10px }
+/* 标题行：标题占位固定，状态文字靠右且允许收缩——
+   否则「免费模型每日额度」会被右边那句「每日北京时间 00:00 重置」挤成两行。 */
+.plan-section.free-model .plan-sec-head { flex-wrap: nowrap }
+.plan-section.free-model .fm-title { flex: none; white-space: nowrap }
+/* 状态行缩到最短：「每天 0 点重置」这件事写进 tooltip，标题行只留必要信息。
+   原来放整句「每日北京时间 00:00 重置」，在 1000px 宽的卡片里必然被省略成「每日北京时间 …」。 */
+.plan-section.free-model .fm-reset {
+  margin-left: auto; min-width: 0; flex: 0 1 auto;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font: 400 11.5px/1.3 var(--font-sans); color: var(--text-faint);
+}
+.fm-row {
+  display: flex; flex-direction: column; gap: 7px;
+  padding: 10px 12px; border-radius: var(--r-sm); background: var(--bg-sunken);
+  border-left: 2px solid var(--accent);
+}
+.fm-head { display: flex; align-items: center; gap: 8px; min-width: 0 }
+/* badge 不参与收缩：模型名（LongCat-2.6-Flash-Preview）本来就长，
+   两边都能收缩时 flex 会按比例一起截断，结果名字和百分比都读不全。
+   让 badge 定宽、名字独占剩下的宽度——名字截断还有 tooltip，百分比截断就没了。 */
+.fm-head .plan-badge { flex: none }
+/* 模型名分两行：主名一行、版本标记一行。
+   整串 "LongCat-2.6-Flash-Preview" 是 24 个字符，而这一列只有约 240px——
+   单行必然截成「LongCat-2.6-Flash-Pr…」，等于没显示。
+   两段本身都是完整的词，拆开读也通（LongCat-2.6 / Flash-Preview）。 */
+.fm-model {
+  flex: 1 1 auto; display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
+  min-width: 0; overflow: hidden;
+  font: 600 13px/1.3 var(--font-sans); color: var(--text);
+}
+.fm-model-main { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.fm-model-tag {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font: 500 11.5px/1.3 var(--font-sans); color: var(--text-muted);
+}
+.fm-main {
+  display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap;
+  font: 12.5px/1.4 var(--font-sans); color: var(--text-muted);
+}
+.fm-main .planleft {
+  font: 600 21px/1.1 var(--font-sans); color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.fm-main .planunit { font: 12px/1.3 var(--font-sans); color: var(--text-muted) }
+/* 「/ 共 500 万」整体不拆行：拆成「/ 共 500」+「万」会让人以为是两个数 */
+.fm-main .fm-total { white-space: nowrap }
+.fm-hint { font: 11.5px/1.4 var(--font-sans); color: var(--text-faint); font-variant-numeric: tabular-nums }
 
 .tp-extra {
   display: flex; flex-wrap: wrap; gap: 6px 14px;
@@ -3352,3 +3461,14 @@ table.tbl td.acts > *:last-child { margin-right: 0 }
 .packs { display: flex; flex-direction: column; gap: 6px }
 .pkrow { display: grid; grid-template-columns: minmax(0, 1.3fr) repeat(3, minmax(0, .85fr)) minmax(0, 1.35fr) 30px; gap: 6px; align-items: center }
 .pkrow input { min-width: 0; font-variant-numeric: tabular-nums }
+
+/* 账号卡上的订阅类型标记（全产品统一，未提供套餐信息时用虚线弱化） */
+.card .nm .planmark { flex: none; max-width: 100%; padding: 0 5px; border: 1px solid var(--line); border-radius: 4px;
+  color: var(--text-muted); font: 600 11px/1.55 var(--font-data); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.card .nm .planmark.unknown { color: var(--text-faint); border-style: dashed }
+.card .nm .planmark.paid { color: #6b4a00; border-color: #d9a441; background: linear-gradient(110deg, #f3d06b 0%, #fff4b8 28%, #e3b229 52%, #fff7cf 74%, #d9a441 100%); background-size: 220% 100%; animation: planmarkShine 3s linear infinite; box-shadow: 0 0 0 1px rgba(255, 214, 102, .35), 0 1px 5px rgba(217, 164, 65, .4); text-shadow: 0 1px 0 rgba(255, 255, 255, .6) }
+@keyframes planmarkShine { from { background-position: 0% 50%; } to { background-position: 220% 50%; } }
+@media (prefers-reduced-motion: reduce) { .card .nm .planmark.paid { animation: none; } }
+.qpanel .qplan { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px;
+  font: 400 12.5px/1.5 var(--font-sans); color: var(--text-muted) }
+.qpanel .qplan b { color: var(--text); font-weight: 600 }

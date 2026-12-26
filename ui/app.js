@@ -1464,6 +1464,8 @@ function ciState(it) {
   // 接口两条都正常返回、只是今天还没到账：那是"还没登录过"，不许画成红色"读不到"
   if (it.need_login) return { cls: 'wait', word: w.wait || '今天还没登录' };
   // 活动是开着的、今天也确实没有可领项：这是一个**确定**的答案，不是"未知"
+  // 中转站站方暂停签到（enabled=false）：照站内说法说「签到暂停」，别混进「活动未开」
+  if (it.kind === 'relay' && it.activity_on === false) return { cls: 'off', word: w.off || '签到暂停' };
   if (it.activity_on === true) return { cls: 'off', word: '没有可领活动' };
   if (it.activity_on === false) return { cls: 'off', word: '活动未开' };
   return { cls: 'off', word: '状态未知' };
@@ -1496,6 +1498,18 @@ function ciActionWord(it) {
   if (it.is_full === true) return w.full || '余额已满';
   if (it.claimable === true) return w.act || (it.mode === 'activity' ? '发一句对话' : '立刻签到');
   return '今天不用领';
+}
+
+/* 产品行的「已签」汇总里，这一条账号行该不该进分母。
+   进：今天有可签的事或已经签过（已签 / 可领 / 待登录），以及状态没问出来的（查询中 / 没读到 / 出错）——
+       这些不能替它判「不用领」，否则会把没读到写成「全部已领完」。
+   不进：明确「今天没事」的（活动未开、余额已满，或活动开着但服务端没挂可领项）。
+   活动状态整个不知道（activity_on 既不是 true 也不是 false）→ 保守起见照旧进分母。 */
+function ciAggCounts(k) {
+  if (k.signed_today === true || k.claimable === true || k.need_login === true) return true;
+  if (k.pending === true || k.unreadable === true || !!k.error) return true;
+  if (k.is_full === true || k.activity_on === false || k.activity_on === true) return false;
+  return true;
 }
 
 function ciBadge(it) {
@@ -1540,7 +1554,7 @@ function ciAction(it, name) {
       return ciCompletedAction('今天已签', `${it.note || '今天这份已经到手了'}，明天再来`);
     }
     if (it.activity_on === false) {
-      return ciCompletedAction('签到未开', it.note || '这个站没开签到');
+      return ciCompletedAction((it.words || {}).off || '签到未开', it.note || '这个站没开签到');
     }
     // ⚠ **余额已满就不能再给「签到」按钮**（2026-12-16 老师：
     // 「既然余额已满，那签到按钮就可以先用白色先写一个『暂时无需补充』…
@@ -2034,7 +2048,7 @@ function ciCells(grid, it, autoOn, opts) {
     const all = o.agg.total > 0 && o.agg.done === o.agg.total;
     grid.appendChild(el('span', {
       class: `ci-badge ${all ? 'done' : 'go'}`,
-      title: `名下 ${o.agg.total} 个账号里今天已有 ${o.agg.done} 个领到；各自的详细状态看下面那几行`,
+      title: `名下 ${o.agg.total} 个今天有签到事项的账号里已有 ${o.agg.done} 个领到（今天没活动、余额已满的不计）；各自的详细状态看下面那几行`,
     }, `${o.agg.done}/${o.agg.total} 已签`));
   } else if (it.all_hidden === true && it.not_logged_in !== true) {
     // 名下的号全藏起来了：这一格不能再写"今天可领"——那一份签的是被藏起来的号
@@ -2056,7 +2070,16 @@ function ciCells(grid, it, autoOn, opts) {
   grid.appendChild(ciStreak(it, log));
   grid.appendChild(el('span', { class: 'ci-num' }, it.reward != null ? `${it.reward} ${u}` : '—'));
   grid.appendChild(ciEarned(it, log));
-  const actCell = el('div', { class: 'ci-act' }, ciAction(it, name));
+  // 「名下账号都领完了」= 这一行也领完了。像 Trae CN 这种整机共用登录态、多卡时产品行
+  // 只是标题（后端 guard_trae_status 给的 signed_today:null / claimable:false），
+  // 不按汇总覆盖操作列就会掉到 ciActionWord 的最底一句「今天不用领」，
+  // 跟下面三行「今天已领完」并排自相矛盾（老师 2026-12-22 圈出来的）。
+  const aggAllDone = !!(o.agg && o.agg.total > 0 && o.agg.done === o.agg.total);
+  const actNode = aggAllDone && it.all_hidden !== true
+    ? ciCompletedAction((it.words && it.words.done_act) || '今天已领完',
+      `名下今天有签到事项的 ${o.agg.total} 个账号都已领到，明天再来`)
+    : ciAction(it, name);
+  const actCell = el('div', { class: 'ci-act' }, actNode);
   // 补记 / 隐藏 是低频动作，统一收进这一格右侧的「⋯」菜单，不跟主按钮抢位置。
   // 以前它们竖着堆在主按钮下面，一行被撑成三行高（她 2026-12-10 圈出来的空白）。
   // 隐藏只给账号行：那一家要不要停靠的是账号，产品行本身没有"哪一个号"可言；
@@ -2286,10 +2309,15 @@ function renderCheckin() {
     const kids = kidsAll.filter((x) => x.hidden !== true);
     const hidKids = kidsAll.filter((x) => x.hidden === true);
     const folded = !!S.ciFold[it.product];
-    const agg = kids.length
-      ? { done: kids.filter((x) => x.signed_today === true).length, total: kids.length }
-      : null;
-    ciCells(grid, it, !!(S.checkinAuto || {})[it.product],
+  // 「今天真有事」的账号才进汇总：已签 / 可领 / 待登录 / 没读到 / 还在查都算；
+  // 明确「活动未开」「余额已满」的不进分母——它今天本来就没事，
+  // 塞进分母会把「0/1 已签」画成一枚棕色的待办徽章，跟操作列的「今天不用领」打架
+  // （Qoder 国际版 2026-12-25：唯一可见账号活动未开，左边写 0/1 已签、右边写今天不用领）。
+  const todo = kids.filter(ciAggCounts);
+  const agg = todo.length
+    ? { done: todo.filter((x) => x.signed_today === true).length, total: todo.length }
+    : null;
+  ciCells(grid, it, !!(S.checkinAuto || {})[it.product],
       { kids: kidsAll.length, folded, agg, hiddenCount: hidKids.length });
     ciRule(grid);
     if (folded) continue;
@@ -2514,9 +2542,27 @@ function ciLogResult(x) {
   return { cls: 'bad', word: `没领成${why ? `：${why}` : ''}` };
 }
 
+/* 中转站行的 store 是 `relay:<套餐 id>`（后端 `checkin::relay_store` 定的），
+   直接显示就是一串英文 id（老师 2026-12-20 圈出来的正是这三行）。
+   套餐台账里存着人起的中文名（「AI福利站」「星驰API公益站」…），拿它换掉。
+   台账还没加载、或这份套餐刚被删掉时返回空串，让调用方回落到原 store 名——
+   宁可显示 id 也不能显示空白。
+
+   `typeof S` 这层保护不是多余的：日志渲染会被单测和几个子页面在
+   「全局 S 还没建好」的时机调到（plans-session 那组测试就是），
+   直接写 `S.data` 会抛 ReferenceError 把整个页面渲染带崩。 */
+function ciRelayName(store) {
+  const id = String(store || '').replace(/^relay:/, '');
+  if (!id || id === store) return '';
+  const plans = (typeof S !== 'undefined' && S && S.data && S.data.plans
+    && Array.isArray(S.data.plans.plans)) ? S.data.plans.plans : [];
+  const p = plans.find((x) => x && x.id === id);
+  return (p && (p.product || p.name)) || '';
+}
+
 /* 这一行的「Agent · 账号」称呼，筛选下拉和行显示共用一个写法 */
 function ciLogWho(x) {
-  const name = CI_NAMES[x.store] || x.store || '—';
+  const name = CI_NAMES[x.store] || ciRelayName(x.store) || x.store || '—';
   return x.account ? `${name} · ${x.account}` : name;
 }
 
@@ -2740,7 +2786,7 @@ async function ciLogExport(rows) {
   const lines = ['日期,时间,产品,账号,结果,数量,单位,说明'];
   for (const x of rows) {
     lines.push([
-      x.at || '', x.at_time || '', CI_NAMES[x.store] || x.store || '', x.account || '',
+      x.at || '', x.at_time || '', CI_NAMES[x.store] || ciRelayName(x.store) || x.store || '', x.account || '',
       x.source === 'external' ? '官方客户端签到'
         : x.source === 'auto-stop' ? '自动签到停止重试'
         : x.claimed ? '领到' : x.settling ? '已推进（等到账）' : x.already ? '已领过' : '没领成',
@@ -3078,7 +3124,9 @@ function quotaGroups(i) {
       // 玻尔的过期、旧版摊分及未核差额都不能转成消费。
       const photon = (it.unit || g.unit) === '光子';
       if (photon && it.left_alloc) return { ...it, left: null, total, used: null, detail: '旧读数待刷新' };
-      return { ...it, left, total, used: used ?? (photon ? null : diff(total, left)) };
+      // 千问过期钱包会清零，只有过期流水能确认其中多少是作废。
+      const unsettled = i.app === 'qwenwork' && it.expired;
+      return { ...it, left, total, used: used ?? (photon || unsettled ? null : diff(total, left)) };
     });
     const left = num(g.left), total = num(g.total), used = num(g.used);
     // 厂商没给「已用」时（used_known=false）不许拿 total−left 反推：
@@ -3321,7 +3369,7 @@ function srcTxt(s) {
   // partial = 余额读到了、只是逐笔/逐包那一块不完整。它不是"读不到"，
   // 所以既不能落到空字符串（卡片上「数据来源」那行会整句消失），
   // 也不能说成"客户端缓存"（那是另一回事，由 stale 那套话术管）。
-  return { web: '官网逐包', server: '服务端实时', partial: '服务端实时（明细不全）', 'local-cache': '客户端缓存' }[s] || '';
+  return { 'raccoon-book': '本地收支台账', 'raccoon-checked': '人工核对', web: '官网逐包', server: '服务端实时', partial: '服务端实时（明细不全）', 'local-cache': '客户端缓存' }[s] || '';
 }
 
 /* 明细那一份读数的来源与截至时间。汇总数每半小时被本机读数刷一次，而逐笔明细
@@ -3348,6 +3396,8 @@ function webNote(q) {
 function quotaBox(i) {
   const q = i.quota;
   const box = el('div', { class: `quota${q.stale ? ' stale' : ''}` });
+  if (i.app === 'raccoon' && q.source === 'partial')
+    box.appendChild(el('div', { class: 'stamp warn' }, '待对账 · ' + (q.live_error || '请核对各包剩余')));
   const note = staleNote(q);
   if (note) box.appendChild(note);
   // 只读客户端缓存的产品（小爱）：数不旧就不出现，一旧就带一颗能点的同步按钮。
@@ -3384,6 +3434,12 @@ function quotaBox(i) {
     box.appendChild(el('div', { class: 'none', title: String(q.live_error || '').trim() }, quotaMiss(q)));
     return box;
   }
+  // 整档逐笔都已过期的（TraeCode 邀请好友奖励、积分返还这类）：余额已作废、对总数没有贡献，
+  // 在卡片表面逐行铺开太占地方。卡片只列还有效期内的档，这些档点进额度页后照样一档一行、
+  // 还能逐笔看明细；汇总口径仍用全部档，和详情页保持同一份数。
+  const deadGroups = groups.filter((g) => g.all_expired);
+  const liveGroups = groups.filter((g) => !g.all_expired);
+  const badgeGroups = liveGroups.length ? liveGroups : groups;
   // 汇总口径：只加给了数的档；单位不一致时只加第一档那种单位的档（小字里说清楚）
   const a = quotaAgg(groups);
   const up = a.up;
@@ -3407,8 +3463,8 @@ function quotaBox(i) {
     ? (i.app === 'bohrium' ? a.same.reduce((n, g) => n + g.used, 0) : Math.max(0, aTotal - left)) : null;
   const pct = quotaPct(aTotal, left);
   const uPct = usedPct(aTotal, used);
-  const dl = groups.map((g) => g.days_left).find((x) => x != null);
-  const tightG = a.pctMode ? (groups.find((g) => g.left === left) || groups.find((g) => groupResetExp(g))) : null;
+  const dl = badgeGroups.map((g) => g.days_left).find((x) => x != null);
+  const tightG = a.pctMode ? (badgeGroups.find((g) => g.left === left) || badgeGroups.find((g) => groupResetExp(g))) : null;
   const tightExp = a.pctMode ? (groupResetExp(tightG) || q.expires_on || '') : '';
   const topDays = q.days_left != null ? q.days_left : (tightG ? groupResetDays(tightG) : dl);
   const topBadge = a.pctMode
@@ -3420,7 +3476,7 @@ function quotaBox(i) {
       : null)
     : (q.days_left != null || dl != null
       ? el('span', { class: expCls(q.stale ? null : (q.days_left != null ? q.days_left : dl), q.stale) },
-        expText(topDays, up.main, q.expires_on || groups.find((g) => g.days_left === topDays)?.expires)) : null);
+        expText(topDays, up.main, q.expires_on || badgeGroups.find((g) => g.days_left === topDays)?.expires)) : null);
   // 单位不止一种时，非主单位那几档的剩余直接并排写在大字这一行（`1,300 积分 · 39.63 元`）：
   // 只说"另 1 档不计入"她看不到到底还剩多少元
   const otherNodes = up.mixed && !a.pctMode ? otherLeftNodes(a, 'val', 'unit') : [];
@@ -3446,7 +3502,7 @@ function quotaBox(i) {
   // 每一档一行：厂商自己的档名 + scope 徽章 + 剩/总 + 到期。
   // 只有一个笼统"积分"档、又没有逐笔可看时不重复列——那一行和上面的大字是同一份数
   const list = el('div', { class: 'credits' });
-  const showList = groups.filter((g) => !(groups.length === 1 && !g.items.length && !g.scope
+  const showList = liveGroups.filter((g) => !(liveGroups.length === 1 && !g.items.length && !g.scope
     && /^(积分|额度)$/.test(g.name)));
   for (const g of showList) {
     // 官方没给总额时不许拿它算比例：比例落成 0 会画成"剩 128,456（0%）"+ 一条 0% 的条子，
@@ -3505,6 +3561,13 @@ function quotaBox(i) {
       progress.bar));
   }
   if (showList.length) box.appendChild(list);
+  if (deadGroups.length) {
+    const deadPacks = deadGroups.reduce((n, g) => n + (Number(g.expired_count) || (g.items || []).length || 0), 0);
+    box.appendChild(el('div', {
+      class: 'stamp deadhint',
+      title: '这些档的逐笔资源包都已过期、余额已作废，不在卡片上铺开；点开这张卡的额度页可以逐档逐笔查看',
+    }, `${liveGroups.length ? '另有 ' : ''}${deadGroups.length} 档已全部过期${deadPacks ? ` · ${deadPacks} 笔` : ''} · 点开查看`));
+  }
   if (q.local_used) {
     box.appendChild(el('div', { class: 'stamp' },
       `该档案累计已用 ${nfmt(q.local_used)} ${utxt(groups[0].unit)}`));
@@ -3841,6 +3904,167 @@ function qpDateOnly(s) {
 }
 /* 外层档的编辑：只有名称与备注。到期日是逐笔算出来的汇总，改它等于改一个派生值——
    真要改日期，去「查看明细」里改那一笔（每一笔各自有日期，那才是有意义的那个）。 */
+// 小浣熊的核对只读本地快照。保存用版本号防止打开窗口期间发生的采样被覆盖。
+if (typeof SETTINGS_ITEM_ROWS !== 'undefined') {
+  SETTINGS_ITEM_ROWS.push(['quota', '小浣熊积分同步', '商汤 签到 到账 消耗 定时读取 逐包 台账 人工对账']);
+}
+
+async function openRaccoonAudit(inst) {
+  if ($('raccoon-audit')) return;
+  const dialog = el('dialog', { id: 'raccoon-audit', class: 'dialog',
+    aria: { label: '小浣熊积分对账' },
+    style: 'width:min(790px,96vw);margin:auto;padding:0;color:var(--text);font-size:13px;line-height:1.6' });
+  const msg = el('div', { role: 'status', style: 'flex:1;overflow-wrap:anywhere' }, '正在读取本地台账…');
+  const body = el('div', { style: 'padding:16px 20px;overflow:auto;min-height:60px' });
+  const close = btn('关闭', 'sm', () => dialog.close());
+  const save = btn('确认并保存', 'primary sm', commit);
+  save.disabled = true;
+  const bar = 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 20px;background:var(--bg-sunken)';
+  dialog.append(el('div', { style: 'display:flex;flex-direction:column;max-height:88vh' },
+    el('header', { style: bar }, el('strong', { style: 'font-size:16px' }, '积分对账'),
+      el('span', { style: 'overflow-wrap:anywhere' }, inst.name)),
+    body, el('footer', { style: bar }, msg, close, save)));
+  document.body.append(dialog);
+  dialog.onclose = () => dialog.remove();
+  dialog.oncancel = e => { if (close.disabled) e.preventDefault(); };
+  dialog.showModal();
+  const request = extra => invoke('action', { payload: {
+    action: 'raccoon_audit', app: 'raccoon', name: inst.name, ...extra,
+  } });
+  let data, busy = false;
+  const fields = [], closed = [];
+  const hint = text => el('div', { style: 'font-size:12px;color:var(--text-muted);overflow-wrap:anywhere' }, text);
+  function input(type, title, value, width) {
+    const n = el('input', { type, value: String(value), title, aria: { label: title },
+      style: 'width:' + width + ';min-width:0;max-width:100%;padding:6px;color:var(--text);background:var(--bg);border:1px solid var(--line-strong);border-radius:6px' });
+    if (type === 'number') { n.min = '0'; n.step = '1'; }
+    n.oninput = validate;
+    return n;
+  }
+  function validate() {
+    let ok = true;
+    const gaps = [];
+    for (const [group, balance] of Object.entries(data.balances)) {
+      let total = 0;
+      for (const f of fields.filter(x => x.group === group)) {
+        const n = f.left.valueAsNumber;
+        const amount = f.p ? f.p.total : f.amount.valueAsNumber;
+        if (!Number.isSafeInteger(n) || !Number.isSafeInteger(amount) || n < 0 || n > amount ||
+            !f.end.value || (!f.p && (!amount || !f.name.value.trim() || !f.start.value))) ok = false;
+        total += n || 0;
+      }
+      if (balance !== total) gaps.push(group + (balance > total ? ' 缺 ' : ' 多 ') + Math.abs(balance - total));
+    }
+    for (const {p, used} of closed) {
+      if (!Number.isSafeInteger(used.valueAsNumber) || used.valueAsNumber < 0 || used.valueAsNumber > p.total) ok = false;
+    }
+    save.disabled = busy || !ok || !!gaps.length;
+    msg.style.color = save.disabled ? 'var(--warn)' : 'var(--ok)';
+    msg.textContent = !ok ? '请核对名称、日期、发放额和剩余' : gaps.length ? gaps.join(' · ') : '各档合计一致，请核对每包剩余';
+  }
+  function addRow(list, group, p) {
+    const row = el('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:9px 0;border-bottom:1px solid var(--line)' });
+    const f = { group, p, left: input('number', '剩余积分', p?.left ?? 0, '85px'),
+      end: input('datetime-local', '到期时间', (p?.expires_on || '').slice(0,16).replace(' ', 'T'), '200px') };
+    fields.push(f);
+    if (p) {
+      row.append(el('div', { style: 'flex:1 1 170px;overflow-wrap:anywhere' },
+        p.label + ' · ' + p.total + ' 分', hint(p.origin + ' · ' + p.granted_on)));
+    } else {
+      f.name = input('text', '名称', '', '145px');
+      f.start = input('datetime-local', '到账时间', data.at.slice(0,16).replace(' ', 'T'), '200px');
+      f.amount = input('number', '发放额', '', '85px');
+      row.append(el('label', {}, '名称 ', f.name), el('label', {}, '到账 ', f.start),
+        el('label', {}, '发放 ', f.amount), btn('移除', 'sm', () => {
+          fields.splice(fields.indexOf(f), 1); row.remove(); validate();
+        }));
+    }
+    row.append(el('label', {}, '到期 ', f.end), el('label', {}, '剩余 ', f.left));
+    list.append(row);
+    if (!p) { validate(); f.name.focus(); }
+  }
+  async function commit() {
+    if (busy || save.disabled) return;
+    const edits = [];
+    for (const f of fields) {
+      const left = f.left.valueAsNumber, end = f.end.value.replace('T', ' ');
+      if (f.p) {
+        const sameDate = f.p.expires_on.slice(0,16) === end;
+        if (!sameDate || left !== f.p.left)
+          edits.push({ pid: f.p.pid, left, expires_on: sameDate ? f.p.expires_on : end });
+      } else edits.push({ group: f.group, label: f.name.value, total: f.amount.valueAsNumber,
+        granted_on: f.start.value, expires_on: end, left });
+    }
+    for (const {p, used} of closed) {
+      if (used.valueAsNumber !== p.used) edits.push({ pid: p.pid, used: used.valueAsNumber });
+    }
+    busy = close.disabled = save.disabled = true;
+    body.inert = true;
+    msg.textContent = '保存中…';
+    try {
+      const r = await request({ rev: data.rev, snapshot: data.snapshot, edits });
+      if (!r.ok) throw Error(r.msg || '保存失败');
+      dialog.close();
+      toast('已保存本地对账，后续按本次剩余继续扣减', true);
+      await load();
+    } catch (e) {
+      body.inert = false;
+      busy = close.disabled = save.disabled = false;
+      msg.style.color = 'var(--warn)';
+      msg.textContent = String(e.message || e);
+    }
+  }
+  try {
+    data = await request({});
+    if (!data.ok) throw Error(data.msg || '请先刷新一次额度');
+    if (!dialog.open) return;
+    body.append(el('strong', {}, '余额快照 · ' + data.at + '（北京时间）'),
+      hint('请对照小浣熊客户端同一时刻的数值。仅校正本地记录，不改官方积分。关闭可放弃未保存的更改。'),
+      hint('按每日、月度、活动、充值顺序记账，同档先扣最早到期的包。缺少到账时可补录。'));
+    if (data.checked) body.append(hint('上次人工核对的快照 · ' + data.checked));
+    if (data.warnings.length) body.append(el('div', { style: 'color:var(--warn);margin:8px 0' }, data.warnings.join(' · ')));
+    const history = el('details', { style: 'margin-top:12px;padding:10px;background:var(--bg-sunken);border-radius:8px' },
+      el('summary', { style: 'cursor:pointer' }, '收支与校正记录 · 最近 100 次采样或核对'));
+    for (const rec of data.history) {
+      history.append(el('strong', {}, rec.at + ' · ' + rec.kind));
+      if (!rec.entries.length) history.append(hint('已核对，无调整'));
+      for (const x of rec.entries) history.append(hint(rec.kind === '人工核对'
+        ? x.after.label + (x.after.expired ? ' · 已用 ' + x.before.used + ' → ' + x.after.used
+          : ' · ' + (x.before?.left ?? '补录') + ' → ' + x.after.left)
+        : x.group + ' · ' + (x.before ?? '期初') + ' → ' + x.after + '　到账 +' + x.income +
+          '　消耗 ' + x.spent + '　作废 ' + x.void + (x.gap ? '　差额 ' + x.gap : '') +
+          (x.unassigned ? '　未归属减少 ' + x.unassigned : '')));
+    }
+    if (!data.history.length) history.append(hint('近期没有变动'));
+    body.append(history);
+    if (data.closed?.length) {
+      const expired = el('details', { style: 'padding:10px;background:var(--bg-sunken)' },
+        el('summary', { style: 'cursor:pointer' }, '最近到期 · 核对已用与作废（' + data.closed.length + ' 笔）'),
+        hint('作废额等于发放额减已用。调整过期包只修正历史，不改变当前余额。'));
+      for (const p of data.closed) {
+        const used = input('number', '过期前已用', p.used, '90px');
+        closed.push({ p, used });
+        expired.append(el('div', { style: 'margin:8px 0' },
+          p.label + ' · ' + p.expires_on + ' 到期 · 共 ' + p.total + ' 分　已用 ', used));
+      }
+      body.append(expired);
+    }
+    for (const [group, balance] of Object.entries(data.balances)) {
+      const list = el('div');
+      const add = btn('补录到账', 'sm', () => addRow(list, group));
+      body.append(el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:16px' },
+        el('strong', {}, group + ' · 官方余额 ' + balance), add), list);
+      data.packs.filter(p => p.group === group).sort((a,b) => a.expires_on.localeCompare(b.expires_on))
+        .forEach(p => addRow(list, group, p));
+    }
+    validate();
+  } catch (e) {
+    msg.textContent = String(e.message || e);
+    msg.style.color = 'var(--warn)';
+    body.append(hint('关闭后可从账号卡片刷新额度，再打开积分对账。'));
+  }
+}
+
 function openPackModal(inst, g) {
   const custom = !!g.custom;
   // 外层档没有逐笔（厂商只给汇总数）时，它自己就是唯一那一笔，日期必须能填；
@@ -4000,6 +4224,8 @@ function quotaPanel(i) {
   const q = i.quota || {};
   const groups = quotaRows(i);
   const wrap = el('div', { class: 'qpanel' });
+  const plan = subscriptionLabel(i);
+  wrap.appendChild(el('div', { class: 'qplan' }, el('span', {}, '订阅类型'), el('b', {}, plan || '未提供')));
   if (!groups.length) {
     // 一档都没有：明说读不到（带后端给的原因），不摆 0
     wrap.appendChild(el('div', { class: 'qempty', title: String(q.live_error || '').trim() }, quotaMiss(q)));
@@ -4156,6 +4382,7 @@ function renderQuotaDetail() {
   const gu = utxt(g.unit);
   const stale = (inst.quota || {}).stale;
   const photon = gu === '光子';
+  const qwen = inst.app === 'qwenwork';
   $('qm-title').textContent = `${g.name}明细`;
   // 按到期时间升序：最早要作废的那一笔排最上面（没给日期 / 无限期的沉底）
   const byExp = (a, b) => expKey(a.expires_on).localeCompare(expKey(b.expires_on));
@@ -4183,7 +4410,7 @@ function renderQuotaDetail() {
   const sumLeft = sumOf(lefts);
   const sumTotal = sumOf(totals);
   const sumUsed = sumOf(useds);
-  const settlements = summable.map((it) => it.voided ?? (it.from_ledger || g.unit === '光子' ? null : it.left)).filter((v) => v != null);
+  const settlements = summable.map((it) => it.voided ?? (it.from_ledger || photon || qwen ? null : it.left)).filter((v) => v != null);
   const sumVoided = sumOf(settlements);
   const snapshots = summable.filter((it) => it.from_ledger && it.voided == null);
   const deadTab = qdetail.tab === 'dead';
@@ -4207,7 +4434,7 @@ function renderQuotaDetail() {
     // 已过期那一堆：剩余已经没有意义（官方作废了），要说的是"用掉多少、剩多少作废"
     sum.append([
       `${shown.length} 笔`,
-      granted != null ? `共获得 ${nfmt(granted)} ${gu}` : '',
+      granted != null ? `${qwen && totals.length < summable.length ? '已核实发放' : '共获得'} ${nfmt(granted)} ${gu}` : '',
       photon && partialUsed ? `用掉 — ${gu}`
         : estimated ? `估计用掉 ${nfmt(sumUsed)} ${gu}`
         : official && !photon && g.used != null ? `用掉 ${nfmt(g.used)} ${gu}`
@@ -4268,7 +4495,7 @@ function renderQuotaDetail() {
     // 只有发放额一列）时，空槽配右边那句「获得 100 积分」本来就是自洽的；
     // 整条消失才让人以为功能坏了（2026-11-26）。
     // 进度槽按用量填；摊分笔的 used 就是"已摊掉的量"，满槽/空槽与数字自洽。
-    const p = usedPct(t, u ?? 0);
+    const p = usedPct(t, qwen ? u : (u ?? 0));
     // 到账时刻：厂商给到秒就显示到秒，只给日期就只显示日期。
     // 统一放**右上角**（固定位置，扫一眼就能沿着同一列往下比先后），
     // 不跟名字挤在一行——名字长短不一，标签位置会左右乱跳。
@@ -4317,10 +4544,16 @@ function renderQuotaDetail() {
           title: it.expires_vendor ? `你自己改的（厂商原给 ${it.expires_vendor}）` : '这个截止日期是你自己填的',
         }, '自填') : (it.expires_est ? el('em', {
           class: 'qmanual-tag',
-          // 小浣熊的活动奖励：流水只给到账时刻、不给 expire_at，公告写「自到账起 1 年」
-          title: '厂商没给这一笔的到期日，按公告「活动奖励自到账起 1 年内有效」用到账时刻 +1 年推算',
-        }, '推算') : null),
-        el('span', { class: 'qistat', title: photon ? it.detail : null }, l == null && t == null ? '官方没给出数值'
+          // 小浣熊的活动奖励：流水只给到账时刻、不给 expire_at，公告写「自到账起 1 年」。
+          // 这个日期是**按官方公告算出来的**，不是猜的——所以写「公告」不写「推算」
+          // （2026-12-26 老师指出「推算」这个词把真实数据说成了估算）。
+          title: '厂商流水不提供这一笔的到期日；按官方公告「活动奖励自到账起 1 年内有效」由到账时刻 +1 年算出',
+        }, '公告') : null),
+        el('span', { class: 'qistat', title: photon ? it.detail : null },
+          qwen && t != null && u == null ? `共 ${nfmt(t)} ${iu} · 用量待核`
+          : qwen && p != null ? `已用 ${nfmt(u)} / ${nfmt(t)} ${iu} · ${nfmt(p)}%`
+          : qwen && t == null && l != null ? (it.expired ? '发放额待核' : `剩 ${nfmt(l)} ${iu} · 发放额待核`)
+          : l == null && t == null ? '官方没给出数值'
           // 规格（妙手「每期 200 Credits」）：不是已到账，别写成「获得 200」
           : it.spec ? `规格 ${nfmt(t)} ${iu} / 期`
             : l == null && !photon ? `获得 ${nfmt(t)} ${iu}`
@@ -4350,7 +4583,7 @@ function renderQuotaDetail() {
             // 悬停说清来源，避免被当成厂商口径
             ? `共 ${nfmt(t)} ${iu}（厂商只给整档剩余，这一笔的用量与剩余按到期先后摊分${l != null ? `：剩 ${nfmt(l)}` : ''}）`
             : `共 ${nfmt(t)} ${iu}（这一笔的用量官方没给）${l != null ? `，剩 ${nfmt(l)}` : ''}`)
-          : `${photon && it.used_est ? '按流水推算，' : ''}已用 ${nfmt(u)} / 共 ${nfmt(t)} ${iu}${l != null ? `（剩 ${nfmt(l)}）` : ''}${it.voided ? `，过期作废 ${nfmt(it.voided)}` : ''}`,
+          : `${photon && it.used_est ? '按流水推算，' : ''}已用 ${nfmt(u)} / 共 ${nfmt(t)} ${iu}${l != null && !(qwen && it.expired) ? `（剩 ${nfmt(l)}）` : ''}${it.voided ? `，过期作废 ${nfmt(it.voided)}` : ''}`,
       }, el('b', { style: `width:${p}%` })) : null));
   }
   if (!shown.length) list.appendChild(el('p', { class: 'qempty' }, '这一堆没有笔。'));
@@ -4402,6 +4635,46 @@ function accountMark(i, app, shared) {
       class: 'swapmark',
       title: '这个程序没有本机直读通道，读不到现在登的是谁，只能按档案认领关系标出来',
     }, '⇄ 当前账号') : null;
+}
+/* 订阅类型：优先厂商给的可读套餐名 plan_name；原始 plan 只认明确的档位值
+   （Free / 无套餐 / PLAN_TIER_* / Antigravity 的 tier）；credits、产品名、账号类型
+   这类原始值不当套餐名。ChatGPT 的套餐在 chatgpt_quota.plan / chatgpt_auth.plan。 */
+function subscriptionLabel(i) {
+  if (!i) return '';
+  if (i.app === 'codex-desktop') {
+    const mode = (i.chatgpt_quota && i.chatgpt_quota.mode) || (i.chatgpt_auth && i.chatgpt_auth.mode);
+    if (mode === 'apikey') return 'API Key';
+    const raw = (i.chatgpt_quota && i.chatgpt_quota.plan) || (i.chatgpt_auth && i.chatgpt_auth.plan) || '';
+    return typeof chatgptPlanName === 'function' ? chatgptPlanName(raw) : String(raw || '');
+  }
+  const q = i.quota || {};
+  const name = String(q.plan_name || '').trim();
+  if (name) return name;
+  const raw = String(q.plan || '').trim();
+  if (!raw) return '';
+  if (raw === '无套餐') return raw;
+  if (/^(free|plus|pro|team|business|enterprise|edu|go|trial)$/i.test(raw)) {
+    return raw[0].toUpperCase() + raw.slice(1).toLowerCase();
+  }
+  const tier = /^PLAN_TIER_(.+)$/i.exec(raw);
+  if (tier) {
+    const key = tier[1].toUpperCase();
+    return key === 'FREE' ? '体验版' : key.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  if (i.app === 'antigravity') return raw;
+  return '';
+}
+function isPaidPlanLabel(label) {
+  if (!label || /免费|Free|Trial|试用|体验/i.test(label)) return false;
+  return /^(plus|pro|team|business|enterprise|edu|go)\b/i.test(label) || /专业版|付费|团队版|旗舰版|企业版/.test(label);
+}
+function planMark(i) {
+  const label = subscriptionLabel(i);
+  const paid = isPaidPlanLabel(label);
+  return el('span', {
+    class: `planmark${label ? '' : ' unknown'}${paid ? ' paid' : ''}`,
+    title: label ? `订阅类型：${label}` : '订阅类型：厂商未提供套餐信息',
+  }, label || '未提供');
 }
 // 卡片上的数属于谁 ≠ 本机现在登的是谁。以前不一致时后端直接把新读数挡回去，
 // 界面就永远停在旧号身上，看起来像"刷新坏了"。现在把这件事写在卡片上并给出动作。
@@ -4676,6 +4949,9 @@ function card(i, app) {
     primary = zcodeOpenButton(i);
   } else if (i.app === 'antigravity') {
     primary = antigravityOpenButton(i);
+  } else if (i.running && i.kind !== 'cli') {
+    primary = btn('打开窗口', 'primary sm', () => run('focus_window', { app: i.app, name: i.name }),
+      '把正在运行的窗口唤到最前面');
   } else if (i.running) {
     primary = btn('结束运行', 'sm', () => run('kill', { app: i.app, name: i.name }),
       canIso
@@ -4740,6 +5016,7 @@ function card(i, app) {
         : refreshQuota(i.app, i.name),
       i.identity_only
         ? '这份数只能由超级小爱客户端自己联网来更新：打开客户端并等它同步（最多 90 秒）。'
+        : i.app === 'raccoon' ? '读取余额、签到和订单。逐包按本地收支台账扣减，疑问请点积分对账。'
         : isQoderAccount(i.app) ? '读取这张卡官网会话中的逐包余额和到期日。' : '一次读全这个号的额度：每个积分包各剩多少、各自什么时候作废、已用多少、每日消耗。\n'
       + '读这个号自己的官网会话（只需登一次）；官网读不到时退回本机/服务端汇总。')
     : null;
@@ -4759,6 +5036,11 @@ function card(i, app) {
       () => run('kill', { app: i.app, name: i.name }), '结束这个账号的进程。请先保存尚未完成的内容。') : null)
     : windows && i.running
     ? btn('结束运行', 'sm', () => run('kill', { app: i.app, name: i.name }), '结束原客户端的运行。')
+    : i.running && i.kind !== 'cli'
+    ? btn('结束运行', 'sm', () => run('kill', { app: i.app, name: i.name }),
+      canIso
+        ? '只结束这个账号自己的窗口，不影响同程序其它实例；未保存的内容会被强制中断'
+        : '该程序不能多开，这会结束整个程序的窗口；未保存的内容会被强制中断')
     : i.resident
     ? btn('结束后台进程', 'sm', () => run('kill', { app: i.app, name: i.name }), '结束此实例的后台进程。')
     : null;
@@ -4773,7 +5055,7 @@ function card(i, app) {
     '查看这个实例可读取的用量趋势；没有记录时会说明原因');
   // 额度那一块单独可点：它讲的是"还剩多少、什么时候作废"，点它就该直接落到额度页，
   // 不用先落在设置首页再去左边找分组
-  const qbox = i.app === 'codex-desktop' ? chatgptQuotaPanel(i, { compact: true })
+  const qbox = i.app === 'codex-desktop' ? chatgptQuotaPanel(i, { compact: true, planBadge: true })
     : i.app === 'zcode' ? zcodeQuotaPanel(i, { compact: true }) : quotaBox(i);
   qbox.classList.add('jump');
   qbox.setAttribute('title', i.app === 'codex-desktop' ? '查看这个账号的额度与用量' : '看每一档额度的逐笔到期明细');
@@ -4794,6 +5076,7 @@ function card(i, app) {
     el('div', { class: 'top' },
       el('div', {},
         el('div', { class: 'nm' }, i.name.includes('@') ? el('span', { class: 'account-email' }, i.name) : i.name,
+          planMark(i),
           accountMark(i, app, shared),
           checkinMark(i),
           i.app !== 'zcode' && i.app !== 'antigravity' && i.released && !i.logged_in ? el('span', { class: 'swapmark off' }, '已让位') : null,
@@ -4823,7 +5106,10 @@ function card(i, app) {
           : (i.resident ? `后台驻留 ×${i.procs}` : '未运行'))),
     qbox,
     el('div', { class: 'acts' },
-      el('div', { class: 'acts-main' }, primary, jumpBtn, multiBtn, swapBtn, reap, i.app === 'codex-desktop' ? chatgptQuotaRefreshButton(i) : pull, usageDetail, detail, hideBtn, invBtn)));
+      el('div', { class: 'acts-main' }, primary, jumpBtn, multiBtn, swapBtn, reap, i.app === 'codex-desktop' ? chatgptQuotaRefreshButton(i) : pull,
+        i.app === 'raccoon' ? btn('积分对账', 'sm', () => openRaccoonAudit(i),
+          '查看到账、扣减、到期作废和未核对差额，校正本地逐包剩余') : null,
+        usageDetail, detail, hideBtn, invBtn)));
   // 卡片表头/空白处 = 账号设置首页；只有额度那块跳到额度页。
   // 刚拖完卡片的那一下不算点击——否则拖到一半松手就弹开账号设置
   node.addEventListener('click', (e) => {
@@ -6924,6 +7210,19 @@ function planLeftText(expires) {
   return d >= 1 ? `剩 ${d} 天 ${h % 24} 小时` : `剩 ${h} 小时`;
 }
 
+/* 模型名太长，拆两行显示：主名（LongCat-2.6）+ 版本标记（Flash-Preview）。
+   规则：按最后一个 '-' 切。没有 '-' 或切完主名为空就整串当主名，不拆。 */
+function modelMain(id) {
+  const s = String(id || '');
+  const i = s.lastIndexOf('-');
+  return i > 0 ? s.slice(0, i) : s;
+}
+function modelSuffix(id) {
+  const s = String(id || '');
+  const i = s.lastIndexOf('-');
+  return i > 0 ? s.slice(i + 1) : '';
+}
+
 function planCard(p) {
   const ICONS = {
     brand: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="3" width="11.6" height="10" rx="2"/><path d="M5 7h6M5 9.8h3.6"/></svg>',
@@ -6988,6 +7287,10 @@ function planCard(p) {
   // `has_token` 是后端 stats 白名单里新加的布尔（`token_ref` 本身不外传）。
   // 之前写 `!!src.token_ref` 永远是 false —— 卡片因此永远显示「登录」。
   const relayReady = isRelay && !!src.has_token && !src.last_error && (src.last_ok || 0) > 0;
+  // 站方暂停签到（OmniAi 2026-12-24 实测：status.data.enabled=false，页面当天写「签到暂时关闭」）。
+  // 旧笔记没有 checkin_enabled 字段时退回看 checkin_note 的开头，兼容升级前的台账。
+  const relayPaused = relayReady && src.checkin_signed_today !== true
+    && (src.checkin_enabled === false || /^签到暂时关闭/.test(src.checkin_note || ''));
   // 点击后当场给反馈：按钮禁用 + 文字变「读取中…」，互斥与看门狗都在 refreshPlan 里。
   const refreshBtn = (src.kind === 'web' || isRelay)
     ? iconBtn('refresh', planBusy.has(p.id) ? '读取中…' : '刷新额度', 'sm',
@@ -7023,6 +7326,13 @@ function planCard(p) {
         relayReady ? '立刻在这个中转站签一次到' : '在登录窗口里登录该站点后，点这里继续'
       )
     : null;
+  // 站方暂停签到：禁用按钮说「签到暂停」，点不出那个注定被拒的请求；恢复后自动回到「签到」。
+  if (relayClaimBtn && relayPaused) {
+    relayClaimBtn.textContent = '签到暂停';
+    relayClaimBtn.disabled = true;
+    relayClaimBtn.classList.remove('primary');
+    relayClaimBtn.title = '站方暂时关闭了签到（站内显示「签到暂时关闭」），恢复后再来签；现在不会发领取请求';
+  }
   // 中转站：「打开窗口」——她想直接看官网页面时不用去别处找
   // （2026-12-14 原话：「既然都已经在订阅套餐这显示了，那至少也应该有一个打开窗口」）
   const relayOpenBtn = isRelay
@@ -7099,14 +7409,20 @@ function planCard(p) {
     ? `上次同步 ${new Date(src.last_ok * 1000).toLocaleString()}` : '尚未同步');
   // 中转站：签到是**独立信息**，不该混进余额里当"剩余/总共"
   // （318/2086 那种写法用户看不懂，2026-12-14）。这里单独一句话说清。
+  // 签到没读到时 checkin_note 是报错文本（「签到状态未读到：…」），不能混进
+  // 灰色的普通 meta 里当附注；单独抽出来用红色提示（2026-12-22 老师：怎么是灰色）。
+  const checkinFailed = isRelay && (!!src.checkin_error || /^签到状态未读到/.test(src.checkin_note || ''));
+  const checkinErrText = checkinFailed
+    ? (src.checkin_note || `签到状态未读到：${src.checkin_error}`) : '';
   if (isRelay) {
-    if (src.checkin_note) meta.push(src.checkin_note);
+    if (src.checkin_note && !checkinFailed) meta.push(src.checkin_note);
     if (src.last_ok) meta.push(`上次同步 ${new Date(src.last_ok * 1000).toLocaleString()}`);
   }
 
   const hero = el('div', { class: 'plan-hero' },
     big, bar,
     el('div', { class: 'planmeta' },
+      checkinErrText ? el('span', { class: 'planmeta-err' }, checkinErrText) : null,
       meta.length ? el('span', {}, meta.join(' · ')) : null,
       src.last_error ? el('span', { class: 'planmeta-err' }, `同步失败：${src.last_error}`) : null));
 
@@ -7159,8 +7475,12 @@ function planCard(p) {
     const balance = Number(topup.balance) || 0;
     const bonus = Number(topup.bonus_left) || 0;
     const usedToday = Number(topup.used_today) || 0;
-    // 每日额度这一段：目标额里今天还没补上的部分
-    const dailyLeft = Math.max(0, target - (target - avail));
+    // 每日额度这一段：**当前持有的**每日额度 = 目标额 − 今天还能领的。
+    //   （站方是"补满制"：昨天剩多少就领到多少，今天可领 = 目标 − 已持有。）
+    // ⚠ 别写成 `target - (target - avail)`——那等于 avail，把「还剩多少」说成了「还能领多少」。
+    //   2026-12-20 实测：目标 200 / 可领 0（已满）/ 已用 0，
+    //   错误写法显示「每日额度剩余 0」，而同一块下面写着「总余额 400 = 每日额度 200」——自相矛盾。
+    const dailyLeft = Math.max(0, target - avail);
     const pct = (v, t) => (t > 0 ? Math.max(0, Math.min(100, (100 * v) / t)) : 0);
     const isFull = topup.is_full === true;
     const signedToday = src.checkin_signed_today === true;
@@ -7189,14 +7509,23 @@ function planCard(p) {
         seg('永久额度', num(bonus),
           bonus > 0 ? '邀请/福利码所得，不过期' : '暂无（邀请或用福利码可得）')),
       // 每日额度进度条：已补上多少
-      el('div', { class: 'tp-bar-wrap' },
-        el('div', { class: 'tp-bar', role: 'meter',
-          aria: { label: '每日额度已补比例', valuemin: 0, valuemax: 100, valuenow: Math.round(pct(target - avail, target)) },
-          title: `已补 ${num(target - avail)} / 目标 ${num(target)}` },
-          el('i', { style: `width:${pct(target - avail, target)}%` })),
-        el('div', { class: 'tp-bar-txt' },
-          `总余额 ${num(balance)} = 每日额度 ${num(target - avail)} + 永久额度 ${num(bonus)}`
-          + (Number(topup.next_usd) > 0 ? ` · 下次目标 ${num(topup.next_usd)}` : ''))),
+      // 直接复用套餐主条那套 .bar 组件（同一份 CSS、同样的分档色），
+      // 不再另立一个 .tp-bar —— 两条并存时必须是**同一条**进度条，不能是"长得像的另一条"。
+      // 分档跟 .bar 一致：越接近补满越绿，差得远就降级成琥珀 / 红。
+      (() => {
+        const filled = pct(target - avail, target);
+        const cls = filled <= 15 ? ' low' : filled <= 35 ? ' warn' : ' ok';
+        return el('div', { class: 'tp-bar-wrap' },
+          el('div', { class: `bar${cls}`, role: 'meter',
+            aria: { label: '每日额度已补比例', valuemin: 0, valuemax: 100, valuenow: Math.round(filled) },
+            title: `已补 ${num(target - avail)} / 目标 ${num(target)}` },
+            el('i', { style: `width:${filled}%` })),
+          el('div', { class: 'tp-bar-txt' },
+            el('span', { class: `planbig-pct${cls.trim() ? ' ' + cls.trim() : ''}` }, `已补 ${pctTxt(filled)}`),
+            el('span', {},
+              `总余额 ${num(balance)} = 每日额度 ${num(target - avail)} + 永久额度 ${num(bonus)}`
+              + (Number(topup.next_usd) > 0 ? ` · 下次目标 ${num(topup.next_usd)}` : ''))));
+      })(),
       // 邀请奖励：站方页面上也在同一块，顺手带上
       (Number(topup.rewards && topup.rewards.usd) > 0 || topup.invite_enabled)
         ? el('div', { class: 'tp-extra' },
@@ -7207,9 +7536,76 @@ function planCard(p) {
         : null);
   }
 
+  // ── 免费模型每日额度（龙猫 LongCat-2.6-Flash-Preview 活动）───────────
+  // 官网「用量管理」页上这是和 Token 资源包并排的另一块账：按模型给、每日 0 点重置、
+  // 不结转、没有到期日。所以**不混进资源包明细**，也不参与上面的余额合计——
+  // 那块说的是"买了/送了多少、还剩多少"，这块说的是"今天还能用多少"。
+  const freeModel = p.free_model;
+  let freeSec = null;
+  if (freeModel && typeof freeModel === 'object') {
+    const models = Array.isArray(freeModel.models) ? freeModel.models : [];
+    const granted = freeModel.granted === true;
+    const err = (freeModel.error || '').trim();
+    const isStale = freeModel.stale === true;
+    const rows = [];
+    for (const m of models) {
+      const total = Number(m.total);
+      const left = Number(m.left);
+      const used = Number(m.used);
+      const pct = Number.isFinite(total) && total > 0 && Number.isFinite(left)
+        ? Math.max(0, Math.min(100, (100 * left) / total)) : null;
+      const cls = pct == null ? ' ok' : pct <= 15 ? ' low' : pct <= 35 ? ' warn' : ' ok';
+      const exhausted = Number.isFinite(left) && left <= 0;
+      rows.push(el('div', { class: 'fm-row' },
+        el('div', { class: 'fm-head' },
+          // 模型名拆成「主名」+「版本后缀」两段：LongCat-2.6-Flash-Preview 整串有 24 个字符，
+          // 单行在 240px 里必然被截成「LongCat-2.6-Flash-Pr…」——那样等于没显示。
+          // 主名一行、后缀一行（后缀本来就是这个模型的版本标记，单独一行也读得通）。
+          el('b', { class: 'fm-model', title: m.id || '' },
+            el('span', { class: 'fm-model-main' }, modelMain(m.id)),
+            modelSuffix(m.id) ? el('span', { class: 'fm-model-tag' }, modelSuffix(m.id)) : null),
+          // badge 只放百分比数字：模型名本来就长，
+          // 再挂「剩余 」两个字就必然把名字挤成省略号
+          el('span', { class: `plan-badge${exhausted ? ' danger' : ' ok'}`, title: exhausted ? '今日已用尽' : '今日剩余' },
+            exhausted ? '已用尽' : (pct != null ? pctTxt(pct) : '已开通'))),
+        el('div', { class: 'fm-main' },
+          el('span', { class: 'kv' }, '今日剩余'),
+          el('span', { class: 'planleft' }, planAmount(m.left, unit)),
+          el('span', { class: 'planunit' }, planUnitText(unit)),
+          el('span', { class: 'fm-total' }, `/ 共 ${planAmount(m.total, unit)}`)),
+        pct != null
+          ? el('div', { class: `bar${cls}`, role: 'meter',
+              aria: { label: '免费模型今日剩余比例', valuemin: 0, valuemax: 100, valuenow: Math.round(pct) },
+              title: `今日剩余 ${pctTxt(pct)} · 已用 ${planAmount(m.used, unit)} / 共 ${planAmount(m.total, unit)}` },
+              el('i', { style: `width:${pct}%` }))
+          : null,
+        el('div', { class: 'fm-hint', title: '每天 0 点重置，用不完当天清零，不结转到第二天' },
+          exhausted
+            ? '今天这 500 万已用完，明天 0 点重新发放'
+            : `已消耗 ${planAmount(m.used, unit)} ${planUnitText(unit)} · 用不完当天清零`)));
+    }
+    // 状态行：正常情况下讲清"每天重置"，读不到时讲清"这是上次的数"。
+    // 用短句（「每日 0 点重置」）而不是站方那句「每日北京时间 00:00 重置」——
+    // 后者在这个宽度下会被省略成「每日北京时间 …」，等于没说。完整说法进 tooltip。
+    const resetFull = freeModel.reset || '每日北京时间 00:00 重置';
+    const stateLine = err
+      ? (isStale ? '读不到，下面是上次读到的' : '暂时读不到')
+      : !granted
+        ? (freeModel.note || '该账号未开通免费模型额度')
+        : '每日 0 点重置';
+    freeSec = el('div', { class: 'plan-section free-model' },
+      el('div', { class: 'plan-sec-head' }, svgBox('', 'gift'),
+        el('span', { class: 'fm-title' }, '免费模型每日额度'),
+        el('span', { class: 'fm-reset', title: err || resetFull }, stateLine)),
+      rows.length
+        ? el('div', { class: 'fm-list' }, ...rows)
+        : el('span', { class: 'kv' }, err ? `读取失败：${err}` : '接口未返回免费模型额度'));
+  }
+
   return el('div', { class: 'panel plan' },
     head, hero,
     topupSec,
+    freeSec,
     weekly ? uPlanDetails(p, weekPack, { svgBox }) : null,
     packsSec,
     archivedSec);
@@ -7427,7 +7823,7 @@ function renderPlans(d) {
     }
   }
   if (foot) {
-    const mins = d?.settings?.general?.auto_fetch_min ?? 15;
+    const mins = d?.settings?.quota?.auto_fetch_min ?? 30;
     const webCount = plans.filter(p => p.source?.kind === 'web').length;
     foot.textContent = '';
     foot.append(
@@ -8938,9 +9334,13 @@ function renderDetail() {
     row('运行方式', '', value(capabilityLabel(a))),
     row('运行状态', '', value(i.running ? '运行中' : i.resident ? '后台运行' : '未运行')),
     row('实例操作', i.running ? '结束运行前请保存当前工作。' : '',
-      btn(i.running ? '结束运行' : a.isolatable ? '启动实例' : '启动程序',
-        i.running ? 'danger sm' : 'primary sm',
-        () => run(i.running ? 'kill' : a.isolatable ? 'launch' : 'launch_app', { app, name }))),
+      i.running && i.kind !== 'cli'
+        ? el('div', { class: 'ctlrow wrap' },
+            btn('打开窗口', 'primary sm', () => run('focus_window', { app, name })),
+            btn('结束运行', 'danger sm', () => run('kill', { app, name })))
+        : btn(i.running ? '结束运行' : a.isolatable ? '启动实例' : '启动程序',
+            i.running ? 'danger sm' : 'primary sm',
+            () => run(i.running ? 'kill' : a.isolatable ? 'launch' : 'launch_app', { app, name }))),
   ];
   if (shared) {
     const pack = i.auth_pack;
@@ -11230,6 +11630,9 @@ function closeWizard() {
 
 /* ---------------- 帮助页 ---------------- */
 const HELP = [
+  { t: '任务清单的星标和时钟怎么用？', h: '点会话条目可跳转。星标把重点任务排到前面，单击时钟可长期暂放，点击底部的「暂放」集中查看，再点时钟恢复。右键时钟可定时。暂放和定时都保留任务，不会暂停 Agent。' },
+  { t: '任务清单里的待验收是什么意思？', h: 'Agent 返回结果或一段时间没有活动时，卡片会保留这条记录供你查看。点 ✓ 验收或右键忽略后才移出。可在便签墙选择「全部卡片记录」，从已完成或已忽略中恢复。' },
+  { t: '任务卡片在哪里？点 × 后如何重新打开？', h: '在「更多 → 任务卡片」或「设置 → 更多功能 → 任务卡片」打开。× 关闭本次窗口，托盘同步取消勾选。随驾驶舱启动需另行开启。贴边隐藏后，悬停原位置即可展开。可在任务卡片设置开启「贴边提示条」，或点「恢复位置」找回卡片。卡片依赖本机带 Tk 的 Python，数据来自本地会话索引。' },
   {
     t: '多开与换号',
     h: `<p>Chromium 系产品靠 <code>--user-data-dir</code> 让每个账号有独立档案，可同屏多开。带单实例锁的产品会丢弃这个参数，第二次启动只是唤回原窗口。</p>
@@ -11310,7 +11713,13 @@ function endTour() {
 const SET_SECTIONS = [
   ['profile', '个人资料'], ['general', '常规'], ['appearance', '外观'],
   ['quota', '额度提醒'], ['discovery', 'Agent 发现'], ['ai', 'AI 识别'],
-  ['storage', '存储'], ['security', '凭据安全'], ['advanced', '高级'],
+  ['storage', '存储'], ['security', '凭据安全'],
+  // 侧栏「更多」里的 11 个入口在设置菜单里也逐项列出（介绍 + 打开 + 侧导菜单位置），
+  // 不再只藏在 外观 → 编辑侧导菜单 里；见 settings-ui.js 的 SETTINGS_FEATURE_META。
+  ['sessions', '会话看板'], ['task_card', '任务卡片'], ['companion', '桌面助手'], ['usage', '用量统计'],
+  ['collab', '协作'], ['keys', '密钥管理'], ['plans', '订阅套餐'],
+  ['proxy', '模型反代'], ['checkin', '每日签到'], ['remote', '远程控制'], ['ext', '扩展管理'],
+  ['advanced', '高级'],
   ['logs', '运行日志'], ['help', '帮助'], ['about', '关于'],
 ];
 let setSection = 'general';
@@ -11370,7 +11779,7 @@ async function setDesktopWindow(kind, enabled) {
    大块内容（侧导菜单这类编辑器）不要塞进右边那一列——那会把整块推到右侧、左边留
    一大片空白；用 rowWide：标题在上，内容在下面整宽铺开。 */
 function row(label, desc, ctl) {
-  const help = typeof desc === 'string' && (S.view !== 'remote' || desc.length > DESC_INLINE_MAX);
+  const help = typeof desc === 'string' && (S.view !== 'settings' && (S.view !== 'remote' || desc.length > DESC_INLINE_MAX));
   return el('div', { class: 'setrow' },
     el('div', {},
       el('div', { class: 'lab' }, label, desc && help ? qhelp(desc) : null),
@@ -11380,7 +11789,7 @@ function row(label, desc, ctl) {
 /* 上下结构：标题（+ 说明）占满一行在上，控件/编辑器在下面整宽。
    domId 可选：给"从别处跳过来要定位到这一块"的行留个锚点（如「编辑侧导菜单」）。 */
 function rowWide(label, desc, ctl, domId) {
-  const help = typeof desc === 'string' && (S.view !== 'remote' || desc.length > DESC_INLINE_MAX);
+  const help = typeof desc === 'string' && (S.view !== 'settings' && (S.view !== 'remote' || desc.length > DESC_INLINE_MAX));
   return el('div', { class: 'setrow wide', id: domId || null },
     el('div', {},
       el('div', { class: 'lab' }, label, desc && help ? qhelp(desc) : null),
@@ -11701,6 +12110,9 @@ function storageSection(body, panel, row, actBtn) {
 }
 
 function securitySection(body, panel, row, actBtn) {
+  // 本节的说明段：跟 storageSection 同一个写法（以前只有那边定义了 note，这边一用就抛错，
+  // 没设主密码 / 锁定态下整节会渲染成「凭据安全：渲染出错」）
+  const note = (t) => el('p', { style: 'font-size:12.5px;color:var(--text-muted);margin:0 0 10px' }, t);
   const V = S.vault;
   if (!V) {
     if (!S.vaultBusy && !S.vaultError) loadVault();
@@ -12089,7 +12501,7 @@ function renderSettings() {
   } else {
     setScroll = host.scrollTop;
   }
-  document.querySelectorAll('#set-nav button').forEach((b) => {
+  document.querySelectorAll('#set-nav button[data-sec]').forEach((b) => {
     b.setAttribute('aria-current', String(b.dataset.sec === setSection));
   });
   const body = $('set-body');
@@ -12115,14 +12527,14 @@ function renderSettings() {
         switchCtrl(g.autostart, async (v) => {
           const r = await invoke('set_autostart', { enable: v });
           toast(r.msg, r.ok);
-          if (r.ok) setSetting('general', 'autostart', v);
+          if (r.ok) { g.autostart = v; renderSettings(); }
         })),
       row('关闭窗口时', '托盘菜单里的「退出」始终可以彻底结束程序',
         segCtrl([['tray', '收进托盘'], ['exit', '直接退出']], g.close_action,
           (v) => setSetting('general', 'close_action', v))),
       // 这个开关管的是驾驶舱自己的临期弹窗（当天第一次刷新时弹一次），
       // 不发系统通知——旧文案写"弹系统通知"，跟实际行为对不上。
-      row('临期提醒自动弹窗', '当天第一次刷新时弹一次；关掉后仍可点顶栏「到期 N」自己看',
+      row('临期提醒自动弹窗', '驾驶舱每天首次发现临期额度时弹窗。后台检查发现临期额度也会发送系统通知。关闭后仍可查看顶栏临期列表。',
         switchCtrl(g.notify_alerts, (v) => setSetting('general', 'notify_alerts', v))),
       row('界面刷新间隔', '进程与额度状态的轮询频率，越小越跟手越费电',
         segCtrl([[2, '2 秒'], [4, '4 秒'], [10, '10 秒']], g.refresh_sec,
@@ -12134,16 +12546,8 @@ function renderSettings() {
 
   if (setSection === 'appearance') {
     brandSettings(body, panel, a);
-    const desktop = st.desktop_companion || {};
-    body.appendChild(panel('桌面助手',
-      row('悬浮球', '在桌面显示圆形入口，可自由拖动', switchCtrl(desktop.orb, v => setDesktopWindow('orb', v))),
-      row('桌宠', '在桌面显示小伙伴，可自由拖动', switchCtrl(desktop.pet, v => setDesktopWindow('pet', v))),
-      row('提醒卡片', '显示积分、会话和待办，靠近屏幕边缘可收起', switchCtrl(desktop.panel, v => setDesktopWindow('panel', v))),
-      row('语音播报', '播报新提醒和到期的待办', switchCtrl(desktop.voice, v => setDesktopSetting('voice', v))),
-      row('等待选择时唤起应用', 'Agent 需要选择时尝试打开对应应用', switchCtrl(desktop.focus, v => setDesktopSetting('focus', v))),
-      row('固定展开提醒卡片', '开启后卡片保持展开', switchCtrl(desktop.pin, v => setDesktopSetting('pin', v))),
-      row('贴边提示条', '收起后在屏幕边缘留一个可见的提示标签；关闭时只留 3px 细缝，靠近边缘悬停即可展开', switchCtrl(desktop.edge_hint, v => setDesktopSetting('edge_hint', v))),
-      row('桌面助手颜色', '选择桌面助手的深浅色', segCtrl([['system','跟随系统'],['light','浅色'],['dark','深色']], desktop.theme || 'system', v => setDesktopSetting('theme', v)))));
+    // 桌面助手的开关（悬浮球 / 桌宠 / 提醒卡片……）已经挪到 设置 → 更多功能 → 桌面助手，
+    // 外观页只管外观本身：品牌图标、主题、密度、字号、导航布局。
     body.appendChild(panel('外观',
       row('主题', '深色石墨 + 琥珀金；浅色暖纸 + 深琥珀，两套都过了 WCAG AA 对比度',
         segCtrl([['light', '浅色'], ['system', '跟随系统'], ['dark', '深色']], a.theme,
@@ -12173,9 +12577,12 @@ function renderSettings() {
     body.appendChild(panel('额度提醒',
       row('黄色提醒：过期前多少天', '顶栏的「临期 N」徽章里会出现该账号',
         numCtrl(q.warn_days, 1, 365, (v) => setSetting('quota', 'warn_days', v))),
-      row('红色提醒：过期前多少天', '',
-        numCtrl(q.danger_days, 1, 365, (v) => setSetting('quota', 'danger_days', v))),
-      row('自动抓取间隔', '只对配了适配器或额度接口的账号生效',
+      row('红色提醒：过期前多少天', '不能超过黄色提醒天数。缩短黄色期限时会自动调低红色期限。',
+        numCtrl(q.danger_days, 1, q.warn_days || 30, (v) => setSetting('quota', 'danger_days', v))),
+      row('临期通知', g.notify_alerts ? '自动弹窗和系统通知已开启。' : '自动弹窗和系统通知已关闭。', actBtn('通知设置', () => openSettingsSearchItem({sec:'general', target:'临期提醒自动弹窗'}))),
+      row('小浣熊积分同步', '默认开启。已绑定且未隐藏的账号按下方间隔读取余额、签到和订单，最快每 30 分钟一次。关闭后可手动刷新。账号卡「积分对账」可补录和校正。',
+        switchCtrl(q.raccoon_sync !== false, v => setSetting('quota', 'raccoon_sync', v))),
+      row('自动抓取间隔', '控制后台检查账号额度与联网套餐的间隔，不影响界面轮询。',
         segCtrl([[10, '10 分钟'], [30, '30 分钟'], [60, '1 小时'], [240, '4 小时']], q.auto_fetch_min,
           (v) => setSetting('quota', 'auto_fetch_min', v)))));
   }
@@ -12251,6 +12658,10 @@ function renderSettings() {
   };
   if (setSection === 'storage') safe(() => storageSection(body, panel, row, actBtn), '存储');
   if (setSection === 'security') safe(() => securitySection(body, panel, row, actBtn), '凭据安全');
+  // 「更多功能」：侧栏「更多」里的入口在设置里逐项给介绍、打开按钮和侧导菜单位置
+  if (typeof SETTINGS_FEATURE_META !== 'undefined' && SETTINGS_FEATURE_META[setSection]) {
+    safe(() => renderSettingsFeature(body, panel, actBtn, setSection), '更多功能');
+  }
 
   if (setSection === 'discovery' && discoveryReview) {
     const reviewHost = el('div', { class: 'discovery-host' });
@@ -13140,6 +13551,7 @@ function pxRunBtn(d, onlyStop) {
    专用的列表+铅笔，不能跟 appearance（外观/主题）混用——以前就是混用才被她点名。 */
 const MENU_ICONS = {
   sessions: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 4.7v5.5c0 .9-.7 1.7-1.6 1.7H6.2L3 14.3V4.7C3 3.8 3.8 3 4.7 3h7.1c.9 0 1.7.8 1.7 1.7Z"/><circle cx="5.7" cy="7.5" r=".55" fill="currentColor" stroke="none"/><circle cx="8" cy="7.5" r=".55" fill="currentColor" stroke="none"/><circle cx="10.3" cy="7.5" r=".55" fill="currentColor" stroke="none"/></svg>',
+  task_card: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="m4 6 1 1 2-2M9 6h3M4 10h8"/></svg>',
   companion: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/><circle cx="6.1" cy="6.9" r=".55" fill="currentColor" stroke="none"/><circle cx="9.9" cy="6.9" r=".55" fill="currentColor" stroke="none"/><path d="M5.8 9.6c1.3 1.2 3.1 1.2 4.4 0"/></svg>',
   usage: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.7 2.7v10.6h10.6"/><path d="M5.7 10.5V7.3M8.7 10.5V4.3M11.7 10.5V6.3"/></svg>',
   home: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.7 7.5 8 3.3l5.3 4.2"/><path d="M4.4 6.7v6.2h7.2V6.7"/><path d="M6.7 12.9V9.6h2.6v3.3"/></svg>',
@@ -13172,7 +13584,8 @@ function menuIcon(id) {
    在 设置 → 外观 的「侧导菜单」里按住行尾六个点拖（Qoder 的「编辑侧导菜单」那套）。 */
 const SIDE_MENU_ITEMS = {
   sessions: ['会话看板', () => cockpitSessions.open()],
-  companion: ['桌面助手', () => { setSection = 'appearance'; S.view = 'settings'; }],
+  task_card: ['任务卡片', () => { setSection = 'task_card'; S.view = 'settings'; }],
+  companion: ['桌面助手', () => { setSection = 'companion'; S.view = 'settings'; }],
   usage: ['用量统计', () => { S.view = 'usage'; }],
   collab: ['协作', () => { S.view = 'collab'; ensureCollab(false); }],
   keys: ['密钥管理', () => { S.view = 'keys'; }],
@@ -13268,7 +13681,8 @@ function renderViewlist() {
     const b = el('button', { data: { view }, aria: { current: String(S.view === view) } },
       menuIcon(iconId), label);
     b.addEventListener('click', () => {
-      S.view = view;
+      if (view === 'task_card' || view === 'companion') SIDE_MENU_ITEMS[view][1]();
+      else S.view = view;
       render();
       if (view === 'collab') ensureCollab(false);
       if (view === 'sessions') cockpitSessions.open();
@@ -13291,7 +13705,7 @@ function renderViewlist() {
   ul.appendChild(popRow('btn-more-menu', 'more', '更多', () => {
     const items = sideMenuSplit().more.map((id) => [id, SIDE_MENU_ITEMS[id][0], SIDE_MENU_ITEMS[id][1]]);
     items.push({ sep: true });
-    // 这一项是"去改侧导菜单"，不是"去看设置首页"：外观页最上面是品牌/桌面助手/主题/字号，
+    // 这一项是"去改侧导菜单"，不是"去看设置首页"：外观页最上面是品牌图标/主题/字号，
     // 侧导菜单在下面好几屏。所以切到外观之后要定位到那一块，并闪一下——
     // 只把页面翻到最上面，人还得自己往下找（她 11-05 点名的那批"只跳页不跳位置"）。
     items.push(['menuEdit', '编辑侧导菜单', () => {
@@ -13569,8 +13983,9 @@ ${failures.join('；')}` : summary, !failures.length);
     };
     const r = await invoke('action', { payload: { action: 'relay_probe', item } });
     if (!r.ok) { toast(r.error || '读取失败', false); return; }
-    const signed = r.signed_today ? '今天已签' : '今天还没签';
-    toast(`读到了：${signed}${r.amount != null ? ` · 今日 ${r.amount}` : ''}${r.streak != null ? ` · 连签 ${r.streak} 天` : ''}`, true);
+    const paused = r.enabled === false;
+    const signed = paused ? '签到暂时关闭' : (r.signed_today ? '今天已签' : '今天还没签');
+    toast(`读到了：${signed}${!paused && r.amount != null ? ` · 今日 ${r.amount}` : ''}${r.streak != null ? ` · 连签 ${r.streak} 天` : ''}`, true);
     if ($('p-relay-hint')) $('p-relay-hint').textContent = `${signed} · 框架 ${r.framework || ''}`;
   });
   $('p-map-sample').addEventListener('click', () => {
@@ -13739,6 +14154,7 @@ ${failures.join('；')}` : summary, !failures.length);
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if ($('task-wall')?.open) return;
       if (!$('tour').hidden) endTour();
       else if (!$('qpmodal').hidden) closePackModal();
       else if (!$('qmodal').hidden) closeQuotaDetail();
@@ -13826,10 +14242,12 @@ async function init() {
   bind();
   await startHome();
   if (window.__TAURI__.event?.listen) {
+    await window.__TAURI__.event.listen('task-card-state', e => updateCardStatus(e.payload));
+    await window.__TAURI__.event.listen('task-card-wall', e => showTaskWall(e.payload));
     await window.__TAURI__.event.listen('companion-navigate', event => {
       const target = event.payload || {};
       if (target.view === 'sessions') cockpitSessions.open('', target.sid || '');
-      if (target.view === 'settings') {setSection = 'appearance'; S.view = 'settings'; render();}
+      if (target.view === 'settings') {setSection = 'companion'; S.view = 'settings'; render();}
       if (target.view === 'account' && target.app && target.name) {
         S.cur = target.app; S.view = 'agents'; render(); openDetail(target.app, target.name, 'quota');
       }

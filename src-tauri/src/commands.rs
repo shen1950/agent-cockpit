@@ -269,13 +269,16 @@ pub async fn set_autostart(app: tauri::AppHandle, enable: bool) -> Value {
     let _g = cmd_guard();
     let plugin = app.autolaunch();
     let r = if enable { plugin.enable() } else { plugin.disable() };
-    match r {
+    let result = match r {
         Ok(_) => {
             crate::settings::update(&json!({ "general": { "autostart": enable } }));
             json!({ "ok": true, "msg": if enable { "已开启开机自启" } else { "已关闭开机自启" } })
         }
         Err(e) => json!({ "ok": false, "msg": format!("设置失败：{}", e) }),
-    }
+    };
+    drop(_g);
+    crate::sync_tray(&app);
+    result
 }
 
 /// Key 原文只在复制/编辑时按需取，列表接口一律打码
@@ -288,14 +291,20 @@ pub fn get_key_plain(site: String, id: String) -> String {
 /// 逐账号数档案文件（identity::inspect，实测 250-300ms）、EnumWindows——以前是同步命令，
 /// 全部跑在主线程上，前端每 4 秒 invoke 一次，滚动/缩放正好撞上就被卡住几百毫秒。
 #[tauri::command]
-pub async fn get_state(state_ref: tauri::State<'_, AppState>, home_only: Option<bool>, with_icons: Option<bool>) -> Result<Value, String> {
+pub async fn get_state(app: tauri::AppHandle, state_ref: tauri::State<'_, AppState>, home_only: Option<bool>, with_icons: Option<bool>) -> Result<Value, String> {
     // 这一条只在窗口可见时每 4 秒来一次，正好当"界面还活着"的心跳：
     // 用量采集靠它决定是 3 分钟一轮（可见）还是 10 分钟一轮（收托盘）。
     crate::usage_dashboard::note_ui_activity();
     let proxy = state_ref.proxy.clone();
     let out = tauri::async_runtime::spawn_blocking(move || {
-        if home_only == Some(true) { state::home_state_with(&proxy, with_icons.unwrap_or(false)) }
-        else { state::build_state(&proxy) }
+        use tauri_plugin_autostart::ManagerExt;
+        let mut data = if home_only == Some(true) { state::home_state_with(&proxy, with_icons.unwrap_or(false)) }
+        else { state::build_state(&proxy) };
+        data["card_status"] = crate::task_card::snapshot();
+        if let Ok(enabled) = app.autolaunch().is_enabled() {
+            data["settings"]["general"]["autostart"] = json!(enabled);
+        }
+        data
     }).await.map_err(|e| e.to_string());
     if let Ok(value) = &out { state::note_payload_size(value); }
     out
@@ -525,6 +534,10 @@ pub fn service_action(handle: &tauri::AppHandle, payload: &Value) -> Result<Valu
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_action(&act, &app_id, &name, &payload, &state_ref)
     }));
+    drop(_g);
+    if matches!(act.as_str(), "proxy_start" | "proxy_stop") {
+        crate::sync_tray(handle);
+    }
     Ok(match result {
         Ok(v) => v,
         Err(_) => err("内部错误：动作执行失败，详情见控制台"),
@@ -1084,6 +1097,26 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             ok("已看过")
         }
 
+        "focus_window" => {
+            if app.kind == "cli" {
+                return err("CLI 实例没有可唤起的桌面窗口");
+            }
+            let meta = match meta {
+                Some(m) => m,
+                None => return err("实例不存在"),
+            };
+            let snap = procs::snapshot_fresh();
+            let (pids, _) = state::resolve_instance_pids(&app, name, &meta, &snap);
+            if pids.is_empty() {
+                return err("该实例没有运行中的窗口");
+            }
+            if procs::focus_visible_window(&pids) {
+                ok(format!("已将「{}」窗口唤到前台", name))
+            } else {
+                err("未找到可唤起的可见窗口（可能已最小化到托盘或刚关闭）")
+            }
+        }
+
         "kill" => {
             if app.kind == "cli" {
                 let pid = meta
@@ -1102,19 +1135,9 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
                 None => return err("实例不存在"),
             };
             let snap = procs::snapshot_fresh();
-            let swaps = reg::swaps_of(&reg::load_config());
-            let cands = reg::account_candidates(app_id, &meta, &swaps);
-            let mut pids = procs::instance_pids(&app, &cands, &snap);
-            // 换号账号的进程命令行里出现的是产品默认档案路径，匹配不到实例目录；
-            // 这里必须与 state.rs 的"运行中"判定同一套口径，否则卡片显示运行中却点不动。
-            let program_level = !state::isolatable(app_id) && pids.is_empty()
-                && swaps
-                    .get(app_id)
-                    .and_then(|s| s["instance"].as_str())
-                    == Some(name);
-            if program_level {
-                pids = procs::program_pids_app(&app, &snap);
-            }
+            // 与 state.rs 的「运行中」判定共用同一套口径（含共享档案、plain、PWA 与 junction 换号），
+            // 避免卡片显示运行中却提示“没有运行中的窗口”。
+            let (pids, program_level) = state::resolve_instance_pids(&app, name, &meta, &snap);
             if pids.is_empty() {
                 return err("该实例没有运行中的窗口（整个程序级结束请用进程表「结束全部」）");
             }
@@ -1237,6 +1260,14 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
         "rename_instance" => {
             let (o, m) = space::rename_instance(app_id, name, payload["to"].as_str().unwrap_or(""));
             if o { ok(m) } else { err(m) }
+        }
+
+        "raccoon_audit" if app_id == "raccoon" => {
+            let Some(m) = meta else { return err("账号卡已不存在") };
+            match crate::local_quota::raccoon_audit(&m, payload) {
+                Ok(v) => v,
+                Err(e) => err(e),
+            }
         }
 
         // 积分包编辑：改名 / 补截止日 / 备注（写 ~/.agent-cockpit/expiry.json）。
@@ -1610,7 +1641,7 @@ fn run_action(act: &str, app_id: &str, name: &str, payload: &Value, st: &AppStat
             }
             let first_bind = bound.is_empty();
             let fresh = crate::local_quota::apply(&meta, &q);
-            reg::save_instance(app_id, &fresh);
+            if let Err(e) = reg::save_instance_checked(app_id, &fresh) { return err(e); }
             // 名字还是「账号N」这种自动占位符时，把读到的用户名提为账号名：
             // 多账号一眼能对上号，省掉事后手动改名
             let acct = q.account.trim().to_string();

@@ -17,6 +17,28 @@
 #view-settings .setnav button { display: flex; align-items: center; gap: 11px; min-height: 40px; border-radius: 8px }
 #view-settings .setnav svg { width: 18px; height: 18px; flex: none }
 #view-settings .setnav button[aria-current="true"] { color: var(--accent); background: var(--accent-soft) }
+/* 左栏搜索栏（照 SnowShot 的「搜索功能」）：钉在左菜单顶部，滚动时盖住下面的分组 */
+#view-settings .setnav-search { position: sticky; top: 0; z-index: 3; padding: 0 0 10px; background: var(--bg-raised) }
+#view-settings .setnav-searchbox { display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 6px 0 10px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--bg-sunken); transition: border-color .14s ease, box-shadow .14s ease }
+#view-settings .setnav-searchbox:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft) }
+#view-settings .setnav-searchbox svg { width: 15px; height: 15px; flex: none; color: var(--text-muted) }
+#view-settings .setnav-search-input { flex: 1 1 auto; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: var(--text); font-size: 12.5px }
+#view-settings .setnav-search-input::placeholder { color: var(--text-faint) }
+#view-settings .setnav button.setnav-search-clear { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; height: 20px; min-height: 0; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-muted); font-size: 15px; line-height: 1 }
+#view-settings .setnav button.setnav-search-clear:hover { background: var(--bg-hover); color: var(--text) }
+/* 搜索结果下拉（照 SnowShot 的搜索结果）：浮在搜索框下方，每条精确到具体设置项 + 路径标签 */
+.setnav-search-pop { position: fixed; z-index: 80; overflow-y: auto; padding: 6px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--bg-raised); box-shadow: 0 12px 32px rgba(0, 0, 0, .18) }
+.setnav-search-pop .ssp-item { display: flex; align-items: flex-start; gap: 12px; padding: 9px 10px; border-radius: 8px; cursor: pointer }
+.setnav-search-pop .ssp-item:hover, .setnav-search-pop .ssp-item.active { background: var(--bg-hover) }
+.setnav-search-pop .ssp-item.active { box-shadow: inset 2px 0 0 var(--accent) }
+.setnav-search-pop .ssp-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px }
+.setnav-search-pop .ssp-main b { font-size: 13px; font-weight: 600; color: var(--text); overflow-wrap: anywhere }
+.setnav-search-pop .ssp-main span { font-size: 11.5px; line-height: 1.55; color: var(--text-muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden }
+.setnav-search-pop .ssp-tag { flex: none; max-width: 45%; padding: 2px 8px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); font-size: 11px; line-height: 1.6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.setnav-search-pop .ssp-empty { padding: 14px 12px; color: var(--text-muted); font-size: 12.5px; text-align: center }
+/* 点搜索结果跳过去后，目标设置行/面板闪一下 */
+@keyframes setrowJump { 0%, 30% { background: var(--accent-soft) } 100% { background: transparent } }
+#view-settings .setrow.jump { animation: setrowJump 1.3s ease-out 1; border-radius: 8px }
 #view-settings .setbody { padding: 4px 18px 32px 0; gap: 20px; scroll-behavior: auto }
 #view-settings .setbody > * { flex-shrink: 0 }
 #view-settings .settings-heading h2 { font: 650 24px/1.4 var(--font-ui, sans-serif); margin: 0 0 5px }
@@ -38,6 +60,9 @@
 #view-settings .settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px }
 #view-settings a.btn { display: inline-flex; align-items: center; gap: 6px; text-decoration: none }
 #view-settings :is(button, a, input, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
+/* 搜索框的聚焦态由外框 :focus-within 画（边框 + 柔光环），内层 input 不能再吃上面那条
+   :focus-visible outline——否则框里会多出一圈圆角矩形，看着像重影（特异性要压过 :is 那条）。 */
+#view-settings .setnav-searchbox .setnav-search-input:focus-visible { outline: none; box-shadow: none }
 #view-settings .help-search { width: 100%; margin-bottom: 14px }
 #view-settings .help-questions details { border-top: 1px solid var(--line) }
 #view-settings .help-questions summary { padding: 16px 4px; cursor: pointer; font-size: 14px; font-weight: 600 }
@@ -63,6 +88,24 @@
   #view-settings .setnav { flex-direction: row; overflow-x: auto; padding: 0 0 8px; border-right: 0; border-bottom: 1px solid var(--line) }
   #view-settings .settings-group { display: none }
   #view-settings .setnav button { white-space: nowrap }
+  #view-settings .setnav-search { position: static; flex: 0 0 160px; padding: 0 8px 0 0 }
   #view-settings .setbody { padding-right: 4px }
   #view-settings #set-hint { display: none }
 }
+
+#view-settings .setrow .desc { margin-top: 4px; line-height: 1.55; white-space: normal; }
+#task-wall {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: 94vw;
+  height: 90vh;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 0;
+  background: var(--bg-raised);
+  color: var(--text);
+}
+#task-wall::backdrop { background: rgb(0 0 0 / 38%); }
+#task-wall > div { height: 48px; display: flex; align-items: center; justify-content: space-between; padding: 0 18px; }
+#task-wall iframe { display: block; width: 100%; height: calc(100% - 48px); border: none; }

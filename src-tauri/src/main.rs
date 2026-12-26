@@ -24,6 +24,7 @@ mod task_card;
 mod discover;
 mod doubao;
 mod expiry;
+mod expiry_ledger;
 // 外部扩展（插件 / 技能 / MCP）盘点与管理，见 extensions.rs 文件头
 mod extensions;
 mod gateway;
@@ -82,6 +83,7 @@ mod weblogin;
 mod traeproxy;
 mod usage;
 mod usage_dashboard;
+mod wb_free_quota;
 mod wbproxy;
 mod webquota;
 mod qoder_account;
@@ -238,11 +240,10 @@ fn main() {
                 }
             }
             brand::restore(app.handle());
-            // 任务卡片默认不自动弹出：只有设置里开了（托盘菜单勾选）才在启动时显示。
+            // 启动偏好与当前窗口独立。
             if task_card_enabled() {
-                if let Err(error) = task_card::show(app.handle()) {
-                    lifecycle::note(&format!("任务卡片：{error}"));
-                }
+                let handle = app.handle().clone();
+                std::thread::spawn(move || { let _ = task_card::request(&handle, "show"); });
             }
             let handle = app.handle().clone();
             std::thread::spawn(installation_watch::run);
@@ -300,6 +301,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             brand::set_brand_icon,
+            expiry_ledger::expiry_ledger_sync,
+            expiry_ledger::expiry_ledger_read,
+            wb_free_quota::wb_free_quota_snapshot,
             commands::get_state,
             commands::get_startup_catalog,
             commands::get_proxy_details,
@@ -311,6 +315,7 @@ fn main() {
             extensions::extensions_list,
             extensions::extensions_action,
             client_connect::client_gateway,
+            agentfind::agentfind_foreground,
             agentfind::agentfind_port,
             companion::desktop_companion,
             task_card::task_card,
@@ -342,6 +347,7 @@ fn main() {
                 // 退出只给很短的时间窗：清得完就清，清不完记进待清理。
                 let _ = gateway_cleanup::sweep_within(port, None, Duration::from_secs(5));
             }
+            task_card::shutdown();
             zcproxy::stop();
             lifecycle::exit();
         }
@@ -361,11 +367,25 @@ fn task_card_enabled() -> bool {
     settings::get()["task_card"]["enabled"].as_bool().unwrap_or(false)
 }
 
+struct TrayChecks {
+    auto: CheckMenuItem<tauri::Wry>,
+    proxy: CheckMenuItem<tauri::Wry>,
+}
+
+fn sync_tray(app: &tauri::AppHandle) {
+    if let Some(items) = app.try_state::<TrayChecks>() {
+        if let Ok(enabled) = app.autolaunch().is_enabled() {
+            let _ = items.auto.set_checked(enabled);
+        }
+        let _ = items.proxy.set_checked(app.state::<commands::AppState>().proxy.is_running());
+    }
+}
+
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "打开驾驶舱", true, None::<&str>)?;
     let desktop = MenuItem::with_id(app, "desktop_companion", "桌面助手", true, None::<&str>)?;
-    // 任务卡片的开关：勾选 = 开启（立即显示，且以后启动时自动显示）；取消 = 关闭并记住。
-    let task_card_item = CheckMenuItem::with_id(app, "task_card", "任务卡片", true, task_card_enabled(), None::<&str>)?;
+    // 只有实际就绪的卡片才打勾。
+    let task_card_item = CheckMenuItem::with_id(app, "task_card", "显示任务卡片", true, false, None::<&str>)?;
     let clients = Submenu::with_id(app, "chatgpt_windows", "打开 ChatGPT 窗口", true)?;
     refresh_chatgpt_tray(app, &clients)?;
     let rescan = MenuItem::with_id(app, "rescan", "扫描 Agent", true, None::<&str>)?;
@@ -407,6 +427,8 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 button: tauri::tray::MouseButton::Right,
                 button_state: tauri::tray::MouseButtonState::Down, ..
             }) {
+            sync_tray(&handle);
+            task_card::sync_menu();
             let _ = refresh_chatgpt_tray(&handle, &clients);
         }
         if let tauri::tray::TrayIconEvent::Click {
@@ -419,9 +441,8 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         }
     });
 
-    let auto_item = auto.clone();
-    let proxy_item = proxy.clone();
-    let task_card_toggle = task_card_item.clone();
+    app.manage(TrayChecks { auto, proxy });
+    task_card::register(task_card_item);
     builder = builder.on_menu_event(move |app: &tauri::AppHandle, event| {
         if let Some(name) = chatgpt_tray_account(event.id().as_ref()) {
             let handle = app.clone();
@@ -440,15 +461,8 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             "desktop_companion" => { let h=app.clone();tauri::async_runtime::spawn(async move {if let Err(e)=companion::show(&h,true){lifecycle::note(&e);}}); },
             "task_card" => {
                 let h = app.clone();
-                let item = task_card_toggle.clone();
-                tauri::async_runtime::spawn(async move {
-                    let enabled = !task_card_enabled();
-                    settings::update(&serde_json::json!({"task_card": {"enabled": enabled}}));
-                    let _ = item.set_checked(enabled);
-                    let result = if enabled { task_card::show(&h) } else { task_card::close(&h) };
-                    if let Err(e) = result { lifecycle::note(&format!("任务卡片：{e}")); }
-                });
-            },
+                std::thread::spawn(move || { let _ = task_card::request(&h, "toggle"); });
+            }
             "rescan" => {
                 std::thread::spawn(commands::do_rescan);
             }
@@ -456,46 +470,36 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 std::thread::spawn(autofetch_once);
             }
             "proxy" => {
-                let state = app.state::<commands::AppState>();
-                let p = state.proxy.clone();
-                if p.is_running() {
-                    let _ = p.stop();
-                    // 反代停了，客户端里指向它的模型条目也该跟着走。
-                    // 起内置 Python 要一两秒，菜单回调不能等，放后台跑。
-                    let port = settings::get()["proxy"]["port"]
-                        .as_u64()
-                        .unwrap_or(registry::PROXY_PORT as u64) as u16;
-                    std::thread::spawn(move || {
-                        let cleaned = gateway_cleanup::sweep(port, None);
-                        let removed = cleaned["removed"].as_u64().unwrap_or(0);
-                        if removed > 0 {
-                            lifecycle::note(&format!("反代已停止，清理了 {removed} 条网关模型"));
-                        }
-                    });
-                    let _ = proxy_item.set_checked(false);
-                } else {
-                    let port = settings::get()["proxy"]["port"]
-                        .as_u64()
-                        .unwrap_or(registry::PROXY_PORT as u64) as u16;
-                    let (ok, _) = p.start(port);
-                    let _ = proxy_item.set_checked(ok);
-                }
+                let handle = app.clone();
+                std::thread::spawn(move || {
+                    let running = handle.state::<commands::AppState>().proxy.is_running();
+                    let op = if running { "proxy_stop" } else { "proxy_start" };
+                    let result = commands::service_action(&handle, &serde_json::json!({"action":op}));
+                    let message = match result {
+                        Ok(v) if v["ok"] == true => return,
+                        Ok(v) => v["msg"].as_str().unwrap_or("操作失败").to_owned(),
+                        Err(e) => e,
+                    };
+                    let _ = handle.notification().builder().title("本地反代").body(message).show();
+                });
             }
             "data_dir" => {
                 let base = registry::base_dir();
                 let _ = space::open_dir(base.to_string_lossy().as_ref());
             }
             "autostart" => {
-                let plugin = app.autolaunch();
-                let enabled = plugin.is_enabled().unwrap_or(false);
-                let res = if enabled {
-                    plugin.disable()
-                } else {
-                    plugin.enable()
-                };
-                if res.is_ok() {
-                    let _ = auto_item.set_checked(!enabled);
-                }
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(enabled) = handle.autolaunch().is_enabled() {
+                        let result = commands::set_autostart(handle.clone(), !enabled).await;
+                        if result["ok"] != true {
+                            let _ = handle.notification().builder().title("开机自启")
+                                .body(result["msg"].as_str().unwrap_or("设置失败")).show();
+                        }
+                    } else {
+                        sync_tray(&handle);
+                    }
+                });
             }
             // 菜单回调必须先返回：restart() 在主线程直接清理托盘资源，
             // 会重入菜单分发持有的锁，并跳过 single-instance 的 Exit 清理。
@@ -629,6 +633,28 @@ fn legacy_catpaw_binding_is_scoped_to_saved_numeric_web_slot() {
     assert_eq!(auto_quota_bound("catpaw", &serde_json::json!({"quota_user_id":"67890", "quota_detail_source":"web", "quota_web_slot":"12345"})), "67890");
 }
 
+fn raccoon_due(meta: &serde_json::Value, st: &serde_json::Value, now: f64) -> bool {
+    let last = meta["quota_fetched_at"].as_f64().unwrap_or(0.0)
+        .max(meta["raccoon_attempt"].as_f64().unwrap_or(0.0));
+    st["quota"]["raccoon_sync"] != false && meta["hidden"] != true
+        && !auto_quota_bound("raccoon", meta).is_empty()
+        && now - last >= settings::auto_fetch_min(st).max(30) as f64 * 60.0
+}
+
+#[test]
+fn raccoon_timer_is_bound_and_throttled() {
+    use serde_json::json;
+    let mut m = json!({"quota_user_id":"id","quota_fetched_at":10.0});
+    let mut s = json!({"quota":{"auto_fetch_min":10}});
+    assert!(!raccoon_due(&m, &s, 1809.0));
+    assert!(raccoon_due(&m, &s, 1810.0));
+    assert!(!raccoon_due(&json!({}), &s, 9999.0));
+    s["quota"]["raccoon_sync"] = json!(false);
+    assert!(!raccoon_due(&m, &s, 9999.0));
+    m["hidden"] = json!(true);
+    assert!(!raccoon_due(&m, &json!({}), 9999.0));
+}
+
 fn autofetch_once() {
     // 订阅套餐先刷：它只有一次 HTTP，几秒钟就完。放在最后会被上面几十个账号的
     // 官网读取/重试拖上几分钟（2026-11-23 实测 4 分钟还没轮到），表现成
@@ -645,6 +671,32 @@ fn autofetch_once() {
                 if meta["hidden"].as_bool() == Some(true) {
                     continue;
                 }
+                if store == "raccoon" {
+                    let settings = settings::get();
+                    if !raccoon_due(&meta, &settings, now_ts()) { continue; }
+                    let Some(name) = meta["name"].as_str() else { continue };
+                    let read = local_quota::fetch_for_instance(store, &app_def.id, &meta);
+                    // 网络等待期间用户可能对账、关闭同步、换号或删除卡片，只对仍绑定的原卡落账。
+                    let _guard = commands::cmd_guard();
+                    let Some(mut current) = registry::find_instance(&app_def.id, name) else { continue };
+                    if current["quota_user_id"] != meta["quota_user_id"]
+                        || current["quota_fetched_at"] != meta["quota_fetched_at"]
+                        || current["raccoon_rev"] != meta["raccoon_rev"]
+                        || !raccoon_due(&current, &settings::get(), now_ts()) { continue; }
+                    match read {
+                        Ok(q) if current["quota_user_id"].as_str() == Some(q.user_id.as_str()) => {
+                            current = local_quota::apply(&current, &q);
+                        }
+                        Ok(_) => continue,
+                        Err(e) => {
+                            current["quota_live_error"] = serde_json::json!(e);
+                            current["quota_source"] = serde_json::json!("local-cache");
+                        }
+                    }
+                    current["raccoon_attempt"] = serde_json::json!(now_ts());
+                    registry::save_instance(&app_def.id, &current);
+                    continue;
+                }
                 // 只有"累计已用"的产品不进后台自动刷：它是全机共享的，自动写会把
                 // 同一个累计数灌进每个账号档案，多账号用户会被误导。要点就点。
                 if qoder_account::supports(&app_def.id) {
@@ -655,6 +707,16 @@ fn autofetch_once() {
                 // 没绑定过的档案不自动写：否则本机当前登录的那个号会被灌进所有空档案，
                 // 看起来像"每个账号余额都一样"。首次绑定必须由用户手动点「从本机读取」。
                 if bound.is_empty() {
+                    continue;
+                }
+                // Antigravity 已升级为凭据管理器 OAuth 直调 Google 接口；
+                // 若继续落到 local_quota → agenthub.py，旧脚本只读 state.vscdb 且固定返回
+                // local-cache + live_error，会把刚刷出的实时额度覆盖成「读不到服务端 · 下面是旧缓存」。
+                if app_def.id == crate::antigravity::APP {
+                    let name = meta["name"].as_str().unwrap_or("");
+                    if !name.is_empty() {
+                        let _ = crate::antigravity::refresh_quota(name);
+                    }
                     continue;
                 }
                 // 这张卡的明细本来是官网逐包读进来的，后台就继续走官网：本机那条接口对

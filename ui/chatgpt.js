@@ -320,6 +320,44 @@ async function chatgptRefreshQuota(app, name) {
   chatgptQuotaRequests.set(key, task);
   return task;
 }
+function chatgptResetTime(event) {
+  // A later refresh only tells us when a change was noticed.
+  const due = event.kind === 'due' && event.from_reset_at;
+  const stamp = Number(due || event.at);
+  if (!stamp) return '时间未知';
+  const date = new Date(stamp < 1e12 ? stamp * 1000 : stamp);
+  const when = date.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  return when + (due ? ' 到期' : ' 发现');
+}
+function chatgptResetText(event) {
+  if (event.kind === 'card_added') return '获得重置卡 ×' + event.count;
+  if (event.kind === 'card_used') return '使用重置卡 ×' + event.count;
+  const from = chatgptNumber(event.from_used), to = chatgptNumber(event.to_used);
+  const remaining = n => Math.round((100 - n) * 10) / 10;
+  const action = event.kind === 'card' ? '用重置卡重置' : event.kind === 'early' ? '提前重置' : '到点重置';
+  if (from === null || to === null || from === to) return action;
+  return action + ' · 剩余 ' + remaining(from) + '% → ' + remaining(to) + '%';
+}
+function chatgptShowRecords(name, title, records) {
+  const list = el('ol', { class: 'cpt-record-list', tabIndex: 0, aria: { label: title } });
+  for (const event of records) {
+    list.appendChild(el('li', {}, el('span', {}, chatgptResetTime(event)), el('b', {}, chatgptResetText(event))));
+  }
+  const dialog = el('dialog', { class: 'cpt-record-dialog', aria: { label: title } },
+    el('div', { class: 'cpt-quota-head' }, el('strong', {}, title + ' · ' + records.length + ' 条'),
+      btn('关闭', 'sm', () => dialog.close())),
+    el('div', { class: 'cpt-record-account' }, name), list);
+  dialog.addEventListener('keydown', event => { if (event.key === 'Escape') event.stopPropagation(); });
+  dialog.addEventListener('close', () => dialog.remove());
+  document.body.appendChild(dialog);
+  dialog.showModal();
+}
+function chatgptPlanName(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  const names = { free: 'Free', plus: 'Plus', pro: 'Pro', team: 'Team', business: 'Business', enterprise: 'Enterprise', edu: 'Edu', go: 'Go', basic: 'Basic' };
+  return names[raw.toLowerCase()] || (raw[0].toUpperCase() + raw.slice(1));
+}
 function chatgptQuotaRefreshButton(instance) {
   const busy = chatgptQuotaRequests.has(`${instance.app}:${instance.name}`);
   const refresh = btn(busy ? '读取中…' : '刷新额度', 'sm cpt-quota-refresh', (event) => {
@@ -344,6 +382,13 @@ function chatgptQuotaPanel(instance, options = {}) {
   const panel = el('div', { class: `cpt-quota ${options.compact ? 'is-compact' : ''} ${state}`, role: 'group', aria: { label: '账号额度' } });
   panel.appendChild(el('div', { class: 'cpt-quota-head' },
     el('strong', {}, mode === 'apikey' ? 'API 余额' : '账号额度'), chatgptQuotaRefreshButton(instance)));
+  // 账号卡的名字旁已经挂了订阅徽章（读的是同一份数据），带 planBadge 时不再重复这一行；
+  // 账号设置的概览 / 额度页没有徽章，照旧显示
+  if (mode !== 'apikey' && !options.planBadge) {
+    const planText = chatgptPlanName(quota.plan || auth.plan);
+    panel.appendChild(el('div', { class: 'cpt-quota-line', title: '这个账号的订阅类型' },
+      el('span', {}, '订阅类型'), el('b', {}, planText || '未提供')));
+  }
   if (auth.mode === 'chatgpt' && auth.has_auth) {
     const until = Date.parse(auth.subscription_active_until || '');
     const known = Number.isFinite(until);
@@ -368,6 +413,29 @@ function chatgptQuotaPanel(instance, options = {}) {
       el('div', { class: 'cpt-quota-line' }, el('span', {}, label), el('b', {}, `剩余 ${remaining.toFixed(remaining % 1 ? 1 : 0)}%`)),
       el('progress', { max: 100, value: remaining, aria: { label: `${label}剩余比例` } }),
       reset ? el('small', {}, `${reset} 重置`) : null));
+  }
+  if (!options.compact) {
+    const resetCards = chatgptNumber(quota.reset_credits?.available);
+    if (resetCards !== null) panel.appendChild(el('div', { class: 'cpt-quota-line' },
+      el('span', {}, '重置卡'), el('b', {}, resetCards > 0 ? `可用 ${resetCards} 张` : '0 张')));
+    const history = Array.isArray(quota.history) ? quota.history : [];
+    const weeks = history.filter(event => event?.window === 'weekly').reverse();
+    const cards = (Array.isArray(quota.card_history) ? quota.card_history : history)
+      .filter(event => ['card_added', 'card_used'].includes(event?.kind))
+      .concat(history.filter(event => event?.kind === 'card')
+        .map(event => ({ at: event.at, kind: 'card_used', count: event.cards_used || 1 })))
+      .sort((a, b) => b.at - a.at);
+    if (weeks.length || (quota.windows || []).some(win => win.id === 'weekly')) {
+      const title = '周额度重置记录';
+      panel.appendChild(el('div', { class: 'cpt-quota-window' },
+        el('div', { class: 'cpt-quota-line' }, el('span', {}, title),
+          weeks.length ? btn('查看全部（' + weeks.length + '）', 'sm', () => chatgptShowRecords(instance.name, title, weeks))
+            : el('span', {}, '暂无记录')),
+        weeks.length ? el('small', {}, chatgptResetTime(weeks[0]) + ' · ' + chatgptResetText(weeks[0])) : null));
+    }
+    if (cards.length) panel.appendChild(el('div', { class: 'cpt-quota-line' },
+      el('span', {}, '重置卡变动'), btn('查看变动（' + cards.length + '）', 'sm',
+        () => chatgptShowRecords(instance.name, '重置卡变动', cards))));
   }
   if (quota.balance) {
     const balance = quota.balance;

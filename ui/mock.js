@@ -721,12 +721,69 @@ window.__TAURI__ = {
         return Promise.resolve(state);
       }
       if (cmd === 'get_settings') return Promise.resolve(JSON.parse(JSON.stringify(DATA.settings)));
+      if (cmd === 'wb_free_quota_snapshot') {
+        if (window.__WB_FREE_QUOTA_MOCK__) return Promise.resolve(structuredClone(window.__WB_FREE_QUOTA_MOCK__));
+        const now = Date.now();
+        const mkAi = (todayTotal, kimiUsed, dsUsed, kimiPct, dsPct, kimiHit) => ({
+          today_orig: todayTotal, today_orig_ok: true, today_free_steps: 270, today_paid_free: 0, today_paid_other: 0, today_turns: 9,
+          yesterday: { day: '2026-12-24', orig: 129.73, orig_ok: true, turns: 7, limit_hits: 1, models: [] },
+          models: [
+            { id: 'kimi-k3.2-flash', name: 'Kimi-K3.2-Flash', is_free_now: true, until_ts: now + 2 * 86400e3, until_text: '2026-12-26 20:00', until_short: '12-26', hover: 'Kimi-K3.2-Flash 限时免费',
+              limit: { n: 1, median: 90.57, min: 90.57, max: 90.57 }, days_counted: 2, total_orig: 129.73, total_windows: 2, today_orig: 0, today_orig_ok: true, today_turns: 0, today_windows: 0, today_limit_hits: 0, yesterday_orig: 129.73,
+              win: { pct: kimiPct, remain_pct: 100 - kimiPct, reset_ts: Math.floor(now / 1000) + 4 * 3600, reset_hm: '01:36', reset_pill: '01:36 重置', reset_full: '12-25 01:36', start_text: '12-24 20:36', remain_ms: 4 * 3600e3, remain_text: '4小时', orig: kimiUsed, orig_text: kimiUsed.toFixed(2), used: kimiUsed, ocr_ok: true, est_total: kimiUsed, est_rem: 0, total: kimiUsed, window_hours: 5, window_hours_label: '5小时额度', turns: 2, paid: 0, is_hit: kimiHit, is_near: false },
+              past_windows: [{ reset_ts: Math.floor(now / 1000) - 36000, reset_hm: '18:10', reset_pill: '12-24 18:10 重置', reset_full: '12-24 18:10', start_text: '12-24 13:10', end_text: '12-24 18:10', span: '13:10–18:10', day: '2026-12-24', orig: 39.16, orig_ok: true, used: 39.16, total: 64.2, est_total: 64.2, max_pct: 61, window_hours_label: '5小时额度', hit: false, turns: 7, steps: 92, is_current: false }],
+              today_window_list: [] },
+            { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', is_free_now: true, until_ts: now + 7 * 86400e3, until_text: '2027-01-01 00:00', until_short: '01-01', hover: '',
+              limit: { n: 5, median: 50.22, min: 44.07, max: 60.33 }, days_counted: 21, total_orig: 506.17, total_windows: 16, today_orig: 0, today_orig_ok: true, today_turns: 0, today_windows: 0, today_limit_hits: 0, yesterday_orig: 52.15,
+              win: { pct: dsPct, remain_pct: 100 - dsPct, reset_ts: Math.floor(now / 1000) + 21 * 3600, reset_hm: '21:27', reset_pill: '21:27 重置', reset_full: '12-25 21:27', start_text: '12-24 21:27', remain_ms: 21 * 3600e3, remain_text: '21小时', orig: dsUsed, orig_text: dsUsed.toFixed(2), used: dsUsed, ocr_ok: true, est_total: Math.round(dsUsed * 100 / dsPct * 10) / 10, est_rem: Math.round(dsUsed * (100 - dsPct) / dsPct * 10) / 10, total: Math.round(dsUsed * 100 / dsPct * 10) / 10, window_hours: 24, window_hours_label: '24小时额度', turns: 2, paid: 0, is_hit: false, is_near: false },
+              past_windows: [
+                { reset_ts: Math.floor(now / 1000) - 50000, reset_hm: '21:13', reset_pill: '12-22 21:13 重置', reset_full: '12-22 21:13', start_text: '12-21 21:13', end_text: '12-22 21:13', span: '21:13–次日21:13', day: '2026-12-21', orig: 48.83, orig_ok: true, used: 48.83, total: 48.83, est_total: 48.83, max_pct: 100, window_hours_label: '24小时额度', hit: true, turns: 23, steps: 362, is_current: false },
+                { reset_ts: Math.floor(now / 1000) - 150000, reset_hm: '19:01', reset_pill: '12-21 19:01 重置', reset_full: '12-21 19:01', start_text: '12-20 19:01', end_text: '12-21 19:01', span: '19:01–次日19:01', day: '2026-12-20', orig: 54.5, orig_ok: true, used: 54.5, total: 66.5, est_total: 66.5, max_pct: 82, window_hours_label: '24小时额度', hit: false, turns: 11, steps: 155, is_current: false },
+              ],
+              today_window_list: [] },
+            { id: 'hy4.1-flash', name: 'Hy4.1 flash', is_free_now: true, until_ts: now + 38 * 86400e3, until_text: '2027-02-01 00:00', until_short: '02-01', hover: '', limit: null, days_counted: 0, total_orig: 0, total_windows: 0, today_orig: 0, today_orig_ok: true, today_turns: 0, today_windows: 0, today_limit_hits: 0, yesterday_orig: 0, win: null, past_windows: [], today_window_list: [] },
+            { id: 'hy4flash-free', name: 'Hy4 flash', is_free_now: true, until_ts: now + 38 * 86400e3, until_text: '2027-02-01 00:00', until_short: '02-01', hover: '', limit: null, days_counted: 2, total_orig: 26.35, total_windows: 2, today_orig: 0, today_orig_ok: true, today_turns: 0, today_windows: 0, today_limit_hits: 0, yesterday_orig: 0, win: null, past_windows: [], today_window_list: [] },
+          ],
+          history_summary: { total_orig: 662.25, total_turns: 179, days_counted: 21, days_span: 21, first_day: '2026-12-01', last_day: '2026-12-25', truncated: false },
+          history: [],
+        });
+        const mkCn = () => ({
+          today_orig: 0, today_orig_ok: false, today_free_steps: 85, today_paid_free: 0, today_paid_other: 92.41, today_turns: 4,
+          yesterday: { day: '2026-12-24', orig: 0, orig_ok: true, turns: 4, limit_hits: 0, models: [] },
+          models: [{
+            id: 'hy4.1-flash', name: 'Hy4.1 flash', is_free_now: true, until_ts: now + 38 * 86400e3, until_text: '2027-02-01 00:00', until_short: '02-01', hover: '12月1日–1月31日，每日赠送免费额度', limit: null, days_counted: 1, total_orig: 0, total_windows: 1, today_orig: 0, today_orig_ok: false, today_turns: 4, today_windows: 1, today_limit_hits: 0, yesterday_orig: 0,
+            win: { pct: 16, remain_pct: 84, reset_ts: Math.floor(now / 1000) + 20 * 3600, reset_hm: '17:06', reset_pill: '17:06 重置', reset_full: '12-25 17:06', start_text: '12-24 17:06', remain_ms: 20 * 3600e3, remain_text: '20小时', orig: 0, orig_text: '—', used: null, ocr_ok: false, est_total: null, est_rem: null, total: null, window_hours: 24, window_hours_label: '24小时额度', turns: 4, paid: 0, is_hit: false, is_near: false },
+            past_windows: [], today_window_list: [],
+          }],
+          history_summary: { total_orig: 0, total_turns: 4, days_counted: 1, days_span: 1, first_day: '2026-12-25', last_day: '2026-12-25', truncated: false },
+          history: [],
+        });
+        const group = (appId, uid, fn) => {
+          const uids = [...new Set(DATA.instances.filter(i => i.app === appId).map(i => i.quota?.user_id || uid))];
+          const by = {};
+          for (const u of uids) by[u] = fn(u);
+          if (uids[0]) by[''] = by[uids[0]];
+          return { current_uid: uids[0] || uid, by_uid: by };
+        };
+        return Promise.resolve({
+          ok: true, generated_at: now, today: '2026-12-25', elapsed_ms: 25,
+          apps: {
+            'workbuddy-intl': group('workbuddy-intl', 'mock-ai-uid', (u) => (u === 'mock-ai-uid-2' ? mkAi(12.3, 10.0, 2.3, 20, 8, false) : mkAi(0, 52.15, 52.15, 100, 100, true))),
+            'workbuddy': group('workbuddy', 'mock-cn-uid', mkCn),
+          },
+        });
+      }
       if (cmd === 'set_settings') {
         const p = args.patch || {};
         for (const [sec, vals] of Object.entries(p)) {
           DATA.settings[sec] = { ...(DATA.settings[sec] || {}), ...vals };
         }
         return Promise.resolve(JSON.parse(JSON.stringify(DATA.settings)));
+      }
+      if (cmd === 'task_card') {
+        DATA.card_status ||= {running:false};
+        if (['show','close'].includes(args.op)) DATA.card_status.running = args.op === 'show';
+        return Promise.resolve({...DATA.card_status});
       }
       if (cmd === 'set_autostart') {
         DATA.settings.general.autostart = args.enable;
