@@ -4445,10 +4445,7 @@ QUOTA = {
                 "~/.office-raccoon/agent/config/auth.json", "Bearer <access_token>",
                 "已打通并实测（2026-11-05）：登录态明文 ~/.office-raccoon/agent/config/auth.json"
                 "（access_token 为 HS256 JWT，sub=pu-…）；GET /points/v1/balance 给"
-                "available_points 与 daily/reward/topup/monthly 分档，/points/v1/bills 给逐笔发放与"
-                "expire_at，/auth/v1/user_info 给昵称+手机号，/auth/v1/entitlement_info 给 Free/Pro。"
-                "每日 300；当天登录过桌面客户端的那笔有效期 7 天（实测 11-05→11-11），"
-                "签到＝带桌面头 POST /office/v3/setting_info（照 Magpie 的 raccoon 插件）"),
+                "available_points 与四档余额，结合签到回执、订单和历史台账按到期顺序扣减。"),
 }
 
 
@@ -6594,6 +6591,71 @@ def _minimax_access(profile=None, live=True):
         return token, str(auth_path), refreshed
 
 
+def _minimax_matrix(token, uid, path, payload):
+    """MiniMax matrix 只读接口（与客户端 SubscriptionQuotaTransport 同签名算法）。"""
+    now = int(time.time() * 1000)
+    qs = urlencode({
+        "device_platform": "web", "biz_id": "3", "app_id": "3001", "version_code": "22201",
+        "unix": str(now), "timezone_offset": str(int(-time.timezone)),
+        "sys_language": "zh", "lang": "zh", "device_id": "0", "user_id": uid or "0",
+        "client": "desktop", "region": "cn", "is_desktop": "1",
+    })
+    search = "?" + qs
+    body = json.dumps(payload)
+    second = now // 1000
+    pathq = quote(path + search, safe="-_.!~*'()")
+    yy = hashlib.md5(f"{pathq}_{body}{hashlib.md5(str(now).encode()).hexdigest()}ooui".encode()).hexdigest()
+    sig = hashlib.md5(f"{second}I*7Cf%WZ#S&%1RlZJ&C2{body}".encode()).hexdigest()
+    headers = {
+        "Accept": "application/json", "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}", "yy": yy,
+        "x-timestamp": str(second), "x-signature": sig,
+        "Origin": "https://agent.minimax.cn", "Referer": "https://agent.minimax.cn/",
+        "User-Agent": "MiniMaxAgent",
+    }
+    req = UrlRequest("https://agent.minimax.cn" + path + search, data=body.encode(),
+                     headers=headers, method="POST")
+    with direct_open(req, timeout=10) as r:
+        if r.status != 200:
+            return None
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+_MINIMAX_PLAN_NAMES = {"mplan": "M Plan", "token_plan": "Token Plan", "agent_plan": "Agent Plan"}
+
+
+def _minimax_plan_name(token, uid):
+    """订阅类型：subscription_type=none/无 token plan → Free；有档位 token_plan_tier 用它；
+    其余按 mplan/token_plan/agent_plan 给可读名。读不到就留空，不编。"""
+    try:
+        info = _minimax_matrix(token, uid, "/matrix/api/v1/user/get_user_extra_info", {}) or {}
+        data = info.get("data") if isinstance(info.get("data"), dict) else info
+        ws = next((w for w in (data.get("workspaces") or [])
+                   if isinstance(w, dict) and w.get("workspace_type") == 0), None) or {}
+        mem = _minimax_matrix(token, uid, "/matrix/api/v1/commerce/get_membership_info",
+                              {"workspace_id": ws.get("workspace_id", 0)}) or {}
+        m = mem.get("data") if isinstance(mem.get("data"), dict) else mem
+
+        def pick(key):
+            v = m.get(key) if isinstance(m, dict) else None
+            if v in (None, ""):
+                v = ws.get(key)
+            return v
+
+        sub_type = str(pick("subscription_type") or "").strip().lower()
+        tier = str(pick("token_plan_tier") or "").strip()
+        has_plan = pick("has_token_plan")
+        if tier:
+            return tier
+        if sub_type in ("", "none") and has_plan is not True:
+            return "Free"
+        if sub_type in ("", "none"):
+            return ""
+        return _MINIMAX_PLAN_NAMES.get(sub_type, sub_type)
+    except Exception:       # noqa: BLE001
+        return ""
+
+
 def minimax_credit(profile=None, live=True):
     """读 MiniMax Code 的 Token 计划积分。返回与 qoder_credit 同形的结构。
 
@@ -6700,8 +6762,10 @@ def minimax_credit(profile=None, live=True):
     gtot = sum(g["total"] for g in groups)
     used = sum(g["used"] for g in groups)
     exps = [g["expiresAt"] for g in groups if g["expiresAt"]]
+    plan_name = _minimax_plan_name(token, uid)
     shaped = {
         "userId": uid, "userType": "MiniMax 积分" if packs else "免费",
+        "subscriptionPackageName": plan_name,
         "expiresAt": min(exps, default=0),
         "isQuotaExceeded": bool(packs) and remain <= 0,
         "totalUsagePercentage": (used / gtot) if gtot else 0,
@@ -7088,9 +7152,20 @@ def _trae_shape(d, who, expires_at, host, auth_from):
     seat = _trae_seat_group(host, d.get("_token") or "", str(user_id))
     if seat:
         groups.append(seat)
+    # 订阅类型：企业版登录态 claims 带 saas_product_type_name（团队版 / 旗舰版）；
+    # 个人号 loginScope=trae、没有租户，按官网定价页叫「免费 Free」。
+    saas_name = str((who or {}).get("saas_product_type_name") or "").strip()
+    login_scope = str((who or {}).get("loginScope") or "").strip()
+    if saas_name:
+        plan_name = saas_name
+    elif who and not (who or {}).get("tenant_id") and login_scope == "trae":
+        plan_name = "免费 Free"
+    else:
+        plan_name = ""
     return {
         "userId": str(user_id),
         "userType": "credits" if d.get("is_credits_billing") else "Free",
+        "subscriptionPackageName": plan_name,
         "isQuotaExceeded": consumed >= total if total else False,
         "totalUsagePercentage": (consumed / total) if total else 0,
         "expiresAt": _trae_pack_expiry(d),
@@ -7554,6 +7629,38 @@ def _zcode_decrypt(blob, key, root=None):
     return AESGCM(key).decrypt(iv, ct + tag, None).decode("utf-8")
 
 
+def _zcode_account_identity(store):
+    """从已解密的凭据 store 里取账号身份，返回 (who, identifier)。
+
+    按 oauth:active_provider 读对应厂商的 user_info：z.ai 登录的资料在
+    oauth:zai:user_info，不在 bigmodel 那把 key 下。写死 bigmodel 时 z.ai 账号
+    全都读空，名字就兜底成字面量 "ZCode"，台账于是把不同账号的包全记到这一个
+    假账号名下、过期补回时互相串账（2026-12-21 用户报「Synthetic Alpha 的额度出现在
+    Synthetic Beta 的明细里」）。名字链与 zcode-auth.py 的 identity() 保持一致，
+    台账名才能和账号卡的 quota_account 对上；实在读不到就留空，让 cmd_quota
+    落到 email/userId 兜底——绝不兜底成一个像真账号名的字符串。
+
+    不带 email 字段：cmd_quota 见到 email 会给账号名追加「〈email〉」后缀，
+    而账号卡的 quota_account（zcode-auth.py 的 identity）没有后缀——台账键
+    必须和卡名逐字一致，补回/收养才认得出是同一笔。
+    """
+    provider = str(store.get("oauth:active_provider") or "").strip()
+    if provider not in ("bigmodel", "zai"):
+        provider = "bigmodel"   # 旧登录没有 active_provider 字段：按旧 key 位置找
+    info = {}
+    try:
+        info = json.loads(store.get("oauth:%s:user_info" % provider) or "{}")
+    except Exception:           # noqa: BLE001
+        pass
+    identifier = email = name = ""
+    if isinstance(info, dict):
+        identifier = str(info.get("id") or info.get("user_id") or "").strip()
+        email = str(info.get("email") or "").strip()
+        name = str(info.get("displayName") or info.get("name") or info.get("username")
+                   or email or identifier).strip()
+    return {"name": name, "accountId": identifier}, identifier
+
+
 def zcode_credit(profile=None, live=True):
     """读 ZCode（智谱）编程套餐余额。返回与 qoder_credit 同形的结构。
 
@@ -7634,13 +7741,9 @@ def zcode_credit(profile=None, live=True):
                             else b.get("available_units")),
               "unit": b.get("unit_type") or "token",
               "expiresAt": int(b.get("expires_at") or 0) * 1000} for b in balances]
-    info = {}
-    try:
-        info = json.loads(store.get("oauth:bigmodel:user_info") or "{}")
-    except Exception:           # noqa: BLE001
-        pass
+    who, zcode_uid = _zcode_account_identity(store)
     shaped = {
-        "userId": str(info.get("id") or ""),
+        "userId": zcode_uid,
         "userType": " / ".join(p.get("name") or "" for p in active)
                     or (plans[0].get("name") if plans else "无套餐"),
         "expiresAt": (exps[0] * 1000) if exps else 0,
@@ -7653,8 +7756,6 @@ def zcode_credit(profile=None, live=True):
         "dedicatedResourcePackages": packs,
         "raw": data,
     }
-    who = {"name": info.get("displayName") or info.get("username") or "ZCode",
-           "accountId": str(info.get("id") or "")}
     return {"data": shaped, "who": who, "source": "server",
             "auth_from": auth_from, "auth_kind": kind}
 
@@ -7667,23 +7768,27 @@ def zcode_credit(profile=None, live=True):
 #   ⚠ 同目录 auth.dat 是 v1 旧壳，实测里面 token 是 "placeholder-…" 占位串，
 #     必须优先 auth-v2.dat 且只认 eyJ 开头的真 JWT——拿占位符去撞接口必然 401。
 #   额度（实测 2026-10-11，网关只认 Authorization: Bearer）：
-#     GET /api/v1/adapter/user/account-context?include=user,plan,quota,…  → quota.remaining
-#     GET /api/v1/adapter/user/wallets?page_size=100                     → 逐笔 valid_to
-#   daily/monthly/longterm 三档互不相交，实测求和正好等于 quota.remaining，
-#   所以三档各成一档输出、不再另列汇总数（否则 credit_buckets 会把同一笔钱算两遍）。
+#     GET /api/v1/adapter/user/account-context?include=user,plan,quota,…  → quota.remaining（含冻结冻结额）
+#     GET /api/v1/adapter/user/wallets?page_size=100                     → 三档 total_balance（只有汇总，没有逐包来源）
 #   ⚠ 只拿 access token 发 GET；绝不用 refreshToken（ory_rt_…）换票，换一次旧的即作废。
+#
+#   逐包明细（2026-12-21 实测，官网「我的积分」页的数据源，同一个 JWT 直接可用；网关域上 404，只有 qwenwork.cn 有）：
+#     GET https://qwenwork.cn/user/v2/wallets?lifecycle=active|upcoming|expired&limit=20[&cursor=]
+#         → items[{credit_name, period_type, source, balance(字符串), valid_from, valid_to}]
+#     GET https://qwenwork.cn/user/v2/wallet-source-labels → {source: 中文名}
+#     GET /user/v2/billings?amount_sign=positive|negative&source=all&day=YYYY-MM-DD
+#   钱包只有余额。默认账单只覆盖近期，按北京时间查询发放日和结算日才能对齐历史包。
+#   lifecycle=expired 含两类：真过期（欢迎奖励/每日奖励），以及余额已用光的包（valid_to 还在未来也算「已失效」）。
+#   显示名规则照官网：source-labels 表 → marketing:* 前缀 → credit_name==trial_credits 赠送积分 → 其他积分。
+#   旧版把三档 total_balance 当单包、再拿套餐页写死的「每月 100」当分母，逐包额度自然是错的（用户 2026-12-21 报）。
 # ---------------------------------------------------------------------------
 QWENWORK_API = "https://gateway.qwenwork.cn"
+QWENWORK_WEB = "https://qwenwork.cn"
 QWENWORK_CONTEXT = ("/api/v1/adapter/user/account-context"
                     "?include=user,plan,quota,page,data_sharing")
 QWENWORK_WALLETS = "/api/v1/adapter/user/wallets?page_size=100"
-
-# 套餐每期的积分额度（pid → 额度）。服务端只给余额，这是唯一的分母来源。
-# 依据：官方套餐页「个人免费版：每月 100 积分」（本机实测余额 97.4742 = 用掉 2.53）。
-# 套餐档位变了就在这里加一行；查不到的套餐不给分母，界面照实说"官方没给总额"。
-QWENWORK_PLAN_CREDITS = {
-    "subscription-cn-free": 100.0,
-}
+QWENWORK_V2_WALLETS = "/user/v2/wallets"
+QWENWORK_V2_LABELS = "/user/v2/wallet-source-labels"
 
 
 def _qwenwork_dirs(profile=None):
@@ -7735,8 +7840,8 @@ def _qwenwork_login(d):
     return None, last
 
 
-def _qwenwork_get(path, token, timeout=15):
-    req = UrlRequest(QWENWORK_API + path, headers={
+def _qwenwork_get(path, token, timeout=15, base=None):
+    req = UrlRequest((base or QWENWORK_API) + path, headers={
         "Accept": "application/json", "Authorization": f"Bearer {token}",
         "User-Agent": "agenthub"})
     try:
@@ -7760,6 +7865,153 @@ def _qwenwork_get(path, token, timeout=15):
     if isinstance(d, dict) and d.get("code") not in (None, "ok", 0):
         return None, f"服务端返回异常：{str(d)[:160]}"
     return (d.get("data") if isinstance(d, dict) and "data" in d else d), None
+
+
+def _qwenwork_label(w, labels):
+    """逐包显示名，照官网「我的积分」的规则：source 标签表 → marketing 前缀 → credit_name。"""
+    src = str(w.get("source") or "")
+    lab = labels.get(src) if isinstance(labels, dict) else None
+    if isinstance(lab, str) and lab.strip():
+        return lab.strip()
+    fallback = {"monthly_gift": "每月奖励", "daily_refresh": "每日奖励",
+                "user_registration": "欢迎奖励", "campaign_260803": "限时活动赠送"}
+    if src in fallback:
+        return fallback[src]
+    if src.startswith("marketing:referral-bonus-"):
+        return "邀请奖励积分"
+    if src.startswith("marketing:shop-bonus-"):
+        return "绑店奖励积分"
+    if src.startswith("marketing:task-center-bonus-"):
+        return "任务中心积分"
+    if w.get("credit_name") == "trial_credits":
+        return "赠送积分"
+    return "其他积分"
+
+
+def _qwenwork_v2_wallets(tok):
+    """官网「我的积分」的逐包明细（active / upcoming / expired，cursor 翻页）。返回 (items, err)。"""
+    items = []
+    for lc in ("active", "upcoming", "expired"):
+        cursor = ""
+        for _ in range(20):
+            path = f"{QWENWORK_V2_WALLETS}?lifecycle={lc}&limit=20"
+            if cursor:
+                path += f"&cursor={quote(cursor, safe='')}"
+            d, err = _qwenwork_get(path, tok, base=QWENWORK_WEB)
+            if d is None:
+                return None, err
+            items += [dict(w, lifecycle=lc) for w in (d.get("items") or []) if isinstance(w, dict)]
+            cursor = str(d.get("next_cursor") or "")
+            if not d.get("has_more") or not cursor:
+                break
+    return items, ""
+
+
+def _qwenwork_bills(tok, sign, day, deadline):
+    """只提取发放和过期流水。分页不完整时返回 None，区别于确实没有过期扣款。"""
+    query = f"amount_sign={sign}&source=all&day={day}"
+    rows = []
+    for _ in range(20):
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            return None
+        data, _err = _qwenwork_get("/user/v2/billings?" + query, tok,
+                                  timeout=min(5, budget), base=QWENWORK_WEB)
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            return None
+        for row in data["items"]:
+            if not isinstance(row, dict):
+                return None
+            if sign == "negative" and row.get("type") != "过期":
+                continue
+            title = row.get("detail")
+            amount = _f(row.get("amount"))
+            at = _iso_ms(row.get("created_at"))
+            if not at or not isinstance(title, dict) or not 0 < abs(amount) < float("inf"):
+                return None
+            if (amount > 0) == (sign == "positive"):
+                rows.append((at, title.get("title"), abs(amount)))
+        if data.get("has_more") is False:
+            return rows
+        cursor = data.get("next_cursor")
+        if not cursor:
+            return None
+        # 续页只传 cursor，不能再传首页的筛选条件。
+        query = "cursor=" + quote(str(cursor), safe="")
+    return None
+
+
+def _qwenwork_reconcile(tok, wallets, items):
+    """按发放日、标题和时间一一对应。过期扣款不能计作消费。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def day(ms):
+        return dt.datetime.fromtimestamp(ms / 1000, dt.timezone(dt.timedelta(hours=8))).date()
+
+    # 同一天只查一次。先查仍在效期内的包，限制历史查询总耗时。
+    grants, expirations = {}, {}
+    for i, (w, it) in enumerate(zip(wallets, items)):
+        start, end = _iso_ms(w.get("valid_from")), _iso_ms(w.get("valid_to"))
+        if start and w.get("lifecycle") != "upcoming":
+            grants.setdefault(("positive", day(start)), []).append((i, start))
+        if it["expired"] and end:
+            if it["left"] is not None and it["left"] > 0:
+                it["voided"] = it["left"]
+            elif it["left"] == 0:
+                # 月奖可记在 23:59:59，日奖可记在次日 00:00:00。按秒精度跨日查。
+                expirations[i] = (end, {("negative", day(end + delta)) for delta in (-2000, 2000)})
+
+    deadline = time.monotonic() + 12
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        keys = dict.fromkeys(grants)
+        for _, days in expirations.values():
+            keys.update(dict.fromkeys(days))
+        jobs = {key: pool.submit(_qwenwork_bills, tok, *key, deadline) for key in keys}
+        for key, group in grants.items():
+            rows = jobs[key].result() or []
+            candidates = {}
+            for i, start in group:
+                src = str(wallets[i].get("source") or "")
+                # 营销任务记录可能晚几十秒。限时活动从零点生效，领取可在当晚。
+                candidates[i] = [j for j, (at, title, _) in enumerate(rows)
+                                 if (title == items[i]["label"] or
+                                     (src.startswith("marketing:") and title == "积分发放"))
+                                 and (abs(at - start) <= 90000 or src.startswith("campaign_"))]
+            for i, hits in candidates.items():
+                if len(hits) != 1 or any(hits[0] in js for k, js in candidates.items() if k != i):
+                    continue
+                at, _, total = rows[hits[0]]
+                it = items[i]
+                if it["left"] is not None and 0 <= it["left"] <= total:
+                    it.update(total=total, granted_on=dt_text_full(at), granted_src="vendor")
+
+        titles = {"monthly_credits": "每月积分过期", "daily_credits": "每日积分过期",
+                  "longterm_credits": "长期积分过期"}
+        for i, (end, days) in expirations.items():
+            results = [jobs[key].result() for key in days]
+            if any(rows is None for rows in results):
+                continue
+            period = wallets[i].get("period_type")
+            # 同一时刻可有日奖和月奖；同类型多包同时到期时不摊派合并扣款。
+            nearby = [(title, amount) for rows in results for at, title, amount in rows
+                      if abs(at - end) <= 2000]
+            hits = [v for title, v in nearby if title == titles.get(period)]
+            if period not in titles or any(title not in titles.values() for title, _ in nearby):
+                continue
+            if len(hits) > 1 or (hits and sum(
+                    w.get("period_type") == period and abs(_iso_ms(w.get("valid_to")) - end) <= 2000
+                    for w in wallets) > 1):
+                continue
+            it = items[i]
+            voided = hits[0] if hits else 0.0
+            if it["total"] is None or voided <= it["total"]:
+                it["voided"] = voided
+
+    for it in items:
+        # 非零过期余额与过期扣款描述的是同一笔未用额，不能相加。
+        unused = it.get("voided") if it["expired"] else it["left"]
+        if it["total"] is not None and unused is not None:
+            it["used"] = round(it["total"] - unused, 6)
 
 
 def qwenwork_credit(profile=None, live=True):
@@ -7791,55 +8043,84 @@ def qwenwork_credit(profile=None, live=True):
     if ctx is None and wal is None:
         return {"error": f"千问办公服务端读不到：{e1 or e2}",
                 "auth_from": auth_from, "auth_kind": kind}
+    partial = ctx is None or wal is None
     ctx, wal = ctx or {}, wal or {}
     user, plan, quota = ctx.get("user") or {}, ctx.get("plan") or {}, ctx.get("quota") or {}
-    ws = [w for w in ((wal.get("active_wallets") or {}).get("wallets") or []) if isinstance(w, dict)]
-
-    def tier(k):
-        return _f((wal.get(k) or {}).get("total_balance"))
-
-    # 套餐每期额度：千问办公的服务端只给「当前余额」（quota.total / used 实测是 null），
-    # 钱包接口也只回当期的 balance，回不到"这一期发过多少"。官方套餐页写死的每期额度
-    # 就是唯一的分母——「个人免费版 每月 100 积分」，余额 97.47 就是已用 2.53。
-    # 没在表里的套餐一律不给分母（宁可说"没给总额"，也不编一个数）。
-    plan_credits = QWENWORK_PLAN_CREDITS.get(str(plan.get("pid") or ""), 0.0)
-
-    daily, monthly, longterm = tier("daily_credits"), tier("monthly_credits"), tier("longterm_credits")
     now_ms = int(time.time() * 1000)
-    dated = sorted(w["ms"] for w in
-                   [dict(x, ms=_iso_ms(x.get("valid_to"))) for x in ws]
-                   if w.get("ms") and w["ms"] > now_ms and _f(w.get("balance")) > 0)
 
-    def pack(name, amount, scope):
-        """一档钱包。到期时间优先取"金额正好等于这一档"的那笔钱包，取不到就按
-        最早到期算（宁早不晚，临期提醒才不会漏）。
+    # 逐包余额和账单的发放额来自不同接口。
+    v2w, e3 = _qwenwork_v2_wallets(tok)
+    labels, _e4 = _qwenwork_get(QWENWORK_V2_LABELS, tok, base=QWENWORK_WEB)
+    labels = labels if isinstance(labels, dict) else {}
 
-        套餐积分这一档有已知的每期额度（plan_credits）时，用「每期额度」当分母、
-        余额当剩余：界面才会写「已用 2.53 / 100」而不是「已用 0 / 97.47」。
+    total = None
+    if v2w is not None:
+        items = []
+        for w in v2w:
+            vf, vt = _iso_ms(w.get("valid_from")), _iso_ms(w.get("valid_to"))
+            lc = w.get("lifecycle") or "active"
+            try:
+                balance = float(w.get("balance"))
+                if not 0 <= balance < float("inf"):
+                    balance = None
+            except (TypeError, ValueError):
+                balance = None
+            spent = lc == "expired" and vt > now_ms and balance == 0
+            items.append({
+                "label": _qwenwork_label(w, labels),
+                "total": None, "used": None, "left": None if lc == "upcoming" else balance, "unit": "积分",
+                "expires_on": dt_text(vt) if vt else EXPIRY_UNKNOWN,
+                # valid_from 是厂商给的有效期起（≈ 到账/生效时刻），标「生效」不标「到账」
+                "granted_on": dt_text_full(vf) if vf else "",
+                "granted_src": "effective" if vf else "",
+                # 稳定身份：source + valid_from（monthly_gift 等同名来源靠 valid_from 区分月份）
+                "resource_id": f"qv2:{w.get('source') or ''}@{w.get('valid_from') or ''}",
+                "expired": (lc == "expired" and not spent) or (bool(vt) and vt <= now_ms),
+                "detail": "已用完" if spent else "待生效" if lc == "upcoming" else "",
+            })
+        _qwenwork_reconcile(tok, v2w, items)
+        live = [i for i in items if not i["expired"] and i["detail"] != "待生效"]
+        left = round(sum(_f(i["left"]) for i in live), 6)
+        complete = bool(live) and all(i["used"] is not None for i in live)
+        total = round(sum(i["total"] for i in live), 6) if complete else None
+        dated = sorted(_iso_ms(x.get("valid_to")) for x in v2w
+                       if x.get("lifecycle") == "active" and _f(x.get("balance")) > 0
+                       and _iso_ms(x.get("valid_to")) > now_ms)
+        groups = [{
+            "name": "积分", "total": total, "used": round(total - left, 6) if complete else None,
+            "remaining": left, "unit": "积分", "used_known": complete,
+            "scope": "", "expiresAt": dated[0] if dated else 0,
+            "detail": "总额按发放流水核对，进度条表示已用比例。过期作废不计入已用。",
+            "items": items,
+        }] if items else []
+    else:
+        # 兜底：v2 逐包读不到时退回 v1 三档汇总（只有余额，分母缺失就不给，绝不编 100）
+        ws = [w for w in ((wal.get("active_wallets") or {}).get("wallets") or []) if isinstance(w, dict)]
 
-        每一档都带一条逐笔明细：只有带了 items，台账才记得住"这一档哪天到期、
-        到期时还剩多少"。千问办公的每日赠送次日就作废，没这一条的话过期之后
-        连"曾经发过"都查不到（服务端只回当期钱包，没有历史接口）。
-        """
-        hit = next((w for w in ws
-                    if abs(_f(w.get("balance")) - amount) < 1e-6 and _iso_ms(w.get("valid_to"))), None)
-        total, used = amount, 0
-        if name == "套餐积分" and plan_credits > 0:
-            total = max(plan_credits, amount)
-            used = round(max(0.0, total - amount), 4)
-        exp_ms = _iso_ms(hit.get("valid_to")) if hit else (dated[0] if dated else 0)
-        return {"name": name, "total": total, "used": used, "remaining": amount, "unit": "积分",
-                "scope": scope, "expiresAt": exp_ms,
-                "items": [{"label": name, "total": total, "used": used, "left": amount,
-                           "unit": "积分", "expires_on": exp_text(exp_ms) if exp_ms else EXPIRY_UNKNOWN,
-                           "detail": ""}]}
+        def tier(k):
+            return _f((wal.get(k) or {}).get("total_balance"))
 
-    groups = [pack(n, v, s) for n, v, s in (
-        ("每日赠送积分", daily, "每天登录赠送，通常次日作废"),
-        ("套餐积分", monthly, "按套餐月度发放"),
-        ("长期积分", longterm, "长期有效钱包"))]
-    groups = [g for g in groups if g["total"] > 0]
-    left = _f(quota.get("remaining")) or (daily + monthly + longterm)
+        dated = sorted(w["ms"] for w in
+                       [dict(x, ms=_iso_ms(x.get("valid_to"))) for x in ws]
+                       if w.get("ms") and w["ms"] > now_ms and _f(w.get("balance")) > 0)
+
+        def pack(name, amount, scope):
+            hit = next((w for w in ws
+                        if abs(_f(w.get("balance")) - amount) < 1e-6 and _iso_ms(w.get("valid_to"))), None)
+            exp_ms = _iso_ms(hit.get("valid_to")) if hit else (dated[0] if dated else 0)
+            return {"name": name, "total": None, "used": None, "remaining": amount, "unit": "积分",
+                    "scope": scope, "expiresAt": exp_ms, "used_known": False,
+                    "items": [{"label": name, "total": None, "used": None, "left": amount,
+                               "unit": "积分", "expires_on": exp_text(exp_ms) if exp_ms else EXPIRY_UNKNOWN,
+                               "detail": ""}]}
+
+        groups = [pack(n, v, s) for n, v, s in (
+            ("每日赠送积分", tier("daily_credits"), "每天登录赠送，通常次日作废"),
+            ("套餐积分", tier("monthly_credits"), "按套餐月度发放"),
+            ("长期积分", tier("longterm_credits"), "长期有效钱包"))]
+        groups = [g for g in groups if g["remaining"] > 0]
+        left = _f(quota.get("remaining")) or sum(g["remaining"] for g in groups)
+
     plan_name = plan.get("name") or user.get("planName") or ""
     shaped = {
         "userId": str(user.get("id") or ""),
@@ -7849,20 +8130,22 @@ def qwenwork_credit(profile=None, live=True):
         "expiresAt": dated[0] if dated else 0,
         "isQuotaExceeded": bool(quota.get("exceeded")) if quota.get("exceeded") is not None
                            else left <= 0,
-        # 千问办公不返回累计已用（quota.total/used 实测为 null），所以不编数、也不给分母
-        "totalUsagePercentage": 0,
-        "vendorGroups": groups or [{"name": "积分", "total": left, "used": None,
-                                    "remaining": left, "unit": "积分",
+        "totalUsagePercentage": round(100 * (total - left) / total, 4) if total else 0,
+        "vendorGroups": groups or [{"name": "积分", "total": None, "used": None,
+                                    "remaining": left, "unit": "积分", "used_known": False,
                                     "expiresAt": dated[0] if dated else 0, "items": []}],
-        "raw": {"quota": quota, "wallets": wal},
+        "raw": {"quota": quota, "wallets": wal, "v2": v2w or []},
     }
     who = {"name": user.get("name") or user.get("username") or "千问办公",
            "email": user.get("email") or "", "userId": str(user.get("id") or ""),
            "plan": plan_name}
     out = {"data": shaped, "who": who, "source": "server",
            "auth_from": auth_from, "auth_kind": kind}
-    if ctx is None or wal is None:
+    if partial:
         out["live_error"] = "；".join(x for x in (e1, e2) if x)
+        out["source"] = "partial"
+    elif v2w is None:
+        out["live_error"] = f"逐包明细读不到（{e3}），这是三档汇总数"
         out["source"] = "partial"
     return out
 
@@ -8667,11 +8950,7 @@ def coze_credit(profile=None, live=True):
 # 登录态是**明文 JSON**：access_token 是 HS256 JWT（iss=xiaohuanxiong.com/iam，
 #   sub=pu-… 就是平台用户 id），另有 refresh_token / office_identity(personal|enterprise)
 #   / office_org_name / office_org_role。
-# 认名字靠桌面端自己那句 GET https://xiaohuanxiong.com/api/iam/v1/account（Bearer），
-#   返回 data.user.name / phone（服务端已打码）/ platform_user_id；连不上就退回 JWT 的
-#   sub 尾巴，绝不把账号读成空串（空账号在驾驶舱里会被当成"没存过登录态"）。
-# 额度：桌面端没有积分/会员接口（积分只在官网 xiaohuanxiong.com 看），照 Coze/MiMo 的
-#   规矩只出账号，left/total 一律 None，绝不拿 0 冒充余额。
+# 只查询分档余额、账号信息、会员状态、签到回执和订单，不代领。
 # ---------------------------------------------------------------------------
 RACCOON_MAIN = "https://xiaohuanxiong.com"
 # 桌面端自己带的那两个头：签到（office/v3/setting_info）与桌面端登录奖励只认它们。
@@ -8688,29 +8967,14 @@ RACCOON_POOLS = [("daily_points", "每日积分", "daily_grant"),
                  ("reward_points", "活动奖励", "reward_grant"),
                  ("topup_points", "充值积分", "topup_grant"),
                  ("monthly_points", "月度积分", "monthly_grant")]
-# 活动奖励（新人礼包 / 邀请奖励 / 桌面端·移动端登录礼包 / 补偿积分）的有效期口径：
-# 官网《任务及奖励》和 2026-11-18 的「服务异常补偿说明」都写「自到账起 1 年内有效」，
-# 但流水里这几笔**不给 expire_at**（2026-11-18 实测 9 笔 reward_grant 全是 None）。
-# 所以按到账时刻 +1 年推一个到期日摆进明细——不然只能一笔一笔手填，而手填的键是
-# 「档名:笔名」，同名的那几笔（4 笔「邀请奖励」）会互相覆盖，改一笔全改。
-RACCOON_REWARD_VALID_YEARS = 1
-
-
-def _raccoon_reward_exp_ms(it):
-    """活动奖励的推算到期时刻（毫秒）：到账时刻 +1 年；解析不了返回 0。
-
-    闰日（2/29）没有次年同日，退到 3/1：宁可早一天作废，也别把 3/1 写成 2/29。
-    """
-    s = str(it.get("created_at") or "")[:19].replace("T", " ")
-    try:
-        t = dt.datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
-    except ValueError:
-        return 0
-    try:
-        t = t.replace(year=t.year + RACCOON_REWARD_VALID_YEARS)
-    except ValueError:
-        t = t.replace(year=t.year + RACCOON_REWARD_VALID_YEARS, month=3, day=1)
-    return int(t.timestamp() * 1000)
+# **消耗扣减顺序**（biz_type → 优先级，数字小的先扣）。
+# 官方积分明细页原文（2026-12-26 老师截图）：
+#   「消耗顺序：每日额度 → 每月额度 → 奖励积分 → 加油包（同类内按到期日/入账时间排序）」
+# ⚠ 顺序**与 RACCOON_POOLS 的显示顺序不同**（显示是每日/活动/充值/月度），别拿它当扣减顺序用。
+# 早先 `_raccoon_rebuild` 只按到期时间排（纯 FEFO），漏了「类别优先」这一层：现在恰好没出错
+# （每日积分到期永远早于活动奖励），但规则是错的——哪天活动奖励先到期就扣错包。
+_RACCOON_SPEND_ORDER = {"daily_grant": 0, "monthly_grant": 1,
+                        "reward_grant": 2, "topup_grant": 3}
 
 
 def _raccoon_dirs(profile=None):
@@ -8765,18 +9029,30 @@ def _raccoon_auth(profile=None):
 
 
 def _raccoon_req(path, token, method="GET", body=None, timeout=15, extra_headers=None):
-    """统一走 _ci_req（它处理代理绕过 / TLS 1.2 回退 / 4xx 正文）。成功返回 data。"""
+    allowed = {"/api/web/points/v1/balance", "/api/web/auth/v1/user_info",
+               "/api/web/auth/v1/entitlement_info", "/api/web/office/v3/setting_info",
+               "/api/web/order/v1/orders"}
+    if method != "GET" or body is not None or path.split("?")[0] not in allowed:
+        raise ValueError("小浣熊仅允许指定的只读请求")
     headers = {"Accept": "application/json", "Authorization": "Bearer " + token,
                "User-Agent": CHECKIN_UA, **RACCOON_DESKTOP_HEADERS}
     if extra_headers:
         headers.update(extra_headers)
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-    d, e = _ci_req(RACCOON_MAIN + path, headers,
-                   {} if body is None and method == "POST" else body,
-                   timeout=timeout, tag="raccoon " + path.split("?")[0])
-    if d is None:
-        return None, e
+    # 不跟随跳转（包括同站跳转），不重试，避免一次采样间接访问白名单之外的地址。
+    from urllib.request import HTTPRedirectHandler
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    try:
+        opener = build_opener(ProxyHandler({}), NoRedirect())
+        with opener.open(UrlRequest(RACCOON_MAIN + path, headers=headers), timeout=timeout) as resp:
+            d = json.load(resp)
+    except HTTPError as exc:
+        return None, f"HTTP {exc.code}"
+    except (ValueError, OSError, URLError):
+        return None, "连接或响应异常"
+    if not isinstance(d, dict):
+        return None, "响应格式异常"
     code = d.get("code")
     if isinstance(code, (int, float)) and int(code) != 0:
         return None, f"服务端回 code={code}（{d.get('message') or '无 message'}）"
@@ -8815,333 +9091,414 @@ def raccoon_identity(profile=None):
     return token, f, raw, claims, uid
 
 
-def raccoon_credit(profile=None, live=True):
-    """积分余额 + 逐笔未过期发放。接口照 Magpie 的 raccoon 插件实测：
-      GET  /api/web/points/v1/balance                     available_points 与分档余额
-      GET  /api/web/points/v2/bills?cursor=…              全量流水（发放/消耗/到期清零）
-      GET  /api/web/auth/v1/user_info                    昵称 / 手机号 / 数字 id
-      GET  /api/web/auth/v1/entitlement_info             office.pro_enable 与套餐类型（Free/Pro）
+# 小浣熊账本。原 quota-ledger.json 仅用于首次导入，不回填计算或校正结果。
+# 每次余额快照、分档变动、人工修改在同一事务中提交。身份只取这次登录的用户 ID。
+_RACCOON_TZ = dt.timezone(dt.timedelta(hours=8))
+_RACCOON_KEYS = {label: key for key, label, _ in sorted(
+    RACCOON_POOLS, key=lambda x: _RACCOON_SPEND_ORDER[x[2]])}
 
-    ⚠ 档位的 total/remaining 一律照厂商口径（balance 里那个分档余额）：
-    官网「积分构成」那一栏的「每日额度 1878」就是 balance.daily_points（**当前剩余**），
-    不是这一档历次发放的累加。两套口径混用会让「已用」变成假数、合计对不上官网
-    （2026-11-12 全面审查：`14000 + 2100 − 41 ≠ 15878` 就是这么来的）。
-    """
+
+def _rc_date(value, *, end=False):
+    text = str(value or "").strip()
+    if len(text) == 10:
+        text += " 23:59:59" if end else " 00:00:00"
+    elif len(text) == 16:
+        text += ":59" if end else ":00"
+    stamp = dt.datetime.fromisoformat(text)
+    if stamp.tzinfo:
+        stamp = stamp.astimezone(_RACCOON_TZ).replace(tzinfo=None)
+    return stamp.isoformat(" ", timespec="seconds")
+
+
+def _rc_points(value):
+    if isinstance(value, bool) or not re.fullmatch(r"\d{1,12}(?:\.0+)?", str(value)):
+        raise ValueError("积分必须为非负整数")
+    return int(str(value).split(".")[0])
+
+
+def _rc_import(account):
+    path = _quota_ledger_path()
+    if not path.exists():
+        return []
+    rows = json.loads(path.read_text(encoding="utf-8-sig"))["packs"]
+    latest = {}
+    for rec in rows.values():
+        group = rec.get("group")
+        if (rec.get("product") != "raccoon" or rec.get("account") != account
+                or group not in _RACCOON_KEYS):
+            continue
+        if rec.get("expires_on") in (None, "", EXPIRY_UNKNOWN, "无限期", "—") and rec.get("label") == group:
+            continue  # 旧版整档汇总占位
+        try:
+            when = _rc_date(rec.get("granted_on"))
+            end = _rc_date(rec.get("expires_on"), end=True)
+            amount = _rc_points(rec.get("total"))
+            used = _rc_points(rec.get("used") if rec.get("used") is not None
+                              else amount - _rc_points(rec.get("left")))
+        except (ValueError, TypeError):
+            continue
+        if amount <= 0 or used > amount:
+            continue
+        rid = str(rec.get("resource_id") or "")
+        # 早期同一笔有长短两个标签，优先保留 last_seen 更新的实际消耗。
+        key = (group, rid) if rid else (group, when, amount, end)
+        if key not in latest or str(rec.get("last_seen")) > latest[key]["seen"]:
+            latest[key] = dict(group=group, label=str(rec.get("label") or group),
+                               total=amount, used=used, expired=bool(rec.get("expired")),
+                               left=0 if rec.get("expired") else amount-used,
+                               voided=amount-used if rec.get("expired") else 0,
+                               expires_on=end, granted_on=when, pid=rid or "legacy:" + hashlib.sha256(
+                                   repr(key).encode()).hexdigest()[:24], origin="历史",
+                               seen=str(rec.get("last_seen") or ""))
+    return list(latest.values())
+
+
+def _rc_income(si, orders, now):
+    """只读同一账号的领取回执和已付订单。业务日期含当天，绝不从别的档案找签到。"""
+    facts, warnings = [], []
+    claim = si.get("daily_point_claim") if isinstance(si, dict) else None
+    try:
+        if not isinstance(claim, dict) or claim.get("status") not in ("claimed", "claimable"):
+            raise ValueError()
+        if claim["status"] == "claimed":
+            day = dt.datetime.fromtimestamp(int(claim["business_date_timestamp"])/1000, _RACCOON_TZ).date()
+            if str(day) != now[:10]:
+                raise ValueError()
+            amount = _rc_points(claim["points"])
+            if not amount:
+                raise ValueError()
+            end = claim.get("expire_at") or day + dt.timedelta(days=RACCOON_CLAIM_VALID_DAYS-1)
+            facts.append(dict(group="每日积分", label="每日积分领取", pid="daily:"+str(day),
+                              granted_on=_rc_date(day), expires_on=_rc_date(end, end=True),
+                              total=amount, origin="签到"))
+    except (KeyError, ValueError, OverflowError, OSError, TypeError):
+        warnings.append("签到状态未核实")
+    rows = orders.get("orders") if isinstance(orders, dict) else None
+    if not isinstance(rows, list):
+        return facts, warnings + ["订单未读全"]
+    if len(rows) >= 100 or _f(orders.get("total")) > len(rows):
+        warnings.append("订单超出单页，请核对遗漏")
+    for row in rows:
+        if not isinstance(row, dict) or row.get("resource_type") != "points":
+            continue
+        if str(row.get("status")).lower() != "paid":
+            if row.get("status") not in ("cancelled", "canceled", "pending", "closed"):
+                warnings.append("订单状态待确认")
+            continue
+        try:
+            amount = _rc_points(row["point_amount"])
+            number = str(row.get("order_no") or "").strip()
+            if not number or not amount:
+                raise ValueError()
+            facts.append(dict(group="充值积分" if float(row["total_amount"]) > 0 else "活动奖励",
+                              label=str(row.get("name") or "订单积分")[:100], total=amount,
+                              granted_on=_rc_date(row["created_at"]), pid="order:"+number,
+                              expires_on=_rc_date(row["point_expire_at"], end=True), origin="订单"))
+        except (KeyError, ValueError, TypeError):
+            warnings.append("订单缺少金额、编号或日期")
+    return facts, warnings
+
+
+def _rc_merge(packs, facts, warnings):
+    added = []
+    for f in facts:
+        if any(f["pid"] in (p["pid"], p.get("receipt")) for p in packs):
+            continue
+        # 同一旧包只允许匹配一张回执，不能把两张独立同额订单合并。
+        def same_time(p):
+            # 手工到账表单精确到分钟。正式回执到达时保留人工确认过的剩余和有效期。
+            n = 10 if f["origin"] == "签到" else 16 if p["origin"] == "手工" else 19
+            return p["granted_on"][:n] == f["granted_on"][:n]
+        matches = [p for p in packs if p["origin"] in ("历史", "手工") and not p.get("receipt")
+                   and p["group"] == f["group"] and p["total"] == f["total"] and same_time(p)]
+        if len(matches) > 1:
+            warnings.append("多笔旧包与同一到账匹配，待核对")
+            continue
+        if matches:
+            matches[0]["receipt"] = f["pid"]
+            if matches[0]["origin"] == "历史":
+                matches[0]["expires_on"] = f["expires_on"]
+            continue
+        pack = dict(f, left=f["total"], used=0, expired=False)
+        packs.append(pack)
+        added.append(pack)
+    return added
+
+
+def _rc_sample(book, bal, facts, warnings, now):
+    balances = {label: _rc_points(bal[key]) for label, key in _RACCOON_KEYS.items()}
+    if sum(balances.values()) != _rc_points(bal["available_points"]):
+        raise ValueError("分档与可用积分不一致，保留上次读数")
+    prev = book.get("balances", {})
+    prior_gaps = _rc_gaps(book) if prev else {}
+    if any(f["granted_on"] > now for f in facts):
+        warnings.append("到账晚于余额快照，等待下轮同步")
+        facts = [f for f in facts if f["granted_on"] <= now]
+    packs = book["packs"]
+    added = _rc_merge(packs, facts, warnings)
+    changes = []
+    for group, target in balances.items():
+        rows = sorted((p for p in packs if p["group"] == group and not p["expired"]),
+                      key=lambda p: (p["expires_on"], p["granted_on"], p["pid"]))
+        incoming = sum(p["total"] for p in added if p["group"] == group)
+        void = 0
+        for p in rows:
+            if p["expires_on"] < now:
+                void += p["left"]
+                p.update(expired=True, voided=p["left"], left=0, closed_at=now)
+        live = [p for p in rows if not p["expired"]]
+        # 仅从上次剩余往下扣。更早发生的消耗不会因后来到账的短期包重新分摊。
+        gap = sum(p["left"] for p in live) - target
+        spent = 0
+        if gap > 0:
+            for p in live:
+                take = min(p["left"], gap-spent)
+                p["left"] -= take
+                p["used"] += take
+                spent += take
+                if spent == gap:
+                    break
+        if gap < 0:
+            warnings.append(f"{group}缺少 {-gap} 分到账")
+        if void and spent:
+            warnings.append(f"{group}跨到期日，消耗和作废需核对")
+        if spent and any(p in added and any(o["left"] and o["granted_on"] < p["granted_on"]
+                         and o["expires_on"] > p["expires_on"] for o in live) for p in live):
+            warnings.append(f"{group}同一时段到账和消耗的先后待核对")
+        # 只有上次采样前已到账的迟到回执可解释当时的差额。新到账和减少可能抵消。
+        late = sum(p["total"] for p in added if p["group"] == group
+                   and p["granted_on"] <= book.get("at", ""))
+        unassigned = max(0, prior_gaps.get(group, 0) - late - max(-gap, 0))
+        if unassigned:
+            warnings.append(f"{group}未归属减少 {unassigned} 分，待核对")
+        if group in prev and incoming == void == spent == 0 and prev[group] == target:
+            continue
+        changes.append(dict(group=group, before=prev.get(group), after=target,
+                            income=incoming, spent=spent, void=void, gap=max(-gap, 0),
+                            net=target-prev[group] if group in prev else None,
+                            unassigned=unassigned,
+                            receipts=[p["pid"] for p in added if p["group"] == group]))
+    book.update(at=now, balances=balances, warnings=list(dict.fromkeys(warnings)))
+    return changes
+
+
+def _rc_gaps(book):
+    return {g: v - sum(p["left"] for p in book["packs"] if p["group"] == g and not p["expired"])
+            for g, v in book["balances"].items()}
+
+
+def _rc_correct(book, edits):
+    """只接受对当前快照的校正，整单校验通过后才能成为下一轮基线。"""
+    if not isinstance(edits, list) or len(edits) > 1000:
+        raise ValueError("请重新打开对账")
+    index = {p["pid"]: p for p in book["packs"] if not p["expired"] or p.get("closed_at")}
+    diff = []
+    for e in edits:
+        if not isinstance(e, dict):
+            raise ValueError("无效的对账记录")
+        pid = e.get("pid")
+        if pid:
+            if pid not in index:
+                raise ValueError("该笔已变动，请重新对账")
+            p = index.pop(pid)
+            old = dict(p)
+            if p["expired"]:
+                used = _rc_points(e.get("used"))
+                if used > p["total"]:
+                    raise ValueError("已用不能超过发放额")
+                p.update(used=used, voided=p["total"]-used)
+                if old != p:
+                    diff.append(dict(before=old, after=dict(p)))
+                continue
+        else:
+            if e.get("group") not in _RACCOON_KEYS or not str(e.get("label") or "").strip():
+                raise ValueError("补录请填写档位和名称")
+            p = dict(group=e["group"], label=str(e["label"]).strip()[:80], origin="手工",
+                     total=_rc_points(e.get("total")), granted_on=_rc_date(e.get("granted_on")),
+                     pid="manual:"+os.urandom(12).hex(), expired=False)
+            if not p["total"] or p["granted_on"] > book["at"]:
+                raise ValueError("补录金额须大于零，到账时间不能晚于快照")
+            book["packs"].append(p)
+            old = None
+        left = _rc_points(e.get("left"))
+        end = _rc_date(e.get("expires_on") or p.get("expires_on"), end=True)
+        if left > p["total"] or end < book["at"]:
+            raise ValueError("剩余不能超过发放额，到期时间不能早于快照")
+        p.update(left=left, used=p["total"]-left, expires_on=end)
+        if old != p:
+            diff.append(dict(before=old, after=dict(p)))
+    if any(_rc_gaps(book).values()):
+        raise ValueError("各档逐包合计须与快照一致，请先补齐差额")
+    book.update(warnings=[], pending=[], checked=book["at"])
+    return diff
+
+
+def _rc_groups(book):
+    groups = []
+    for label, value in book["balances"].items():
+        rows = [dict(p, unit="积分", detail=p["origin"]+" · 本地台账") for p in book["packs"]
+                if p["group"] == label]
+        rows.sort(key=lambda p: (p["expires_on"], p["granted_on"]))
+        if not rows and not value:
+            continue
+        groups.append(dict(name=label, category=label, unit="积分", total=value,
+                           remaining=value, used=0, used_known=False, official_pool=True,
+                           items=rows, detail="按到账、到期和分档余额变化记账。可在账号卡片点「积分对账」。"))
+    return groups or [dict(name="每日积分", category="每日积分", unit="积分", total=0,
+                           remaining=0, used=0, used_known=False, official_pool=True, items=[])]
+
+@contextlib.contextmanager
+def _rc_db():
+    root = _quota_ledger_path().parent
+    root.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(root/"raccoon-ledger.sqlite3", timeout=5)) as db:
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS books(uid TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS journal(uid TEXT, rev INTEGER, stamp TEXT, kind TEXT,
+            change_json TEXT, PRIMARY KEY(uid,rev));
+        CREATE TABLE IF NOT EXISTS throttle(subject TEXT PRIMARY KEY, until_ts REAL);
+        """)
+        yield db
+
+
+def _rc_read(db, uid):
+    row = db.execute("SELECT body FROM books WHERE uid=?", (uid,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _rc_commit(db, uid, book, kind, changes, stamp):
+    book["rev"] = book.get("rev", 0)+1
+    book["snapshot"] = os.urandom(16).hex()
+    db.execute("INSERT OR REPLACE INTO books VALUES(?,?)", (uid, json.dumps(book, ensure_ascii=False)))
+    db.execute("INSERT INTO journal VALUES(?,?,?,?,?)", (uid, book["rev"], stamp, kind,
+               json.dumps(changes, ensure_ascii=False)))
+
+
+def _rc_now():
+    return dt.datetime.now(_RACCOON_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _rc_audit(req):
+    uid = str(req.get("uid") or "").strip()
+    if not uid:
+        raise ValueError("请先在这张卡刷新一次额度")
+    with _rc_db() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        book = _rc_read(db, uid)
+        if not book:
+            raise ValueError("暂无快照，请在这张卡刷新一次额度")
+        if "edits" in req:
+            if req.get("rev") != book["rev"] or req.get("snapshot") != book["snapshot"]:
+                raise ValueError("余额已更新，请关闭后重新对账")
+            diff = _rc_correct(book, req["edits"])
+            _rc_commit(db, uid, book, "人工核对", diff, _rc_now())
+        recent = []
+        for stamp, kind, changes in db.execute(
+                "SELECT stamp,kind,change_json FROM journal WHERE uid=? ORDER BY rev DESC LIMIT 100", (uid,)):
+            entries = json.loads(changes)
+            if entries or kind == "人工核对":
+                recent.append(dict(at=stamp, kind=kind, entries=entries))
+        groups = credit_groups(credit_buckets({"vendorGroups": _rc_groups(book)}),
+                               now=dt.datetime.fromisoformat(book["at"]))
+        return dict(ok=True, rev=book["rev"], snapshot=book["snapshot"], at=book["at"], checked=book.get("checked"),
+                    closed=[p for p in book["packs"] if p.get("closed_at")][-30:],
+                    balances=book["balances"], gaps=_rc_gaps(book), warnings=book["warnings"],
+                    packs=[p for p in book["packs"] if not p["expired"]],
+                    history=recent, groups=groups, observed=book["observed"])
+
+
+def _rc_fetch(subject, token):
+    """串行采样，短时间重复点击合并。拒绝后整机暂停，禁止补翻流水或自动重试。"""
+    root = _quota_ledger_path().parent
+    root.mkdir(parents=True, exist_ok=True)
+    with _file_transaction_lock(root/"raccoon-ledger.lock"), _rc_db() as db:
+        start = time.time()
+        until = db.execute("SELECT MAX(until_ts) FROM throttle WHERE subject IN (?, '*')",
+                           (subject,)).fetchone()[0] or 0
+        if until > start:
+            raise ValueError("读取已暂停至 " + dt.datetime.fromtimestamp(until, _RACCOON_TZ).strftime("%m-%d %H:%M:%S"))
+        with db:
+            db.execute("INSERT OR REPLACE INTO throttle VALUES(?,?)", (subject, start+60))
+        def read(path):
+            data, error = _raccoon_req(path, token, timeout=8)
+            if error and any(code in error for code in ("403", "429")):
+                with db:
+                    db.execute("INSERT OR REPLACE INTO throttle VALUES('*',?)", (time.time()+6*3600,))
+                raise ValueError("服务拒绝读取，已停止请求并暂停 6 小时，保留上次记录")
+            if error and "401" in error:
+                raise ValueError("登录已失效，请在小浣熊客户端确认登录")
+            return data if not error and isinstance(data, dict) else None
+
+        now = _rc_now()
+        # 同一登录主体的昵称、套餐一天只查一次；每轮只查余额、签到回执和一页订单。
+        cache_id = db.execute("SELECT uid FROM books WHERE json_extract(body,'$.subject')=? LIMIT 1",
+                              (subject,)).fetchone()
+        cached = _rc_read(db, cache_id[0]) if cache_id else None
+        if cached and cached.get("identity_day") == now[:10]:
+            uid, account, plan = cache_id[0], cached["account"], cached["plan"]
+        else:
+            user = read("/api/web/auth/v1/user_info")
+            if not user or not user.get("id"):
+                raise ValueError("无法确认小浣熊账号，保留上次记录")
+            uid = str(user["id"])
+            account = _raccoon_label(user, uid)
+            ent = read("/api/web/auth/v1/entitlement_info") or {}
+            office = ent.get("office") or {}
+            if "pro_enable" in office:
+                plan = str((office.get("active_plan") or {}).get("type") or "")
+                plan = ("Pro" if plan in ("", "none") else plan) if office["pro_enable"] else "Free"
+            else:
+                plan = (cached or {}).get("plan", "小浣熊账号")
+        si = read("/api/web/office/v3/setting_info")
+        orders = read("/api/web/order/v1/orders?paging.limit=100&paging.offset=0&product_line=office")
+        bal = read("/api/web/points/v1/balance")
+        if not bal:
+            raise ValueError("未读到积分余额，保留上次记录")
+        observed = time.time()
+        now = dt.datetime.fromtimestamp(observed, _RACCOON_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        facts, warnings = _rc_income(si, orders, now)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            book = _rc_read(db, uid)
+            if book and book.get("subject") != subject:
+                raise ValueError("登录身份或组织已变化，已保留原账本，请核对账号")
+            if book is None:
+                # 只有含手机号掩码的旧账号可做自动迁移；同一旧账号不能归入不同用户。
+                claimed = db.execute("SELECT 1 FROM books WHERE json_extract(body,'$.account')=?",
+                                     (account,)).fetchone()
+                seed = _rc_import(account) if not claimed and re.search(r"〈\d{3}\*{4}\d{4}〉$", account) else []
+                book = dict(packs=seed, pending=[])
+            book.update(account=account, subject=subject, identity_day=now[:10], plan=plan, observed=observed)
+            changes = _rc_sample(book, bal, facts, warnings, now)
+            # 跨日和同窗歧义不能被下一次“余额没变”自动抹掉。
+            book["pending"] = list(dict.fromkeys(book["pending"] + [
+                w for w in warnings if "需核对" in w or "待核对" in w]))
+            book["warnings"] = list(dict.fromkeys(book["warnings"] + book["pending"]))
+            _rc_commit(db, uid, book, "采样", changes, now)
+        return uid, book
+
+
+def raccoon_credit(profile=None, live=True):
     try:
         token, f, raw, claims, uid = raccoon_identity(profile)
-    except RuntimeError as e:
-        return {"error": str(e)}
-    ident = str(raw.get("office_identity") or "").strip().lower()
-    org = str(raw.get("office_org_name") or "").strip()
-    # 别把 exp（会话令牌 30 天）当额度到期日摆出去：那是登录有效期，不是积分有效期
-    base = {"userId": uid, "userType": "小浣熊账号", "expiresAt": 0,
-            "isQuotaExceeded": False, "totalUsagePercentage": 0,
-            "vendorGroups": [], "raw": {"userId": uid, "identity": ident, "org": org}}
-    who = {"name": _raccoon_label(None, uid), "userId": uid}
-    if not live:
-        return {"data": base, "who": who, "source": "local-cache",
-                "auth_from": str(f), "auth_kind": "明文 auth.json（access_token 为 HS256 JWT）",
-                "live_error": "按 --local 读：只解了令牌认人，没去读积分余额"}
-
-    bal, e1 = _raccoon_req("/api/web/points/v1/balance", token)
-    if bal is None:
-        exp = int(claims.get("exp") or 0)
-        why = e1 or "未知原因"
-        if exp and exp < time.time():
-            why = "登录令牌已过期（打开一次客户端它会自动续期）；" + why
-        return {"data": base, "who": who, "source": "local-cache",
-                "auth_from": str(f), "auth_kind": "明文 auth.json（access_token 为 HS256 JWT）",
-                "live_error": f"小浣熊的积分没读到：{why}"}
-
-    user, _e2 = _raccoon_req("/api/web/auth/v1/user_info", token)
-    if isinstance(user, dict):
-        who = {"name": _raccoon_label(user, uid)}
-        uid = str(user.get("id") or uid)
-
-    ent, _e3 = _raccoon_req("/api/web/auth/v1/entitlement_info", token)
-    office = ((ent or {}).get("office") if isinstance(ent, dict) else None) or {}
-    plan_type = ((office.get("active_plan") or {}).get("type") or "").strip()
-    pro = office.get("pro_enable") is True
-    plan = ("Pro" if plan_type in ("", "none") else plan_type) if pro else "Free"
-    pro_exp_ms = _iso_ms(office.get("pro_expired_time")) if pro else 0
-
-    avail = int(bal.get("available_points") or 0)
-    bills, _e4 = _raccoon_bills(token)
-    now_ms = int(time.time() * 1000)
-    groups = []
-    rebuilt = {}
-    if isinstance(bills, list):
-        # 逐笔重建：厂商的扣减规则是「先到期先扣」（FEFO）——
-        # 2026-11-12 实测反推：当天消耗 177 分，同一时刻到期的 300 分那笔清零 123
-        # = 300 − 177，两头都对得上；换成「先发放先扣」就凑不出这个数。
-        # 所以逐笔剩余能精确重建，不必再靠分档余额倒推。
-        rebuilt = _raccoon_rebuild(bills, now_ms)
-        by_biz = {}
-        seen_biz = set()
-        for pts, exp_ms, it, left in rebuilt["grants"]:
-            by_biz.setdefault(str(it.get("biz_type") or "other"), []).append(
-                (pts, exp_ms, it, left))
-        # 历史上发过、但现在全过期/用完的档也要留着：余额 0 不等于"没这一档"，
-        # 藏起来的话用户看不到"这档已经用光了"，反而会去别处找原因。
-        for pts, exp_ms, it, left in rebuilt["expired_grants"]:
-            seen_biz.add(str(it.get("biz_type") or "other"))
-        for key, label, biz in RACCOON_POOLS:
-            pool_left = int(bal.get(key) or 0)
-            items_raw = by_biz.pop(biz, [])
-            # 余额 0、从没发过、厂商也没报这一档 → 不显示（官网也不显示这一栏）
-            if not pool_left and not items_raw and biz not in seen_biz:
-                continue
-            # 但余额 0 且厂商确实报了这一档 → 留着（"这档已经用光了"也是信息）
-            granted_total = sum(x[0] for x in items_raw)
-            # 到期时间必须**到分钟**：官网「积分明细」写的是「有效期至 11-12 24:00」，
-            # 接口给的 expire_at 就是 23:59:59。只格式化到日会把这一刻抹掉，
-            # 界面上就只剩一个日期，"当天几点作废"看不出来（她 11-06 问的就是这个）。
-            items = [{"label": str(it.get("event_name") or label),
-                      "total": pts,
-                      # 已用优先用 rebuild 的结论（有清零记录时就是"发放 − 清零"），
-                      # 不到万不得已不许拿 pts-left 反推——那会把整笔作废算成已用完
-                      "used": it.get("_used", pts - left), "left": left,
-                      "expires_on": (dt.datetime.fromtimestamp(exp_ms / 1000).strftime("%Y-%m-%d %H:%M")
-                                     if exp_ms else EXPIRY_UNKNOWN),
-                      # 每次发放的到账时刻（流水里的 created_at）：保留到秒，
-                      # 界面上就是一笔后面挂的小标签
-                      "granted_on": str(it.get("created_at") or "")[:19].replace("T", " "),
-                      # 这个到期日是推算的（厂商没给 expire_at）：界面标「推算」，
-                      # 别让它跟厂商口径的日期看起来一样
-                      "expires_est": bool(exp_ms and not str(it.get("expire_at") or "").strip()),
-                      # 逐笔身份：同一档里多笔可能全叫「邀请奖励」，拿名字当键会让
-                      # 改一笔全改（她 2026-11-18 报的就是这个）。bill_id 是厂商给的稳定唯一号。
-                      "pid": (str(it.get("bill_id") or "").strip()
-                              or f"{it.get('event_name') or label}@{str(it.get('created_at') or '')[:19]}"),
-                      "unit": "积分", "detail": ""}
-                     for pts, exp_ms, it, left in items_raw]
-            # 作废/推算标记逐笔补上（界面据此写「过期作废 N」和「推算值」）
-            for it_out, (_p, _e, it_src, _l) in zip(items, items_raw):
-                if it_src.get("_voided"):
-                    it_out["voided"] = it_src["_voided"]
-                if it_src.get("_derived"):
-                    it_out["used_derived"] = True
-            groups.append({"name": label, "category": label, "unit": "积分",
-                           # 档位口径 = 厂商给的当前余额（官网那一栏显示的就是它）
-                           "total": pool_left, "remaining": pool_left,
-                           # 「已用」是厂商不给的数：拿发放累减余额能反推，但那不是厂商口径，
-                           # 混着显示只会让人算不平。诚实记 0 并标 used_known=False。
-                           "used": 0, "used_known": False,
-                           "granted_total": granted_total,
-                           # 「最近到期」只认**还没用完**的笔：已过期那笔（left=0，
-                           # 留在明细里只是为了别让守卫误判）不能把到期日拉到昨天。
-                           "expiresAt": min((x[1] for x in items_raw if x[1] and x[3] > 0),
-                                            default=0),
-                           **({"items": items} if items else {})})
-        # 余额里有、流水里没归到任何一档的（厂商新开的分档）：照样算进去，别让合计对不上
-        rest = sum(int(bal.get(k) or 0) for k, _l, _b in RACCOON_POOLS)
-        leftover = int(bal.get("available_points") or 0) - rest
-        if leftover > 0:
-            groups.append({"name": "其他积分", "category": "其他", "unit": "积分",
-                           "total": leftover, "remaining": leftover, "used": 0,
-                           "used_known": False, "granted_total": leftover})
-    if not groups:
-        groups = [{"name": "可用积分", "category": "积分", "unit": "积分",
-                   "total": avail, "remaining": avail, "used": 0, "used_known": False}]
-
-    soonest = min((g.get("expiresAt") or 0 for g in groups if g.get("expiresAt")), default=0)
-    shaped = {"userId": uid, "userType": plan, "expiresAt": pro_exp_ms or soonest,
-              "isQuotaExceeded": avail <= 0,
-              # 累计已用：厂商 balance 只给"当前余额"，已用要从流水里把消耗加回来。
-              # 官网「已用 38 / 16,100」就是这个口径（16,100 = 余额 16,062 + 已用 38）。
-              # 分档的 used 仍然留空（拆不到具体哪一包），只在总账上用它。
-              "consumedTotal": (rebuilt.get("consumed") if isinstance(bills, list) else None),
-              "totalUsagePercentage": 0, "vendorGroups": groups,
-              "raw": {"userId": uid, "identity": ident, "org": org, "plan": plan}}
-    live_error = ""
-    if not isinstance(bills, list):
-        live_error = "积分余额读到了，逐笔发放明细没读成（到期日只能按汇总显示）"
-    return {"data": shaped, "who": who, "source": "server",
-            "auth_from": str(f), "auth_kind": "明文 auth.json（access_token 为 HS256 JWT）",
-            "live_error": live_error}
-
-
-def _raccoon_rebuild(bills, now_ms):
-    """按厂商的扣减规则重建每一笔发放的剩余。
-
-    规则（2026-11-12 实测反推）：
-      - 消耗优先扣**当时还没到期、且最早到期**的那笔（FEFO）；
-      - 到期那一刻该笔没用完的部分被清零（流水里是一条 daily_expire 负分记录）。
-
-    判据：当天消耗 177 分、同一时刻到期的 300 分那笔清零 123 = 300 − 177，
-    两头都对得上；换成「先发放先扣」（FIFO）就凑不出这个数。
-
-    ⚠ 两处必须注意：
-      1. 重放消耗时**要把已过期的发放也算进去**：过期那笔的消耗记在它自己头上，
-         漏掉它会把消耗错记到后面那笔头上，逐笔剩余全乱。
-      2. 厂商给的清零记录是权威：它说的是「到期那一刻还剩多少」。据此能推出
-         「那笔在到期前被用掉多少」= 发放 − 清零额，比拿窗口内的消耗流水倒推可靠
-         （消耗流水可能早就被挤出 v1 的 100 条窗口）。
-
-    返回 {"grants": [(发放额, 到期毫秒, 原记录, 剩余), …], "cleared": {到期时刻: 清零额}}
-    """
-    grants, consumes, expires = [], [], {}
-    for it in bills:
-        try:
-            pts = int(it.get("points") or 0)
-        except (TypeError, ValueError):
-            continue
-        biz = str(it.get("biz_type") or "")
-        if pts > 0:
-            exp_ms = _iso_ms(it.get("expire_at"))
-            # 厂商给了就照它的；没给且这一笔是活动奖励 → 按公告「自到账起 1 年」推
-            if not exp_ms and biz == "reward_grant":
-                exp_ms = _raccoon_reward_exp_ms(it)
-            grants.append({"pts": pts, "exp_ms": exp_ms,
-                           "created": str(it.get("created_at") or ""),
-                           "it": it, "left": pts, "used": 0})
-        elif biz == "daily_expire":
-            # 到期清零：记下「这一刻还剩多少、也就是这一刻清了多少」。
-            # 同一到期日可能有多条清零（同日发了几笔各自作废），要累加而不是覆盖。
-            k = str(it.get("expire_at") or "")
-            expires[k] = expires.get(k, 0) + abs(pts)
-        else:
-            consumes.append(it)
-
-    # 每个到期日底下有几笔发放：清零额只有"这一日恰好一笔"时才认得出该归谁
-    per_exp = {}
-    for g in grants:
-        k = str(g["it"].get("expire_at") or "")
-        per_exp[k] = per_exp.get(k, 0) + 1
-
-    # 重放消耗：按时间顺序，每次扣「当时还没到期、且最早到期」的那笔
-    for c in sorted(consumes, key=lambda x: str(x.get("created_at") or "")):
-        need = abs(int(c.get("points") or 0))
-        at = str(c.get("created_at") or "")
-        for g in sorted(grants, key=lambda x: (x["exp_ms"] or 2 ** 62)):
-            if need <= 0:
-                break
-            # 这笔在消耗发生时还没发出来
-            if g["created"] and g["created"] > at:
-                continue
-            exp_at = str(g["it"].get("expire_at") or "")
-            # 消耗发生时这笔已经到期清零了 → 不该再扣它
-            if exp_at and exp_at <= at:
-                continue
-            take = min(need, g["left"])
-            g["left"] -= take
-            g["used"] += take
-            need -= take
-
-    # 到期清零：厂商给的记录是权威（它记的是「到期那一刻还剩多少」）
-    cleared = {}
-    for g in grants:
-        exp_at = str(g["it"].get("expire_at") or "")
-        if not exp_at:
-            continue
-        amt = expires.get(exp_at)
-        one = per_exp.get(exp_at, 0) == 1
-        if amt is not None and one:
-            # 到期那一刻只剩 amt 分 → 这一笔真正用掉的是「发放 − 清零」，剩下的作废。
-            #
-            # ⚠ 这里**不许**再和重放出来的消耗取 max（2026-11-16 实锤的错）：
-            # 11-14 那笔清零 300（一分没用、整笔作废），重放却把当天的消耗全扣在它头上，
-            # 取 max 之后界面写成「已用 300 / 300」——正好和事实相反。
-            # 厂商的清零额是精确值，重放只是估值，两者冲突时只能信前者。
-            g["used"] = max(0, g["pts"] - amt)
-            g["voided"] = amt
-            g["left"] = 0
-            g["exact"] = True
-            cleared[exp_at] = cleared.get(exp_at, 0) + amt
-        elif g["exp_ms"] and g["exp_ms"] <= now_ms:
-            # 没有（或分不清）清零记录：剩余按作废处理，但"用了多少"只能算推算值。
-            # 仍保留重放结果，另标 derived，界面据此不说死是厂商给的数。
-            if g["left"] > 0:
-                g["voided"] = g["left"]
-                cleared[exp_at] = cleared.get(exp_at, 0) + g["left"]
-                g["left"] = 0
-            g["derived"] = True
-
-    # 把逐笔结果写回原流水记录：raccoon_credit 组 items 时用的是这份，
-    # 早先它拿 `pts - left` 自己算已用，正好把"作废"也算成了"用掉"。
-    for g in grants:
-        g["it"]["_used"] = round(g["used"], 4)
-        if g.get("voided"):
-            g["it"]["_voided"] = round(g["voided"], 4)
-        if g.get("derived"):
-            g["it"]["_derived"] = True
-
-    # 已经过期的发放不再算"还剩下的额度"，但**全部留在明细里**（界面落在「已过期」页签）。
-    #
-    # 早先只留最近一笔，理由是"明细条数变少会被守卫判成粗读数"。现在两件事都变了：
-    #   ① 组层汇总只按效期内的笔算，过期笔不再影响余额；
-    #   ② 过期笔会被写进台账，流水分页把旧笔挤出去时台账还能补回来。
-    # 所以她 11-16 问的"已过期的应该是过去每次签到都保留、用了多少也写清楚"能兑现。
-    alive = [g for g in grants if not (g["exp_ms"] and g["exp_ms"] <= now_ms)]
-    expired = [g for g in grants if (g["exp_ms"] and g["exp_ms"] <= now_ms)]
-    expired.sort(key=lambda g: g["exp_ms"], reverse=True)
-    rows = [(g["pts"], g["exp_ms"], g["it"], g["left"]) for g in alive]
-    rows += [(g["pts"], g["exp_ms"], g["it"], g["left"]) for g in expired]
-    return {"grants": rows,
-            "expired_grants": [(g["pts"], g["exp_ms"], g["it"], g["left"]) for g in expired],
-            # 累计消耗：流水里所有负分的加总（不含 daily_expire 那种到期清零）。
-            # 官网「已用 X / 总量」就是它，总量 = 当前余额 + 它。
-            "consumed": round(sum(abs(_f(c.get("points"))) for c in consumes), 4),
-            "cleared": cleared}
-
-
-def _raccoon_bills(token, limit=50, max_pages=40):
-    """小浣熊积分流水。
-
-    v1 的 `/points/v1/bills` 取不全：`paging.limit` 硬上限 100 条（传 1000 也只回 100）、
-    `paging.offset` 完全无效（offset=100 直接返回空）、`paging.total` 恒为 0。
-    桌面端消耗流水（biz_type=desktop）每天几十到上百条，发放记录很快被挤出这个窗口——
-    2026-11-12 实测当天窗口里只剩 1 条 daily_grant，真实有 8 条。
-
-    v2 的 `/points/v2/bills` 提供游标分页（has_more + next_cursor）。
-    ⚠ **参数名是 `cursor`，不是 `paging.cursor`**：传 `paging.cursor` 会被服务端忽略，
-    永远返回同一批数据（本机实测踩过）。正确传法 3 页取全 118 条。
-
-    v2 读不到时退回 v1：至少还能拿到最近 100 条，界面照常显示只是明细不全。
-    """
-    items, seen = [], set()
-    cursor = None
-    for _page in range(max_pages):
-        path = f"/api/web/points/v2/bills?paging.limit={limit}"
-        if cursor:
-            path += "&cursor=" + quote(cursor)
-        d, e = _raccoon_req(path, token)
-        if d is None:
-            break
-        batch = d.get("items") if isinstance(d, dict) else None
-        for it in (batch or []):
-            bid = str(it.get("bill_id") or "")
-            key = bid or f"_{len(seen)}"
-            if key in seen:
-                continue
-            seen.add(key)
-            items.append(it)
-        if not d.get("has_more"):
-            return items, None
-        nxt = d.get("next_cursor")
-        if not nxt or nxt == cursor:
-            break
-        cursor = nxt
-    if items:
-        return items, None
-    # v2 不可用 → 退回 v1（明细会少，但不至于读不到额度）
-    d, e = _raccoon_req(f"/api/web/points/v1/bills?paging.limit={limit}", token)
-    if d is None:
-        return None, e
-    v1_items = d.get("items") if isinstance(d, dict) else None
-    return (v1_items or []), None
-
-
-def _raccoon_is_daily(it, today):
-    try:
-        pts = int(it.get("points") or 0)
-    except (TypeError, ValueError):
-        return False
-    if pts <= 0:
-        return False
-    if str(it.get("created_at") or "")[:10] != today:
-        return False
-    return str(it.get("biz_type") or "") in ("daily_grant", "reward_grant")
+        if not live:
+            return {"data": {"userId": uid, "userType": "小浣熊账号", "vendorGroups": []},
+                    "who": {"name": _raccoon_label(None, uid)}, "source": "local-cache",
+                    "detail_missing": True, "live_error": "仅识别账号，未读余额"}
+        identity = str(raw.get("office_identity") or "personal")
+        org = str(raw.get("office_org_name") or "")
+        subject = hashlib.sha256(json.dumps([uid, identity, org]).encode()).hexdigest()
+        uid, book = _rc_fetch(subject, token)
+        warnings = book["warnings"]
+        return {"data": {"userId": uid, "userType": book["plan"], "vendorGroups": _rc_groups(book),
+                         "isQuotaExceeded": not sum(book["balances"].values())},
+                "who": {"name": book["account"]}, "auth_from": str(f),
+                "source": "partial" if warnings else "server", "derived_packs": True,
+                "rc_rev": book["rev"], "rc_at": book["observed"],
+                "live_error": "；".join(warnings)}
+    except (KeyError, ValueError, TypeError, RuntimeError, OSError, sqlite3.Error) as exc:
+        return {"error": str(exc) if isinstance(exc, (ValueError, RuntimeError))
+                else "积分数据或台账异常，已保留原记录"}
 
 
 # ─────────────────────────── 豆包（doubao.com）───────────────────────────
@@ -9759,7 +10116,7 @@ def ci_raccoon(claim=False, profile=None, **_kw):
     account = _raccoon_label(user if isinstance(user, dict) else None,
                              str((_jwt_payload(token) or {}).get("sub") or ""))
 
-    # 有效期按「领取日 + 7 天」推（客户端卡片原文「领取后用 7 天」）。服务端不回 claimed_at，
+    # 有效期含领取当日，共 7 天（客户端卡片原文「领取后用 7 天」）。服务端不回 claimed_at，
     # 只能拿业务日当领取日，最多差一天——比编一个精确值诚实。
     exp_txt = ""
     if claimed:
@@ -9767,7 +10124,7 @@ def ci_raccoon(claim=False, profile=None, **_kw):
             bd = int(dpc.get("business_date_timestamp") or 0) / 1000.0
             if bd > 0:
                 exp_txt = (dt.datetime.fromtimestamp(bd)
-                           + dt.timedelta(days=RACCOON_CLAIM_VALID_DAYS)).date().isoformat()
+                           + dt.timedelta(days=RACCOON_CLAIM_VALID_DAYS-1)).date().isoformat()
         except (TypeError, ValueError, OSError, OverflowError):
             exp_txt = ""
     note = ("每日 300 积分，领取后 7 天有效。现在必须你本人到客户端点「今日积分待领取」"
@@ -10981,6 +11338,14 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
     stamp = now.strftime("%Y-%m-%d %H:%M:%S")
     acct = str(account or "")
     mine = _QUOTA_LEDGER_SEP.join([product, acct]) + _QUOTA_LEDGER_SEP
+    # 千问办公（2026-12-21）：旧口径把三档汇总当「单包 100 积分」记进台账，逐包额度全是编的
+    # （100/97.47/60.2… 一串假包）。逐包明细改走官网 v2 钱包后统一带 qv2: 资源 ID，
+    # 没有这个前缀的旧记录全是假包，直接清掉，免得被「过期补回」当成历史包再冒出来。
+    if product == "qwenwork":
+        for k in [k for k, r in packs.items()
+                  if r.get("product") == product
+                  and not str(r.get("resource_id") or "").startswith("qv2:")]:
+            packs.pop(k, None)
     # Trae 的台账里有旧组名（「签到奖励」已并入「每日签到」）。键不再含组名，
     # 这里只改记录上的 group 属性，等于把旧账迁到新档下，不会造出新条目。
     if product in ("traework-cn", "trae-cn"):
@@ -11082,6 +11447,18 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
                 _bohrium_daily_snapshot(rec, it, stamp)
                 for field in ("used", "left", "voided"):
                     rec.pop(field, None)
+            if product == "qwenwork" and str(it.get("resource_id") or "").startswith("qv2:"):
+                # 流水暂缺时只复用同一笔的发放额和已核实的作废额，不能沿用上次的用量。
+                rec.pop("used", None)
+                if it.get("total") is None and _f(rec.get("total")) >= _f(it.get("left")):
+                    it["total"] = rec.get("total")
+                if it.get("expired") and it.get("voided") is None and rec.get("expired"):
+                    it["voided"] = rec.get("voided")
+                unused = it.get("voided") if it.get("expired") else it.get("left")
+                if unused is not None and it.get("total") is not None and unused <= it["total"]:
+                    it["used"] = round(it["total"] - unused, 6)
+                if it.get("total") is None:
+                    rec.pop("total", None)
             u = it.get("used")
             if u is not None:
                 rec["used"] = u
@@ -11231,6 +11608,10 @@ def quota_ledger_merge(product, account, groups, now=None, led=None):
             it["expired"] = it.get("expired") is True or _exp_is_past(it.get("expires_on"), now)
         live = [i for i in items if not i.get("expired")]
         g["items"] = items
+        if product == "qwenwork" and live and all(
+                it.get("total") is not None and it.get("used") is not None for it in live):
+            g.update(total=round(sum(i["total"] for i in live), 6),
+                     used=round(sum(i["used"] for i in live), 6), used_known=True)
         if items and not live and not g.get("official_pool"):
             g.update(left=0, live_left=0, total=0, used=0, usable_count=0, all_expired=True)
         g["live_count"] = len(live)
@@ -12789,7 +13170,11 @@ def cmd_checkin(con, args):
     # 两个都省略＝照旧查"这台机器现在登着的那个号"。
     kw = {"profile": getattr(args, "profile", None), "auth_file": getattr(args, "auth_file", None)}
     kw = {k: v for k, v in kw.items() if v}
+    skip = {s for s in (getattr(args, "skip", None) or []) if s}
     want = [args.product] if args.product else list(CHECKIN_STORES)
+    # 点名跳过的产品不发请求（驾驶舱给小浣熊降频用：它一次查状态要把积分流水全量翻页，
+    # 每 5 分钟一轮被厂商判成脚本刷接口、整 IP 403——2026-12-25）。
+    want = [p for p in want if p not in skip]
     for p in want:
         fn = CHECKIN_STORES.get(p)
         if not fn:
@@ -12884,12 +13269,22 @@ def cmd_quota(con, args):
         if who.get("email") and who.get("name"):
             acct += f"〈{who['email']}〉"
         buckets = credit_buckets(d)
-        groups = credit_groups(buckets)
+        groups = credit_groups(buckets, now=dt.datetime.fromtimestamp(r["rc_at"], _RACCOON_TZ).replace(
+            tzinfo=None)) if p == "raccoon" and r.get("rc_at") else credit_groups(buckets)
+        if p == "raccoon" and groups and r.get("rc_rev"):
+            groups[0].update(rc_rev=r["rc_rev"], rc_at=r["rc_at"])
         # 台账：把这次没返回、但确实已经过期的笔补回来（过期记录不许凭空消失）。
         # Qoder 系例外：它的权威逐笔明细是驾驶舱用官网会话单独读回来的（Rust 侧
         # webquota::apply），账号名也以官网那份为准；这边再记一遍会变成两套 key、
         # 过期后补出重复的两条。Qoder 的台账在 Rust 侧做，见 quota_ledger.rs。
-        if p not in QODER_STORES:
+        # 这次没拿到逐笔明细（r["detail_missing"]，如厂商把流水接口拦了）也不并台账：
+        # 并了会把旧笔拼成几十条，让这份"只有汇总"的读数看着比上一份逐笔还细，
+        # 驾驶舱「更粗的读数不许盖掉更细的」守卫就认不出来、把上次的明细整份冲掉
+        # （2026-12-25 小浣熊 bills 403 时「活动奖励」那档就是这么没的）。
+        # ⚠ `derived_packs`（小浣熊：逐笔是**从台账+官方余额算出来的**）同样不许并：
+        #   并回去等于把算出来的值固化成"厂商给的历史真值"——分配方向一旦错了就永久
+        #   污染台账，再也纠不回来。台账只认真实的厂商读数。
+        if p != "raccoon" and p not in QODER_STORES and not r.get("detail_missing"):
             ledger_path = _quota_ledger_path()
             ledger_path.parent.mkdir(parents=True, exist_ok=True)
             with _file_transaction_lock(ledger_path.with_suffix(".lock")):
@@ -14465,6 +14860,9 @@ def main():
                     help="按账号查：这个号自己的登录态文件（workbuddy 系用，铺出来的是那份 .info）")
     ck.add_argument("--raw", action="store_true",
                     help="把每家这次打的原始请求与响应一起带出来，排查解析对不对用")
+    ck.add_argument("--skip", action="append", default=[], metavar="PRODUCT",
+                    help="这一轮跳过某几家的查询（可重复，如 --skip raccoon）。"
+                         "给一次要翻全量流水的产品降频用，省略=照旧查全部")
     ck.set_defaults(fn=cmd_checkin)
 
     ca = sub.add_parser("call",
@@ -14742,4 +15140,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["raccoon-audit"]:
+        try:
+            result = _rc_audit(json.load(sys.stdin))
+        except (ValueError, KeyError, TypeError, sqlite3.Error, OSError) as exc:
+            result = {"ok": False, "msg": str(exc) if isinstance(exc, ValueError) else "对账失败，未覆盖记录"}
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        main()

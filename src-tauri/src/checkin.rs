@@ -54,6 +54,40 @@ pub const PER_ACCOUNT: &[&str] = &["qoder", "qoder-cn", "workbuddy", "workbuddy-
 const HIDDEN_NOTE: &str = "已隐藏：不查状态、不自动签到、不计入统计；点「恢复」就回来";
 const RESTORE_NOTE: &str = "已恢复：下一轮刷新会读回这个号自己的状态";
 
+/// 小浣熊的签到状态查询**整个停用**（2026-12-25 21:00 二次实测）。
+/// 它的 ci_raccoon 要拉全量积分流水（/points/v2/bills 游标分页）：官网网页当时明明能看明细，
+/// AgentCockpit 只读了一次 → 网页「积分明细」立刻加载失败——同 IP 的流水接口被厂商网关
+/// 403（X-TT-System-Error: 3），balance / user_info 仍 200。一次请求就能连累整 IP。
+/// 所以签到轮询始终 `--skip raccoon`，签到行沿用上一份结果（restore_raccoon_rows 补回）；
+/// 手动刷新也不查它（见 refresh_one 的闸）。恢复时把这个改成 false 并防住 bills。
+const RACCOON_CHECKIN_DISABLED: bool = true;
+
+/// 跳过小浣熊那一轮时，把上一轮的行按 CATALOG 的位置补回去，否则签到页会整行消失。
+/// `run` 的输出顺序跟 CHECKIN_STORES 一致（与 CATALOG 对齐）：小浣熊排在 astudio 之后、
+/// qoder 之前，这里按"第一个排在它后面的产品"定位插入点。
+fn restore_raccoon_rows(items: &mut Vec<Value>, prev: &[Value]) {
+    if items.iter().any(|r| r["product"] == "raccoon") {
+        return;
+    }
+    let old: Vec<Value> = prev.iter().filter(|r| r["product"] == "raccoon").cloned().collect();
+    if old.is_empty() {
+        return;
+    }
+    let idx = CATALOG.iter().position(|(p, _)| *p == "raccoon").unwrap_or(usize::MAX);
+    let after: Vec<&str> = CATALOG
+        .iter()
+        .skip(idx.saturating_add(1))
+        .map(|(p, _)| *p)
+        .collect();
+    let at = items
+        .iter()
+        .position(|r| r["product"].as_str().is_some_and(|p| after.contains(&p)))
+        .unwrap_or(items.len());
+    for (k, row) in old.into_iter().enumerate() {
+        items.insert(at + k, row);
+    }
+}
+
 /// 最近一次查到的状态（整份数组）。界面每 4 秒刷新，绝不能每次都去发六条网络请求，
 /// 所以只在这里存一份，靠 stale() 决定什么时候重新查。
 static CACHE: Mutex<Option<Value>> = Mutex::new(None);
@@ -557,7 +591,20 @@ pub fn stale() -> bool {
 }
 
 pub fn refresh() -> Value {
-    match run(&[]) {
+    refresh_impl(false)
+}
+
+/// 手动点「刷新状态」用：全部产品查一遍（但小浣熊仍然跳过，见 RACCOON_CHECKIN_DISABLED）。
+pub fn refresh_force() -> Value {
+    refresh_impl(true)
+}
+
+fn refresh_impl(_force: bool) -> Value {
+    // 小浣熊的签到查询已整个停用（流水接口请求一次就触发整 IP 风控 403）：
+    // 每一轮（含手动刷新）都 `--skip raccoon`，不发任何请求；它的签到行沿用上一份结果。
+    let skip_raccoon = RACCOON_CHECKIN_DISABLED;
+    let args: &[&str] = if skip_raccoon { &["--skip", "raccoon"] } else { &[] };
+    match run(args) {
         Ok(items) => {
             set_last_error(None);
             let now = now_secs();
@@ -574,6 +621,28 @@ pub fn refresh() -> Value {
             soften_missing_login(&mut items);
             let _guard = LEDGER_WRITE.lock().unwrap();
             let mut st = load_state();
+            if skip_raccoon {
+                // 这一轮没查小浣熊：把上一轮的行原样补回去，别让它从签到页消失。
+                // 上一轮的行先看内存缓存，其次看落盘的 last（冷启动刚开时只有它）。
+                let mut arr = items.as_array().cloned().unwrap_or_default();
+                let prev: Vec<Value> = CACHE
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.as_ref().and_then(|v| v["items"].as_array().cloned()))
+                    .filter(|a| a.iter().any(|r| r["product"] == "raccoon"))
+                    .or_else(|| {
+                        st["last"]["items"]
+                            .as_array()
+                            .cloned()
+                            .filter(|a| a.iter().any(|r| r["product"] == "raccoon"))
+                    })
+                    .unwrap_or_default();
+                restore_raccoon_rows(&mut arr, &prev);
+                items = Value::Array(arr);
+            } else if let Some(o) = st.as_object_mut() {
+                // 记下这次真的查了小浣熊，后台下一轮按这个时间算 6 小时
+                o.insert("raccoon_checked_at".into(), json!(now));
+            }
             // 建表是在无锁阶段做的，期间用户可能又藏/恢复了号；按落盘清单把标记补齐，
             // 免得这份旧 items 把刚写的隐藏盖回去、界面要等下一轮才重新藏起来。
             reconcile_hidden_marks(&mut items, &st);
@@ -1129,7 +1198,7 @@ fn soften_item(it: &mut Value) {
 /// （2026-11-05 她报的）。真正要等结果的只有按钮那一句提示，而结果本来就有
 /// 4 秒一轮的 state 带回来。同一时间只放一轮：BUSY 挡住重复点。
 pub fn refresh_async() -> Value {
-    spawn_refresh();
+    spawn_refresh(true);
     let mut out = snapshot();
     if let Some(o) = out.as_object_mut() {
         o.insert("refreshing".into(), json!(true));
@@ -1137,15 +1206,15 @@ pub fn refresh_async() -> Value {
     out
 }
 
-/// 后台刷一次；同一时间只放行一个。
-fn spawn_refresh() {
+/// 后台刷一次；同一时间只放行一个。`force`＝用户手点的（不看小浣熊的 6 小时间隔）。
+fn spawn_refresh(force: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static BUSY: AtomicBool = AtomicBool::new(false);
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
-        let _ = refresh();
+        let _ = if force { refresh_force() } else { refresh() };
         BUSY.store(false, Ordering::SeqCst);
     });
 }
@@ -1156,7 +1225,7 @@ fn spawn_refresh() {
 pub fn view() -> Value {
     let mut out = snapshot();
     if stale() {
-        spawn_refresh();
+        spawn_refresh(false);
         if let Some(o) = out.as_object_mut() {
             o.insert("refreshing".into(), json!(true));
         }
@@ -1235,6 +1304,73 @@ fn relay_plan_id(store: &str) -> Option<&str> {
     store.strip_prefix(RELAY_PREFIX).filter(|s| !s.is_empty())
 }
 
+/// 用台账里**上一次成功读到**的签到状态拼一份 `st`，给实时请求失败时兜底。
+///
+/// 数据来源是 `fetch_relay` 每次成功都会写的 `source.checkin_*` 四个字段
+/// （`checkin_signed_today` / `checkin_times` / `checkin_awarded` / `checkin_note`）。
+/// 关键规矩：**只有当那份状态是「今天」的才敢用**——
+/// `checkin_signed_today=true` 是"某个时刻读到过今天已签"，隔天再拿它当真
+/// 就会把昨天签过的当成今天签过，于是当天不再重试。所以：
+///   - `last_ok` 必须是今天（同一个自然日），否则整条不兜；
+///   - `checkin_signed_today` 必须是布尔（null = 上次也没读到，不能当 false）；
+///   - 拿不准就返回 None，让调用方如实报「读不到」，绝不猜。
+///
+/// `done_today` 是 checkin.json 的 `done` 账里记的「这家今天领过了」。
+/// 它比 `last_ok` 更可靠：**领到的那一刻就写了**，不依赖后续有没有成功刷新。
+/// 实测 2026-12-20 星驰：`done` 里明确记着今天，而 `last_ok` 被清零 bug 抹成 0
+/// ——只认 last_ok 就会白白丢掉一个已知事实。
+///
+/// 返回的 st 带 `stale: true`，界面据此标一句"这是上次读到的"。
+fn relay_status_from_ledger(plan: &Value, today: &str, done_today: bool) -> Option<Value> {
+    let src = &plan["source"];
+    let last_ok = src["last_ok"].as_f64().unwrap_or(0.0);
+    // last_ok 是 unix 秒，换算成本地自然日跟 today 比
+    let seen_day = chrono::DateTime::from_timestamp(last_ok as i64, 0)
+        .map(|t| t.with_timezone(&chrono::Local).date_naive().to_string())
+        .unwrap_or_default();
+    let read_today = last_ok > 0.0 && seen_day == today;
+    // `checkin_signed_today` 是 null 表示"上次也没读到"，不能拿 null 当 false
+    let signed_field = &src["checkin_signed_today"];
+    let signed = signed_field.as_bool()?;
+    // ⚠ **跨天的旧状态一律不兜底，不管它是 true 还是 false。**
+    //
+    // 我第一版只挡了 `signed && 跨天`，漏了 `!signed && 跨天` —— 那是更危险的一边：
+    // 昨天读到"今天还没签"，今天拿它当真，界面就说"今天还没签"，
+    // 自动领取会去 POST 一次（多半白跑），而用户看到的是过期结论。
+    // 签到状态是**按天**的，跨了自然日就没有任何可沿用的部分，必须重读。
+    //
+    // 唯一例外：`done` 账说今天领过 → 这是**今天**发生的事实，可以据此兜底
+    // （signed 用 true 覆盖，不信台账里可能已经过期的那个值）。
+    let signed = if done_today {
+        true
+    } else {
+        if !read_today {
+            return None;
+        }
+        signed
+    };
+    let unit = plan["unit"].as_str().filter(|s| !s.is_empty()).unwrap_or("usd");
+    // 上次读到的是「站方暂停签到（enabled=false）」→ 兜底时照旧说暂停。
+    // 原来这里硬写 true，OmniAi 暂停后一旦退回旧值，界面又只剩「今天还没签」，
+    // 按钮还会变回可点（2026-12-24）。
+    let enabled = src["checkin_enabled"].as_bool().unwrap_or(true);
+    Some(json!({
+        "ok": true,
+        "stale": true,
+        "signed_today": signed,
+        "enabled": enabled,
+        // 旧的 claimable 不敢沿用：今天能不能领要由**当下**的服务端说了算，
+        // 拿昨天的 true 去点领取只会白跑一趟。保守给 false。
+        "claimable": false,
+        "streak": src["checkin_times"].clone(),
+        "total": src["checkin_awarded"].clone(),
+        "amount": src["checkin_awarded"].clone(),
+        "unit": unit,
+        "note": src["checkin_note"].as_str().unwrap_or(""),
+        "framework": src["framework"].as_str().unwrap_or(""),
+    }))
+}
+
 /// 把中转站套餐合成为签到页的行。
 ///
 /// 与厂商客户端的行**同表不同源**：那几家的报文在 agenthub，这里直接问站点。
@@ -1258,8 +1394,25 @@ fn relay_rows(state: &Value, cfg_auto: &Value) -> Vec<Value> {
         let mut st = crate::plans::relay_status(&p);
         // 套餐台账里记的「上一次读到」用来在站点暂时连不上时说明情况
         let last_error = p["source"]["last_error"].as_str().unwrap_or("");
-        let hidden = crate::checkin::account_hidden(state, &store, "");
+        // `done` 账里记的「这家今天领过了」——比 last_ok 更可靠（领到那一刻就写）
         let done_today = state["done"][&store].as_str() == Some(today.as_str());
+        // ⚠ **实时读不到时，退回台账里上一次读到的值**（2026-12-20 老师：
+        //   「每日签到这读不到」——星驰那行写着红字「读不到 / 连不上 …/api/v1/user/checkin」，
+        //   而卡片上明明显示着 6,534.03 usd）。
+        //
+        // 原来这里只有一条路：`relay_status` 发一次实时请求，失败就直接 `st.ok=false`
+        // → 这一行整片红。但同一份套餐的 `source.checkin_*` 里存着**上次成功读到**的
+        // 签到状态（fetch_relay 每次成功都会写），台账里还有余额。一次网络抖动
+        // 不该把已知的事实抹成「读不到」——那既不准确，也让人以为要去重登。
+        //
+        // 口径：实时优先；实时失败但台账里有上次的成功值 → 用旧值 + 标明"这是上次的"。
+        // 只有**从来没读到过**（台账里也没有）才如实报读不到。
+        if st["ok"] != true {
+            if let Some(prev) = relay_status_from_ledger(&p, &today, done_today) {
+                st = prev;
+            }
+        }
+        let hidden = crate::checkin::account_hidden(state, &store, "");
         let mut row = json!({
             "product": store,
             "name": p["product"].as_str().unwrap_or("中转站"),
@@ -1297,6 +1450,9 @@ fn relay_rows(state: &Value, cfg_auto: &Value) -> Vec<Value> {
         if st["ok"] == true {
             let signed = st["signed_today"].as_bool().unwrap_or(false) || done_today;
             let enabled = st["enabled"].as_bool().unwrap_or(true);
+            // 站方暂停签到（OmniAi 2026-12-24：enabled=false、页面写「签到暂时关闭」）。
+            // 它和「没开签到 / 今天没得领」都不是一回事：状态说暂停，按钮禁用并照实说。
+            let paused = !enabled;
             row["signed_today"] = json!(signed);
             // 用状态接口算好的 claimable：claim-page 还带 available>=0.01 的下限，
             // 自己用 !signed && enabled 重算会把「余额已满不可领」误判成可领。
@@ -1327,6 +1483,10 @@ fn relay_rows(state: &Value, cfg_auto: &Value) -> Vec<Value> {
                 "done": word_done,
                 "done_act": if st["amount"].is_number() { format!("+{}", st["amount"]) } else { "已领".into() },
             });
+            if paused && !signed {
+                // 暂停时按钮/状态用语（界面用 words.off 优先于通用的「活动未开」）
+                words["off"] = json!("签到暂停");
+            }
             if is_topup {
                 // 满了就直说满了，别让人去点一个注定失败的按钮
                 words["full"] = json!("余额已满");
@@ -1335,17 +1495,31 @@ fn relay_rows(state: &Value, cfg_auto: &Value) -> Vec<Value> {
             }
             row["words"] = words;
             if let Some(o) = row.as_object_mut() {
+                // 兜底值要标出来：这是上次读到的，不是刚读到的。
+                // 不标就等于拿旧数据冒充实时数据，用户点「刷新」却看到一模一样的
+                // 数还以为刷新没生效。
+                let stale = st["stale"].as_bool().unwrap_or(false);
                 o.insert("note".into(), json!(format!(
-                    "{} · {}",
+                    "{} · {}{}",
                     st["framework"].as_str().unwrap_or("中转站"),
                     if signed {
                         "今天已签"
+                    } else if paused {
+                        "签到暂时关闭"
                     } else if is_full {
                         "余额已满（用掉一些再来领）"
                     } else {
                         "今天还没签"
-                    }
+                    },
+                    if stale { "（上次读到的，本次没连上）" } else { "" }
                 )));
+                if stale {
+                    o.insert("stale".into(), json!(true));
+                    // 上次连不上的原因也带上，别把问题藏起来
+                    if !last_error.is_empty() {
+                        o.insert("stale_reason".into(), json!(last_error));
+                    }
+                }
             }
         } else {
             row["error"] = st["error"].clone();
@@ -1880,6 +2054,15 @@ pub fn refresh_one(store: &str, acct: Option<(&str, &str)>) -> Value {
     if store.is_empty() {
         return json!({ "ok": false, "msg": "没说要刷哪一家" });
     }
+    // 小浣熊单家刷新也不查：ci_raccoon 要拉全量积分流水，一次请求就会让整 IP 的
+    // 流水接口被风控封禁（2026-12-25 实测）。签到行沿用上次结果。
+    if store == "raccoon" && RACCOON_CHECKIN_DISABLED {
+        return json!({
+            "ok": false,
+            "msg": "小浣熊的签到查询已停用（流水接口请求一次就会触发厂商风控，已保留上次结果）",
+            "keep_old": true
+        });
+    }
     // ⚠ **中转站行（`relay:` 前缀）不能走 agenthub**（2026-12-15 老师截图）。
     //
     // 原来这里没有任何分流，把 `relay:p-relay-apifuli` 当**厂商 store 名**直接
@@ -2012,9 +2195,18 @@ fn claim_relay_with_source(store: &str, source: &str) -> Value {
     };
     let r = crate::plans::relay_claim(&plan);
     let today = chrono::Local::now().date_naive().to_string();
+    let label = plan["product"].as_str().unwrap_or("中转站").to_string();
+    // 站方暂停签到：动作层返回的是「不是失败、也没发请求」。
+    // 不写 done 账、也不记「没领成」日志——根本没失败，记进去只会多一条红字。
+    if r["paused"].as_bool() == Some(true) {
+        let mut out = r.clone();
+        if let Some(o) = out.as_object_mut() {
+            o.insert("name".into(), json!(label));
+        }
+        return json!({ "ok": true, "result": out });
+    }
     let got = r["ok"].as_bool().unwrap_or(false)
         && (r["claimed"].as_bool().unwrap_or(false) || r["already"].as_bool().unwrap_or(false));
-    let label = plan["product"].as_str().unwrap_or("中转站").to_string();
     let mut st = load_state();
     if got {
         st["done"].as_object_mut().map(|o| {
@@ -4088,5 +4280,192 @@ mod tests {
         assert!(observe_growth_tasks(&mut st, items.as_array().unwrap()).is_empty());
         assert_eq!(st["growth_seen"], json!({}));
         assert_eq!(st["growth_notices"], json!([]));
+    }
+
+    /* ---------- 中转站签到行：实时读不到时退回台账上次的值 ---------- */
+
+    /// 今天成功读过一次 → 实时失败时可以拿它兜底。
+    #[test]
+    fn ledger_status_falls_back_when_read_today() {
+        use super::*;
+        let now = chrono::Local::now();
+        let today = now.date_naive().to_string();
+        let plan = json!({
+            "unit": "usd",
+            "source": {
+                "last_ok": now.timestamp() as f64,
+                "checkin_signed_today": true,
+                "checkin_times": 13,
+                "checkin_awarded": 5700.0,
+                "checkin_note": "今日已签到 · 签到累计发放 5700",
+                "framework": "sub2api-user",
+            }
+        });
+        let st = relay_status_from_ledger(&plan, &today, false).expect("今天读到过，应当能兜底");
+        assert_eq!(st["ok"], json!(true));
+        assert_eq!(st["stale"], json!(true), "兜底值必须标 stale，不能冒充实时");
+        assert_eq!(st["signed_today"], json!(true));
+        assert_eq!(st["total"], json!(5700.0));
+        // 旧的 claimable 不能沿用：今天能不能领得由当下服务端说
+        assert_eq!(st["claimable"], json!(false));
+    }
+
+    /// 站方暂停签到（OmniAi 2026-12-24 实测 enabled=false）时，台账兜底也要保持
+    /// enabled=false：原来这里硬写 true，兜回去就只剩「今天还没签」，按钮又会变回可点。
+    #[test]
+    fn ledger_status_keeps_paused_flag_from_ledger() {
+        use super::*;
+        let now = chrono::Local::now();
+        let today = now.date_naive().to_string();
+        let plan = json!({
+            "unit": "usd",
+            "source": {
+                "last_ok": now.timestamp() as f64,
+                "checkin_signed_today": false,
+                "checkin_enabled": false,
+                "checkin_times": 13,
+                "checkin_awarded": 5398.0,
+                "checkin_note": "签到暂时关闭 · 累计 13 次 · 签到累计发放 5398",
+                "framework": "sub2api-plugin",
+            }
+        });
+        let st = relay_status_from_ledger(&plan, &today, false).expect("今天读到过，应当能兜底");
+        assert_eq!(st["enabled"], json!(false));
+        assert_eq!(st["signed_today"], json!(false));
+        assert_eq!(st["claimable"], json!(false));
+        assert!(st["note"].as_str().unwrap().contains("签到暂时关闭"));
+        // 旧台账没有 checkin_enabled → 仍按默认（开着），不能误判成暂停
+        let old = json!({
+            "unit": "usd",
+            "source": {
+                "last_ok": now.timestamp() as f64,
+                "checkin_signed_today": false,
+                "checkin_times": 2,
+            }
+        });
+        let st = relay_status_from_ledger(&old, &today, false).expect("旧台账也能兜底");
+        assert_eq!(st["enabled"], json!(true));
+    }
+
+    /// **跨天不许沿用「今天已签」**：那会让当天的自动领取一次都不跑。
+    #[test]
+    fn ledger_status_rejects_signed_from_yesterday() {
+        use super::*;
+        let yesterday = chrono::Local::now() - chrono::Duration::days(1);
+        let today = chrono::Local::now().date_naive().to_string();
+        let plan = json!({
+            "unit": "usd",
+            "source": {
+                "last_ok": yesterday.timestamp() as f64,
+                "checkin_signed_today": true,
+                "checkin_awarded": 300.0,
+            }
+        });
+        assert!(
+            relay_status_from_ledger(&plan, &today, false).is_none(),
+            "昨天的「已签」不能当成今天的——否则今天永远不自动领"
+        );
+    }
+
+    /// **跨天的「还没签」同样不能沿用**——这一边更隐蔽：
+    /// 拿昨天读到的 false 当真，界面会笃定地说「今天还没签」，而自动领取
+    /// 还会照它去 POST 一次（多半白跑）。签到状态按天算，跨天就没有可沿用的部分。
+    #[test]
+    fn ledger_status_rejects_unsigned_from_yesterday_too() {
+        use super::*;
+        let yesterday = chrono::Local::now() - chrono::Duration::days(1);
+        let today = chrono::Local::now().date_naive().to_string();
+        let plan = json!({
+            "unit": "usd",
+            "source": {
+                "last_ok": yesterday.timestamp() as f64,
+                "checkin_signed_today": false,
+                "checkin_awarded": 0.0,
+            }
+        });
+        assert!(
+            relay_status_from_ledger(&plan, &today, false).is_none(),
+            "昨天读到的「还没签」也不能当成今天的状态"
+        );
+    }
+
+    /// **`done` 账说今天领过 → 即使 `last_ok` 是 0 也要兜底。**
+    ///
+    /// 这是 2026-12-20 星驰的真实状态：`done` 里明确记着 `2026-12-20`，
+    /// 而 `last_ok` 被清零 bug 抹成 0.0。只认 last_ok 会把一个**今天发生的事实**丢掉，
+    /// 界面继续报「读不到」——老师看到的就是这个。
+    #[test]
+    fn ledger_status_trusts_done_ledger_over_missing_last_ok() {
+        use super::*;
+        let today = chrono::Local::now().date_naive().to_string();
+        let plan = json!({
+            "unit": "usd",
+            "source": {
+                "last_ok": 0.0,                      // 被清零 bug 抹掉了
+                "checkin_signed_today": true,
+                "checkin_awarded": 5700.0,
+                "framework": "sub2api-user",
+            }
+        });
+        let st = relay_status_from_ledger(&plan, &today, true)
+            .expect("done 账记着今天领过，这是今天的事实，必须能用");
+        assert_eq!(st["signed_today"], json!(true));
+        assert_eq!(st["stale"], json!(true));
+    }
+
+    /// 但 `done` 账是**昨天**的就不算数——它只证明昨天领过。
+    #[test]
+    fn ledger_status_done_ledger_does_not_apply_to_other_days() {
+        use super::*;
+        let yesterday = chrono::Local::now() - chrono::Duration::days(1);
+        let today = chrono::Local::now().date_naive().to_string();
+        let plan = json!({
+            "unit": "usd",
+            "source": {
+                "last_ok": yesterday.timestamp() as f64,
+                "checkin_signed_today": false,
+                "checkin_awarded": 0.0,
+            }
+        });
+        // 调用方只在 done==今天 时才传 true，这里传 false 代表"不是今天"
+        assert!(relay_status_from_ledger(&plan, &today, false).is_none());
+    }
+
+    /// 从来没读到过（首装）：没有可退的东西，必须如实报读不到。
+    #[test]
+    fn ledger_status_is_none_without_any_success() {
+        use super::*;
+        let today = chrono::Local::now().date_naive().to_string();
+        let fresh = json!({ "unit": "usd", "source": { "last_ok": 0.0, "checkin_signed_today": null } });
+        assert!(relay_status_from_ledger(&fresh, &today, false).is_none());
+        // last_ok 有值但签到状态是 null（上次也没读到）→ 同样不能编
+        let no_flag = json!({ "unit": "usd", "source": { "last_ok": chrono::Local::now().timestamp() as f64,
+                                                          "checkin_signed_today": null } });
+        assert!(relay_status_from_ledger(&no_flag, &today, false).is_none(),
+            "null 是「没读到」，不能当成 false 或 true");
+    }
+
+    #[test]
+    fn skipped_raccoon_round_keeps_its_old_row_in_place() {
+        use super::*;
+        let prev = vec![
+            json!({"product":"astudio","name":"AStudio"}),
+            json!({"product":"raccoon","name":"商汤小浣熊","signed_today":true}),
+            json!({"product":"qoder","name":"Qoder"}),
+        ];
+        let mut items = vec![
+            json!({"product":"astudio","name":"AStudio"}),
+            json!({"product":"qoder","name":"Qoder"}),
+        ];
+        restore_raccoon_rows(&mut items, &prev);
+        let order: Vec<&str> = items.iter().map(|r| r["product"].as_str().unwrap()).collect();
+        assert_eq!(order, vec!["astudio", "raccoon", "qoder"], "按 CATALOG 位置插回，别跑到末尾");
+        assert_eq!(items[1]["signed_today"], json!(true), "旧值原样保留");
+        restore_raccoon_rows(&mut items, &prev);
+        assert_eq!(items.len(), 3, "已有 raccoon 行就不重复插");
+        // 没有上一轮的行 → 不动（首装或之前没查过）
+        let mut bare = vec![json!({"product":"astudio"})];
+        restore_raccoon_rows(&mut bare, &[]);
+        assert_eq!(bare.len(), 1);
     }
 }

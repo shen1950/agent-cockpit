@@ -41,9 +41,7 @@ pub const LOCAL_STORES: &[(&str, &str)] = &[
     ("catpaw", "catpaw"),
     // 商汤小浣熊（2026-11-05 实测）：登录态明文 ~/.office-raccoon/agent/config/auth.json，
     // access_token 是 HS256 JWT（iss=xiaohuanxiong.com/iam，sub=pu-… 即平台用户 id）；
-    // agenthub 用 /points/v1/balance + /points/v1/bills + /auth/v1/user_info 读
-    // 可用积分、每日/活动/充值分档、逐笔到期日与昵称（手机号打码）。
-    // 每日 300 积分；当天登录过桌面客户端的那笔有效期 7 天。
+    // 分档余额、签到回执和订单由 agenthub 与本地收支台账合并。
     // 登录态就在档案目录里，所以**不**进 falls_back_to_default：按账号目录读得到各自的号。
     ("raccoon", "raccoon"),
     // 豆包（2026-11-10 实测）：登录态是 doubao.com 会话 cookie，存在
@@ -786,6 +784,13 @@ fn mark_detail_fresh(obj: &mut serde_json::Map<String, Value>, source: &str) {
 
 /// 把读到的数写进实例档案；第一次读时把 userId 绑到这个账号上，之后每次校验。
 pub fn apply(meta: &Value, q: &Quota) -> Value {
+    let rc = q.groups.first().filter(|g| g["rc_rev"].is_u64());
+    let same = meta["quota_user_id"].as_str() == Some(q.user_id.as_str());
+    if let Some(g) = rc {
+        if same && meta["raccoon_rev"].as_u64().unwrap_or(0) > g["rc_rev"].as_u64().unwrap_or(0) {
+            return meta.clone();
+        }
+    }
     // 先把档案里已有的逐笔明细回填进台账：厂商一收起某一笔（ZCode 套餐结束、
     // Qoder 到期下架）就再也读不回来，档案里那份是唯一还能抢救的历史。
     // 幂等，所以每轮都调也不会重复记。
@@ -796,11 +801,13 @@ pub fn apply(meta: &Value, q: &Quota) -> Value {
     // trae-cn，同一笔包在文件里存了两套、占掉台账 29%（2026-12-13 清掉）。
     let app_id = meta.get("app").and_then(|v| v.as_str()).unwrap_or("");
     let store = store_for(app_id).unwrap_or(app_id);
-    crate::quota_ledger::backfill(
-        store,
-        meta.get("quota_account").and_then(|v| v.as_str()).unwrap_or(""),
-        &meta.get("quota_groups").cloned().unwrap_or(Value::Null),
-    );
+    if store != "raccoon" && rc.is_none() {
+        crate::quota_ledger::backfill(
+            store,
+            meta.get("quota_account").and_then(|v| v.as_str()).unwrap_or(""),
+            &meta.get("quota_groups").cloned().unwrap_or(Value::Null),
+        );
+    }
     let mut m = meta.clone();
     let obj = match m.as_object_mut() {
         Some(o) => o,
@@ -842,10 +849,143 @@ pub fn apply(meta: &Value, q: &Quota) -> Value {
     // 补一条：**这次读到了逐笔明细本身就说明是细读数**——条数少是过期导致的，不是读数变粗。
     // 但要留一道闸：条数骤减到不足原来一半时仍按粗读数处理，
     // 防止"2 笔汇总"把"21 笔逐包"盖掉（那正是这道守卫当初要防的场景）。
-    let keep_detail =
-        is_coarser_reading(stored_rank(meta), &q.groups, &q.portions);
-    if keep_detail {
+    // 这次只读到余额、逐笔明细没读成（agenthub 用这句话写 live_error，如小浣熊的流水接口
+    // 被厂商 403 拦了）：明细这块一律保留上一份，不许拿「一条可用积分汇总」盖掉
+    // 上次的逐笔包（2026-12-25 她报「原来的额度包也不显示了 —— 要有保持的效果」）。
+    // 汇总数（credits_left / total）照常更新上面已经写过的那些字段。
+    let detail_failed = q.live_error.contains("明细没读成");
+    let keep_detail = if rc.is_some() {
+        same && q.is_partial() && !arr(meta, "quota_groups").is_empty()
+    } else {
+        detail_failed || is_coarser_reading(stored_rank(meta), &q.groups, &q.portions)
+    };
+    if let Some(g) = rc {
+        // 分档汇总始终来自本轮。数据有缺口时保留原逐笔，候选分配只在对账页显示。
+        let mut groups = q.groups.clone();
+        if keep_detail {
+            let old = arr(meta, "quota_groups");
+            for g in &mut groups {
+                g["items"] = old.iter().find(|o| o["name"] == g["name"])
+                    .map(|o| o["items"].clone()).unwrap_or_else(|| json!([]));
+            }
+            for mut missing in old {
+                if !groups.iter().any(|g| g["name"] == missing["name"]) {
+                    missing["left"] = json!(0);
+                    missing["official_pool"] = json!(true);
+                    groups.push(missing);
+                }
+            }
+        } else {
+            obj.insert("quota_detail_source".into(), json!("raccoon-book"));
+            obj.insert("quota_detail_at".into(), g["rc_at"].clone());
+        }
+        obj.insert("expires_on".into(), json!(""));
+        obj.insert("quota_detail_stale".into(), json!(q.is_partial()));
+        obj.insert("raccoon_rev".into(), g["rc_rev"].clone());
+        obj.insert("quota_groups".into(), json!(groups));
+        obj.insert("credits".into(), json!(q.portions));
+    } else if keep_detail {
         obj.insert("quota_detail_stale".into(), json!(true));
+        // 逐笔明细保留旧的那份，但**各档余额**照这次 balance 的汇总刷新（按同名组）：
+        // 2026-12-25 二次——bills 流水接口停用后，逐笔只能沿用旧读数；可“额度”仍要能读出来、
+        // 显示出来：每日积分 / 活动奖励…的当前余额，每次手动刷新都跟官方 balance 一致，
+        // 逐笔 items 原样不动（界面会标「逐笔明细停于 …」）。
+        // 只在「明细没读成」时做：别的产品被 coarser 守卫挡回时 groups 是粗汇总，不能拿来盖。
+        if detail_failed {
+            if let Some(old) = obj.get_mut("quota_groups").and_then(|v| v.as_array_mut()) {
+                // 订单档（「新到账（订单）」）的 items 按 `belongs_to` 并进它该在的厂商档，
+                // **绝不能整档塞进档案**：它 total/left 记 0，只是"新到账的包"的清单，
+                // 整档留下会让界面多一档「剩 0」并把余额算歪（2026-12-26 老师截图里的 2,683）。
+                let order_items: Vec<Value> = q
+                    .groups
+                    .iter()
+                    .filter(|g| g["name"].as_str() == Some("新到账（订单）"))
+                    .filter_map(|g| g["items"].as_array().cloned())
+                    .flatten()
+                    .collect();
+                for og in old.iter_mut() {
+                    let Some(name) = og["name"].as_str().map(str::to_string) else { continue };
+                    let Some(ng) = q.groups.iter().find(|g| g["name"].as_str() == Some(&name)) else {
+                        continue;
+                    };
+                    if let Some(l) = ng["left"].as_f64() {
+                        og["left"] = json!(l);
+                    }
+                    // 这一档该补的订单条目：属于它的 + 厂商档位里自带的 items（正常为空）。
+                    let mut incoming = ng["items"].as_array().cloned().unwrap_or_default();
+                    for oi in &order_items {
+                        if oi["belongs_to"].as_str() == Some(name.as_str()) {
+                            incoming.push(oi.clone());
+                        }
+                    }
+                    if incoming.is_empty() {
+                        continue;
+                    }
+                    // 按 pid 去重：已有同 pid 的不重复补，也不覆盖它原来的 used/left。
+                    let have: Vec<String> = og["items"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|i| i["pid"].as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let fresh: Vec<Value> = incoming
+                        .into_iter()
+                        .filter(|i| {
+                            i["pid"]
+                                .as_str()
+                                .is_some_and(|p| !p.is_empty() && !have.iter().any(|h| h == p))
+                        })
+                        .collect();
+                    if fresh.is_empty() {
+                        continue;
+                    }
+                    if let Some(arr) = og["items"].as_array_mut() {
+                        arr.extend(fresh);
+                    } else {
+                        og["items"] = json!(fresh);
+                    }
+                }
+                // 订单属于档案里**没有**的档（如「充值积分」，余额 0 的档 agenthub 已不报）：
+                // 那笔不能悄悄丢掉——按 belongs_to 新建一档，余额照 balance（没这一档就是 0），
+                // items 带上这一笔。绝不新建「新到账（订单）」那种总账档。
+                for oi in &order_items {
+                    let Some(target) = oi["belongs_to"].as_str() else { continue };
+                    if old.iter().any(|g| g["name"].as_str() == Some(target)) {
+                        continue;
+                    }
+                    let left = q
+                        .groups
+                        .iter()
+                        .find(|g| g["name"].as_str() == Some(target))
+                        .and_then(|g| g["left"].as_f64())
+                        .unwrap_or(0.0);
+                    old.push(json!({
+                        "name": target, "unit": oi["unit"].clone(),
+                        "left": left, "total": left, "used": 0.0, "used_known": false,
+                        "items": vec![oi.clone()],
+                    }));
+                }
+                // 清掉 agenthub 给「余额 0 且没有 items」的档自动补的假条目：整档只有一条
+                // 无 pid、total/left/used 全 0、label 就等于档名的占位行（2026-12-26 截图里
+                // 「充值积分 0」「月度积分 0」）。带 pid 的真实条目一律不动。
+                old.retain(|g| {
+                    let items = g["items"].as_array().cloned().unwrap_or_default();
+                    if items.is_empty() {
+                        return true;
+                    }
+                    let gname = g["name"].as_str().unwrap_or("");
+                    !items.iter().all(|it| {
+                        it["pid"].as_str().unwrap_or("").trim().is_empty()
+                            && it["label"].as_str().unwrap_or("") == gname
+                            && ["total", "left", "used"].iter().all(|k| {
+                                it[*k].as_f64().map(|v| v == 0.0).unwrap_or(true)
+                            })
+                    })
+                });
+            }
+        }
     } else {
         obj.insert("credits".into(), json!(q.portions));
         // 大组与逐笔明细整包存下来：界面那层「积分明细 → 查看明细」直接画它，
@@ -885,7 +1025,57 @@ pub fn apply(meta: &Value, q: &Quota) -> Value {
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0)),
     );
+    if let Some(g) = rc {
+        obj.insert("quota_fetched_at".into(), g["rc_at"].clone());
+    }
     m
+}
+
+/// 对账走独立的离线命令。账号 ID 来自已绑定卡片，前端不能指定目标账号。
+pub fn raccoon_audit(meta: &Value, payload: &Value) -> Result<Value, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let uid = meta["quota_user_id"].as_str().unwrap_or("").trim();
+    if uid.is_empty() { return Err("请先在这张卡刷新一次额度".into()); }
+    let mut req = json!({"uid": uid});
+    let save = payload.get("edits").is_some();
+    if save {
+        req["edits"] = payload["edits"].clone();
+        req["rev"] = payload["rev"].clone();
+        req["snapshot"] = payload["snapshot"].clone();
+    }
+    let mut child = crate::agenthub::command(&["raccoon-audit"])?
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().map_err(|e| format!("无法打开积分台账：{e}"))?;
+    let sent = child.stdin.take().unwrap().write_all(req.to_string().as_bytes());
+    let out = child.wait_with_output().map_err(|e| format!("对账进程异常：{e}"))?;
+    if sent.is_err() || !out.status.success() { return Err("对账进程失败，请重新读取台账".into()); }
+    let mut result: Value = serde_json::from_slice(&out.stdout).map_err(|_| "对账数据格式异常".to_string())?;
+    if result["ok"] == true && save {
+        let m = reconciled_raccoon(meta, &result)?;
+        crate::registry::save_instance_checked("raccoon", &m)
+            .map_err(|e| format!("台账已保存，卡片同步失败，请重新打开对账同步：{e}"))?;
+    }
+    if let Some(obj) = result.as_object_mut() { obj.remove("groups"); }
+    Ok(result)
+}
+
+fn reconciled_raccoon(meta: &Value, result: &Value) -> Result<Value, String> {
+    let groups = result["groups"].as_array().ok_or("缺少分档")?;
+    let left: f64 = groups.iter().filter_map(|g| g["left"].as_f64()).sum();
+    let at = result["observed"].as_f64().ok_or("缺少快照时间")?;
+    let mut m = meta.clone();
+    m["quota_groups"] = result["groups"].clone();
+    m["credits_left"] = json!(left);
+    m["credits_total"] = json!(left);
+    m["quota_source"] = json!("server");
+    m["quota_live_error"] = json!("");
+    m["quota_fetched_at"] = json!(at);
+    m["quota_detail_at"] = json!(at);
+    m["quota_detail_source"] = json!("raccoon-checked");
+    m["quota_detail_stale"] = json!(false);
+    m["raccoon_rev"] = result["rev"].clone();
+    Ok(m)
 }
 
 #[cfg(test)]
@@ -1014,6 +1204,114 @@ mod tests {
         // 汇总数照常跟最新那次读数走
         assert_eq!(m["credits_left"], 500.0);
         assert_eq!(m["quota_source"], "server");
+    }
+
+    /// 逐笔明细这次没读成（小浣熊的流水接口被厂商 403 拦了）：哪怕这份读数看着有 1 条
+    /// 明细、上一份只有 1 笔，明细这块也得保留上一份，不许盖成「一条可用积分汇总」。
+    /// 2026-12-25 实测：读不到明细后「活动奖励」整档没了、逐笔只剩一条汇总，
+    /// 她报「原来的额度包也不显示了 —— 要有保持的效果」。
+    #[test]
+    fn detail_failed_reading_never_wipes_the_last_good_detail() {
+        let stored = json!({
+            "quota_detail_source": "server",
+            "quota_groups": [
+                {"name": "活动奖励", "left": 19500.0, "total": 19500.0, "items": [
+                    {"label": "新人注册礼包", "left": 3000.0, "total": 3000.0,
+                     "expires_on": "2027-11-05 16:04"}]}
+            ]
+        });
+        let mut q = mk_quota("server", "积分余额读到了，逐笔发放明细没读成（到期日只能按汇总显示）");
+        q.groups = vec![json!({"name": "积分", "left": 21310.0,
+            "items": [{"label": "可用积分", "left": 21310.0, "total": 21310.0,
+                       "expires_on": "未给出"}]})];
+        let m = apply(&stored, &q);
+        assert_eq!(m["quota_groups"][0]["name"], "活动奖励", "上一份逐笔明细要留着");
+        assert_eq!(m["quota_groups"][0]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(m["quota_detail_stale"], true, "明细不是这次读到的，得标出来");
+        assert_eq!(m["credits_left"], 500.0, "汇总数照常更新");
+    }
+
+    /// 明细没读成时：逐笔 items 保留，但**各档余额**按这次 balance 的汇总（同名组）刷新——
+    /// 2026-12-25 二次：bills 停用后“额度”还得能读出来、显示出来（每日积分/活动奖励的当前余额）。
+    #[test]
+    fn detail_failed_reading_refreshes_each_group_balance_but_keeps_items() {
+        let stored = json!({"quota_groups": [
+            {"name": "每日积分", "left": 1802.0, "total": 2100.0, "items": [
+                {"label": "每日积分发放", "left": 2.0, "total": 300.0, "expires_on": "2026-12-25 23:59"}]},
+            {"name": "活动奖励", "left": 19500.0, "total": 19500.0, "items": [
+                {"label": "新人注册礼包", "left": 3000.0, "total": 3000.0, "expires_on": "2027-11-05 16:04"}]}
+        ]});
+        let mut q = mk_quota("server", "积分余额读到了，逐笔发放明细没读成（到期日只能按汇总显示）");
+        q.groups = vec![
+            json!({"name": "每日积分", "left": 1810.0, "total": 1810.0}),
+            json!({"name": "活动奖励", "left": 19500.0, "total": 19500.0}),
+            json!({"name": "其他积分", "left": 8.0, "total": 8.0}),
+        ];
+        let m = apply(&stored, &q);
+        assert_eq!(m["quota_groups"][0]["left"], 1810.0, "每日积分余额跟 balance");
+        assert_eq!(m["quota_groups"][1]["left"], 19500.0);
+        assert_eq!(m["quota_groups"][0]["items"].as_array().unwrap().len(), 1, "逐笔 items 不动");
+        assert_eq!(m["quota_groups"][1]["items"][0]["label"], "新人注册礼包");
+        assert_eq!(m["quota_detail_stale"], true);
+    }
+
+    /// 订单接口补「新到账的包」：按 pid 去重后并进**它该在的厂商档**（`belongs_to`），
+    /// 不重复补、不覆盖已有的 used/left，**也绝不新增一个「订单」档**。
+    /// 2026-12-26 回归：上一版把订单那笔 666 挂进「活动奖励」的 items，
+    /// agenthub 的 finalize 见到档里有逐笔就按逐笔重算余额，把 balance 的 20,166 覆盖成 666
+    /// → 界面「总剩余 2,683」（真实 2,017 + 20,166 = 22,183）。现在订单走独立档、total/left 记 0。
+    #[test]
+    fn order_items_are_merged_by_pid_without_duplicates() {
+        let stored = json!({"quota_groups": [
+            {"name": "活动奖励", "left": 19500.0, "items": [
+                {"label": "新人注册礼包", "pid": "bill:1", "left": 3000.0, "total": 3000.0,
+                 "expires_on": "2027-11-05 16:04"}]}
+        ]});
+        let mut q = mk_quota("server", "积分余额读到了，逐笔发放明细没读成（到期日只能按汇总显示）");
+        q.groups = vec![
+            json!({"name": "活动奖励", "left": 20166.0}),
+            json!({"name": "新到账（订单）", "left": 0.0, "official_pool": true, "items": [
+                {"label": "圣诞专属福利", "pid": "order:2026122521084995335", "left": 666.0,
+                 "total": 666.0, "expires_on": "2027-12-25 23:59", "belongs_to": "活动奖励"},
+            ]}),
+        ];
+        let m = apply(&stored, &q);
+        let groups = m["quota_groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "不许新增「订单」档，只补进原有档");
+        let items = groups[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "新订单补进来、旧笔不重复");
+        assert_eq!(items[0]["pid"], "bill:1", "已有的那笔原样保留");
+        assert_eq!(items[1]["pid"], "order:2026122521084995335");
+        assert_eq!(items[1]["left"], 666.0);
+        assert_eq!(groups[0]["left"], 20166.0, "档位余额必须跟 balance，不许被逐笔重算盖掉");
+        // 再来一轮同样读数：不能越补越多
+        let m2 = apply(&m, &q);
+        assert_eq!(m2["quota_groups"][0]["items"].as_array().unwrap().len(), 2, "幂等");
+    }
+
+    /// 订单属于档案里**没有**的档（如「充值积分」，余额 0 的档 agenthub 已不报）：
+    /// 按 belongs_to 新建一档把这笔带上，但绝不新增「新到账（订单）」那种总账档。
+    #[test]
+    fn order_belonging_to_unknown_group_creates_only_that_group() {
+        let stored = json!({"quota_groups": [
+            {"name": "每日积分", "left": 1802.0, "items": [
+                {"label": "每日积分发放", "pid": "bill:9", "left": 300.0, "total": 300.0}]}
+        ]});
+        let mut q = mk_quota("server", "积分余额读到了，逐笔发放明细没读成（到期日只能按汇总显示）");
+        q.groups = vec![
+            json!({"name": "每日积分", "left": 1802.0}),
+            json!({"name": "新到账（订单）", "left": 0.0, "official_pool": true, "items": [
+                {"label": "加油包", "pid": "order:777", "left": 1500.0, "total": 1500.0,
+                 "unit": "积分", "expires_on": "2027-12-25 23:59", "belongs_to": "充值积分"},
+            ]}),
+        ];
+        let m = apply(&stored, &q);
+        let names: Vec<&str> = m["quota_groups"].as_array().unwrap()
+            .iter().filter_map(|g| g["name"].as_str()).collect();
+        assert_eq!(names, vec!["每日积分", "充值积分"], "只建它该在的那一档");
+        assert_eq!(m["quota_groups"][0]["left"], 1802.0, "原有档余额不受影响");
+        assert_eq!(m["quota_groups"][1]["items"][0]["pid"], "order:777", "这一笔不能丢");
+        assert_eq!(m["quota_groups"][1]["left"], 0.0, "新档余额照 balance（没报这一档就是 0）");
     }
 
     /// 反过来：本机读数本身就有逐笔明细（WorkBuddy 那种）时必须照常写入，
@@ -1268,6 +1566,27 @@ mod tests {
             "还在认旧的 VS Code 壳档案（读到的会是 8 月的旧账）：{}",
             q.auth_from
         );
+    }
+
+    #[test]
+    fn raccoon_gap_keeps_bound_details_until_checked() {
+        let mut q = mk_quota("partial", "每日积分缺少到账");
+        q.user_id = "A".into();
+        q.groups = vec![json!({"name":"每日积分","rc_rev":4,"rc_at":101.5,
+            "left":90,"items":[{"pid":"candidate"}]})];
+        let meta = json!({"app":"raccoon","quota_user_id":"A","quota_detail_at":88,
+            "quota_groups":[{"name":"每日积分","items":[{"pid":"previous"}]}]});
+        let saved = apply(&meta, &q);
+        assert_eq!(saved["quota_groups"][0]["items"][0]["pid"], "previous");
+        assert_eq!(saved["quota_groups"][0]["left"], 90);
+        assert_eq!(saved["quota_detail_at"], 88);
+        let checked = reconciled_raccoon(&saved, &json!({"rev":5,"observed":101.5,
+            "groups":[{"name":"每日积分","left":90,"items":[{"pid":"verified"}]}]})).unwrap();
+        assert_eq!(checked["quota_fetched_at"], 101.5);
+        assert_eq!(checked["quota_detail_stale"], false);
+        assert_eq!(apply(&checked, &q), checked);
+        q.user_id = "B".into();
+        assert_eq!(apply(&meta, &q)["quota_groups"][0]["items"][0]["pid"], "candidate");
     }
 
     fn mk_quota(source: &str, live_error: &str) -> Quota {        Quota {

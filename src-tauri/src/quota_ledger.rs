@@ -273,6 +273,14 @@ pub fn backfill(app: &str, account: &str, groups: &Value) {
                 || (t <= 0.0 && l <= 0.0 && u <= 0.0 && num(it.get("voided")).unwrap_or_default() <= 0.0) {
                 continue;
             }
+            // 千问办公（2026-12-21）：旧口径的「套餐积分 单包 100」是编出来的假包，逐包明细改走
+            // 官网 v2 钱包后统一带 qv2: 资源 ID。旧卡片里没有这个前缀的条目不回填——否则 Python
+            // 侧刚清掉的假记录又被这里塞回台账。
+            if app == "qwenwork"
+                && !it.get("resource_id").and_then(|v| v.as_str()).is_some_and(|s| s.starts_with("qv2:"))
+            {
+                continue;
+            }
             let key = format!("{}{}{}{}{}", app, SEP, account, SEP, ident(app, &it));
             if packs.contains_key(&key) {
                 continue;
