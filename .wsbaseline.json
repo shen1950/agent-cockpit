@@ -1,5 +1,5 @@
 {
-  "ts": "2026-12-26T15:35:22",
+  "ts": "2026-12-26T19:54:28",
   "root_stray": [],
   "archive": [],
   "review": [
@@ -181,6 +181,16 @@
     "_scratch/2026-12-25/l2-qoder-badge.cjs",
     "_scratch/2026-12-25/no-bills-before/agenthub.py",
     "_scratch/2026-12-25/throttle-before/agenthub.py",
+    "_scratch/2026-12-26/session-unify/baseline/agentfind-board.test.py",
+    "_scratch/2026-12-26/session-unify/baseline/agentfind.py",
+    "_scratch/2026-12-26/session-unify/baseline/suite.py",
+    "_scratch/2026-12-26/session-unify/baseline/trae-card-jump.test.py",
+    "_scratch/2026-12-26/session-unify/baseline/widget.py",
+    "_scratch/2026-12-26/session-unify/check.ps1",
+    "_scratch/2026-12-26/wall-sync/grid.cjs",
+    "_scratch/2026-12-26/wall-sync/settings-ui.js",
+    "_scratch/2026-12-26/wall-sync/stage/tests/task-card-new-request.py",
+    "_scratch/2026-12-26/wall-sync/stage/tests/task-card-retention.py",
     "_scratch/20261207/buckets.js",
     "_scratch/20261207/fields.js",
     "_scratch/20261212-codexhang/final/browser/Default/Extensions/ejoleppdfgjdndddcjoehopknmlglojp/0.5.2_0/background.js",
